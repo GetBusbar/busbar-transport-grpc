@@ -36,8 +36,8 @@ repository = "https://github.com/GetBusbar/busbar-transport-grpc"
 needless_update = "allow"
 
 [workspace.dependencies]
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "8ecdca3c987009ecc1e2184d5a11e3bea566cd2e" }
-busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "8ecdca3c987009ecc1e2184d5a11e3bea566cd2e" }
+busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "abdd24b44179441f0a527c2920e068393300811a" }
+busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "abdd24b44179441f0a527c2920e068393300811a" }
 # busbar's root [workspace.dependencies], third-party rows, at 1a8a677b84a1667fbb6d7603b3586ad6ffe4f23e
 arc-swap = "1"
 async-trait = "0.1"
