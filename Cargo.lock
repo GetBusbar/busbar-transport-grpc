@@ -236,7 +236,7 @@ checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 [[package]]
 name = "busbar-contract"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=7b6306ef8e44bb921d58b7580ebdfb0e27f6dd0b#7b6306ef8e44bb921d58b7580ebdfb0e27f6dd0b"
+source = "git+https://github.com/GetBusbar/busbar?rev=e93aa1e4f2a3e1810f29668df2f89d15d0cbc8ae#e93aa1e4f2a3e1810f29668df2f89d15d0cbc8ae"
 dependencies = [
  "async-trait",
  "aws-lc-sys",
@@ -267,7 +267,7 @@ dependencies = [
 [[package]]
 name = "busbar-plugin-loader"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=7b6306ef8e44bb921d58b7580ebdfb0e27f6dd0b#7b6306ef8e44bb921d58b7580ebdfb0e27f6dd0b"
+source = "git+https://github.com/GetBusbar/busbar?rev=e93aa1e4f2a3e1810f29668df2f89d15d0cbc8ae#e93aa1e4f2a3e1810f29668df2f89d15d0cbc8ae"
 dependencies = [
  "arc-swap",
  "busbar-contract",
