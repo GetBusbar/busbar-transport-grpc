@@ -2906,7 +2906,7 @@ fn admission_queue_is_capped_and_reaps_all_reset_requests_in_one_round() {
         http::StatusCode::SERVICE_UNAVAILABLE
     );
     assert!(reply.chan.ended());
-    for request in &accepted.waiting {
+    for request in accepted.waiting.values() {
         request.reply.chan.let_go();
     }
     accepted.step(&mut out, &mut room, posture().max_message_bytes, &mut cx);
@@ -3213,7 +3213,9 @@ mod static_windows {
             .expect("a SETTINGS frame");
         let window = frames[at]
             .3
-            .chunks_exact(6)
+            .as_chunks::<6>()
+            .0
+            .iter()
             .find(|p| u16::from_be_bytes([p[0], p[1]]) == 4)
             .map(|p| u32::from_be_bytes([p[2], p[3], p[4], p[5]]));
         (at, window)

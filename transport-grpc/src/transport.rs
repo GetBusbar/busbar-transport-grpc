@@ -347,7 +347,16 @@ impl Tasks {
             (std::mem::replace(&mut list.tasks, spare), old_wake)
         };
         drop(old_wake);
-        tasks.retain_mut(|task| task.as_mut().poll(cx).is_pending());
+        // Every task is polled once, in order; a finished one is moved past the still-pending ones
+        // and dropped with the tail, so the pending keep their order and the list its room.
+        let mut pending = 0;
+        for at in 0..tasks.len() {
+            if tasks[at].as_mut().poll(cx).is_pending() {
+                tasks.swap(pending, at);
+                pending += 1;
+            }
+        }
+        tasks.truncate(pending);
         let mut list = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         tasks.append(&mut list.tasks);
         // The list tasks were spawned onto this run is empty now: keep it (and its room) for
@@ -542,8 +551,8 @@ impl Conn {
                 calls: Vec::new(),
                 ended: Ended::default(),
                 policy: None,
-                waiting: VecDeque::new(),
-                arrived: VecDeque::new(),
+                waiting: std::collections::BTreeMap::new(),
+                taken_through: 0,
                 now_ns,
                 intake: VecDeque::new(),
             }),
@@ -578,16 +587,7 @@ impl Conn {
         let Some(stream) = policy.loans.cancel(ticket) else {
             return false;
         };
-        if let Some(at) = accept
-            .waiting
-            .iter()
-            .position(|request| request.id == stream)
-        {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: only cancel takes a parked request out of the middle of the queue, the host aborting an op"
-            )]
-            let request = accept.waiting.remove(at).expect("position above");
+        if let Some(request) = accept.waiting.remove(&stream) {
             request
                 .reply
                 .head(StatusCode::SERVICE_UNAVAILABLE, HeaderMap::new());
@@ -1040,18 +1040,15 @@ impl Ended {
 impl Dial {
     /// Drop the streams that are over, remembering each one's id.
     fn sweep(&mut self) {
-        let ended = &mut self.ended;
-        self.calls.retain(|(id, s)| {
-            if s.over() {
-                // An early answer leaves the request unfinished: reset it, so the connection
-                // sends RST_STREAM rather than hold the send half and the slot open.
-                if !s.chan.ended() {
-                    s.chan.reset();
-                }
-                ended.insert(*id);
+        // The over streams are taken out in one pass, the rest keeping their order.
+        for (id, s) in self.calls.extract_if(.., |(_, s)| s.over()) {
+            // An early answer leaves the request unfinished: reset it, so the connection
+            // sends RST_STREAM rather than hold the send half and the slot open.
+            if !s.chan.ended() {
+                s.chan.reset();
             }
-            !s.over()
-        });
+            self.ended.insert(id);
+        }
     }
 }
 
@@ -1605,9 +1602,12 @@ struct Accept {
     /// the far end's cancel, or the call's own end) and is dropped, as on a dialled stream.
     ended: Ended,
     policy: Option<AcceptedPolicy>,
-    waiting: VecDeque<Unadmitted>,
-    /// The arrivals taken off the shared list for one step, kept to reuse its room.
-    arrived: VecDeque<(u64, Request<Incoming>, Reply)>,
+    /// The requests awaiting host admission, by id: ids count up as requests arrive, so this is
+    /// their arrival order.
+    waiting: std::collections::BTreeMap<u64, Unadmitted>,
+    /// The highest id an admission has taken up ([`Accept::admit`]); every waiting id up to it is
+    /// tied to its operation's policy opening.
+    taken_through: u64,
     now_ns: u64,
     /// The drained queue the next drive swaps the arrivals into ([`Accept::step`]).
     intake: VecDeque<Arrival>,
@@ -1808,7 +1808,7 @@ impl Accept {
     }
 
     fn expire(&mut self, out: &mut VecDeque<Piece>, room: &mut Room) {
-        self.waiting.retain_mut(|request| {
+        self.waiting.retain(|_, request| {
             if !request
                 .deadline_ns
                 .is_some_and(|deadline| self.now_ns >= deadline)
@@ -1857,26 +1857,26 @@ impl Accept {
             return Ok(AdmissionProgress::Idle);
         };
         let ticket = host.ticket();
-        let at = self
-            .waiting
-            .iter()
-            .position(|request| request.ticket == Some(ticket))
+        // The request this operation's policy opening is for, else the oldest no operation has
+        // taken up yet: requests are taken up in arrival (id) order, so every waiting id up to
+        // `taken_through` is taken up, and the oldest free one is the first past it.
+        let id = policy
+            .loans
+            .pending_stream(ticket)
+            .filter(|id| self.waiting.contains_key(id))
             .or_else(|| {
                 self.waiting
-                    .iter()
-                    .position(|request| request.ticket.is_none())
+                    .range(self.taken_through.saturating_add(1)..)
+                    .next()
+                    .map(|(id, _)| *id)
             });
-        let Some(at) = at else {
+        let Some(id) = id else {
             return Ok(AdmissionProgress::Idle);
         };
-        let request = &mut self.waiting[at];
+        let request = self.waiting.get_mut(&id).expect("found above");
         if request.reply.chan.gone() {
             policy.loans.cancel(request.ticket.unwrap_or(ticket));
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: a request whose far end cancelled it leaves the middle of the queue"
-            )]
-            let mut request = self.waiting.remove(at).expect("position above");
+            let mut request = self.waiting.remove(&id).expect("found above");
             let mut cx = Context::from_waker(std::task::Waker::noop());
             let (code, why) = cancelled_request(Some(request.request.body_mut()), &mut cx);
             self.ended.insert(request.id);
@@ -1887,16 +1887,13 @@ impl Accept {
             return Ok(AdmissionProgress::Published);
         }
         request.ticket = Some(ticket);
+        self.taken_through = self.taken_through.max(id);
         let loan = match host.open(&mut policy.loans, request.id, reply) {
             Ok(Some(loan)) => loan,
             Ok(None) => return Ok(AdmissionProgress::Requested),
             Err(error) => {
                 policy.loans.cancel(ticket);
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: a request the host's policy open failed leaves the middle of the queue"
-                )]
-                let request = self.waiting.remove(at).expect("position above");
+                let request = self.waiting.remove(&id).expect("found above");
                 request
                     .reply
                     .head(StatusCode::SERVICE_UNAVAILABLE, HeaderMap::new());
@@ -1909,7 +1906,7 @@ impl Accept {
                 return Ok(AdmissionProgress::Published);
             }
         };
-        let request = self.waiting.remove(at).expect("position above");
+        let request = self.waiting.remove(&id).expect("found above");
         let req = &request.request;
         let fields: Vec<_> = req
             .headers()
@@ -2080,7 +2077,7 @@ impl Accept {
         if !room.open() {
             return;
         }
-        self.waiting.retain_mut(|request| {
+        self.waiting.retain(|_, request| {
             if !request.reply.chan.gone() {
                 return true;
             }
@@ -2175,13 +2172,16 @@ impl Accept {
                     self.ended.insert(id);
                     continue;
                 }
-                self.waiting.push_back(Unadmitted {
+                self.waiting.insert(
                     id,
-                    request: req,
-                    reply,
-                    ticket: None,
-                    deadline_ns,
-                });
+                    Unadmitted {
+                        id,
+                        request: req,
+                        reply,
+                        ticket: None,
+                        deadline_ns,
+                    },
+                );
             } else {
                 self.publish(
                     Unadmitted {
@@ -2300,14 +2300,12 @@ impl Accept {
                 out.push_back(Piece::writable(*id));
             }
         }
-        let ended = &mut self.ended;
-        self.calls.retain(|(id, s)| {
-            let over = s.reply_over && s.body.is_none() && s.reply.chan.ended();
-            if over {
-                ended.insert(*id);
-            }
-            !over
-        });
+        // The calls that are over are taken out in one pass, the rest keeping their order.
+        for (id, _) in self.calls.extract_if(.., |(_, s)| {
+            s.reply_over && s.body.is_none() && s.reply.chan.ended()
+        }) {
+            self.ended.insert(id);
+        }
     }
 }
 
