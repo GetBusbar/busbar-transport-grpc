@@ -1,0 +1,15 @@
+# RENDERED by `busbar-release plugin heal` from example-private/busbar-release template/; a hand edit is
+# overwritten by the next sync.
+# The CRATE-WIDE clippy rows: the fleet's (example-private/busbar-release LINT-RULES.md scope crate-wide, e.g.
+# sort() is the rule) then this plugin's own rows from plugins.yaml `disallowed_methods`, if any.
+# They bind every crate and target, unlike clippy.toml's request-path rows, which the workspace lints
+# turn off outside the request-path marker. CI runs them as a second clippy pass with
+# this directory as the clippy configuration and the disallowed lints raised on the command line:
+#   CLIPPY_CONF_DIR=clippy-crate-wide cargo clippy --locked --workspace --all-targets --all-features -- -D clippy::disallowed_macros -D clippy::disallowed_methods -D clippy::disallowed_types
+# Escapes are forbidden (coordinator ruling 308): fix the site.
+disallowed-methods = [
+  # Ruling 310: sort() is the rule, crate-wide.
+  { path = "slice::sort_unstable", reason = "sort() is the rule (ruling 310): equal elements come out in an unspecified order (nondeterministic output); use sort, sort_by or sort_by_key" },
+  { path = "slice::sort_unstable_by", reason = "sort() is the rule (ruling 310): equal elements come out in an unspecified order (nondeterministic output); use sort, sort_by or sort_by_key" },
+  { path = "slice::sort_unstable_by_key", reason = "sort() is the rule (ruling 310): equal elements come out in an unspecified order (nondeterministic output); use sort, sort_by or sort_by_key" },
+]
