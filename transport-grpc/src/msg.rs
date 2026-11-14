@@ -626,25 +626,15 @@ pub fn encode_status_message(text: &[u8]) -> String {
     String::from_utf8(out).expect("percent-encoding writes ASCII only")
 }
 
-/// Whether byte `b` stands for itself in a `grpc-message` value.
-fn plain(b: u8) -> bool {
-    (0x21..=0x7e).contains(&b) && !b"\"#%<>`?{}".contains(&b)
-}
-
 /// The length of [`encode_status_message`]'s value for `text`.
 fn encoded_len(text: &[u8]) -> usize {
-    text.iter().map(|&b| if plain(b) { 1 } else { 3 }).sum()
+    percent_encode(text, STATUS_MESSAGE_SET).map(str::len).sum()
 }
 
 /// [`encode_status_message`], appended to `out`.
 fn encode_status_message_into(text: &[u8], out: &mut Vec<u8>) {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    for &b in text {
-        if plain(b) {
-            out.push(b);
-        } else {
-            out.extend_from_slice(&[b'%', HEX[usize::from(b >> 4)], HEX[usize::from(b & 15)]]);
-        }
+    for piece in percent_encode(text, STATUS_MESSAGE_SET) {
+        out.extend_from_slice(piece.as_bytes());
     }
 }
 
@@ -981,17 +971,42 @@ pub fn head_len<'f>(
         if name.eq_ignore_ascii_case("content-length") {
             continue;
         }
-        // Through the SDK's one wiping growth path (LINT-RULES LR-117).
-        busbar_contract::secure::append(&mut out, name.as_bytes());
-        busbar_contract::secure::append(&mut out, b": ");
-        busbar_contract::secure::append(&mut out, value);
-        busbar_contract::secure::append(&mut out, b"\r\n");
+        len += name.len() + b": ".len() + value.len() + b"\r\n".len();
     }
     if let Some(n) = content_length {
-        busbar_contract::secure::append(&mut out, format!("content-length: {n}\r\n").as_bytes());
+        let mut digits = [0_u8; 20];
+        len += CONTENT_LENGTH_LINE.len() + decimal(n as u64, &mut digits) + b"\r\n".len();
     }
-    busbar_contract::secure::append(&mut out, b"\r\n");
-    Ok(std::mem::take(&mut *out))
+    Ok(len)
+}
+
+/// The field line naming a head block's message length, before its digits.
+const CONTENT_LENGTH_LINE: &[u8] = b"content-length: ";
+
+/// Write the head block [`render_head`] renders for `fields` (judged by [`head_len`] first) to
+/// `out`, a piece at a time, so it can be written straight into a host's buffer.
+pub fn write_head<'f>(
+    fields: impl Iterator<Item = (&'f str, &'f [u8])>,
+    content_length: Option<usize>,
+    mut out: impl FnMut(&[u8]),
+) {
+    for (name, value) in fields {
+        if name.eq_ignore_ascii_case("content-length") {
+            continue;
+        }
+        out(name.as_bytes());
+        out(b": ");
+        out(value);
+        out(b"\r\n");
+    }
+    if let Some(n) = content_length {
+        let mut digits = [0_u8; 20];
+        let taken = decimal(n as u64, &mut digits);
+        out(CONTENT_LENGTH_LINE);
+        out(&digits[digits.len() - taken..]);
+        out(b"\r\n");
+    }
+    out(b"\r\n");
 }
 
 #[cfg(test)]
