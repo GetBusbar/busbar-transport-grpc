@@ -3,7 +3,7 @@
 
 //! THE TEST HOST the `grpc` door's integration tests share, and the tonic peer they talk to.
 
-#![allow(unsafe_code, missing_docs)]
+#![allow(dead_code, unsafe_code, missing_docs)]
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
