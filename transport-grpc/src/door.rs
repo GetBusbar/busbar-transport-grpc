@@ -5,6 +5,7 @@
 //! (`busbar_contract::abi::transport`), compiled in or dropped in through the one door.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -85,10 +86,35 @@ pub struct Instance {
     /// The settings in force: what `open` read, or the last good `refresh`, copied by each `begin`
     /// (a framing keeps the posture it began under).
     posture: Mutex<Posture>,
-    framings: Mutex<HashMap<u64, Arc<Mutex<Conn>>>>,
+    framings: Mutex<Tokens<Arc<Mutex<Conn>>>>,
     /// The one-stream framings (`SIDE_ACCEPT_STREAM`), by the same token space.
-    calls: Mutex<HashMap<u64, Arc<Mutex<StreamCall>>>>,
+    calls: Mutex<Tokens<Arc<Mutex<StreamCall>>>>,
     next: AtomicU64,
+}
+
+/// Framings by their token. The tokens are this instance's own counter ([`Instance::next`]), never
+/// a far end's choice, so they need no flood-resistant hash: [`TokenHasher`] mixes the one word.
+type Tokens<V> = HashMap<u64, V, BuildHasherDefault<TokenHasher>>;
+
+/// A hash of one `u64` token: a multiply by an odd constant, then a rotate, so both the low bits
+/// (the bucket) and the top bits (the table's tag byte) depend on every bit of a counter.
+#[derive(Default)]
+struct TokenHasher(u64);
+
+impl Hasher for TokenHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0 ^ n)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .rotate_left(26);
+    }
 }
 
 /// HTTP/2 keep-alive on a dialled connection: a PING this often (fixed here, not an operator
@@ -179,8 +205,8 @@ impl Life for Instance {
     fn open(settings: &[u8], _: &[&[u8]], _: u64) -> Result<Self, Refusal> {
         Ok(Self {
             posture: Mutex::new(read_settings(settings)?),
-            framings: Mutex::new(HashMap::new()),
-            calls: Mutex::new(HashMap::new()),
+            framings: Mutex::new(Tokens::default()),
+            calls: Mutex::new(Tokens::default()),
             next: AtomicU64::new(1),
         })
     }
@@ -292,29 +318,36 @@ slot!(
                     return Outcome::Failed;
                 }
             };
-            Some(format!("grpc-timeout: {}\r\n", msg::timeout_value(deadline.saturating_sub(reading.mono_ns))))
+            Some(deadline.saturating_sub(reading.mono_ns))
         };
         let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
         let host = host.trim_start_matches('[').trim_end_matches(']');
-        let authority = if host.contains(':') {
-            format!("[{host}]:{port}")
-        } else {
-            format!("{host}:{port}")
-        };
         // The offer exists only where a handshake does: on a secured connection.
         let offer: &[u8] = if secure { OFFER_H2 } else { &[] };
         o.set(|x| &x.secure, u32::from(secure));
         o.set(|x| &x.has_name, 1);
         let (mut a, mut n, mut l) = (i.authority_buf(), i.name_buf(), i.alpn_buf());
         let mut d = i.defaults_buf();
-        a.extend(authority.as_bytes());
+        // The authority, `host:port` (an IPv6 host in brackets), written straight into the
+        // host's buffer a piece at a time: the buffer counts every piece as one text.
+        let v6 = host.contains(':');
+        let mut digits = [0_u8; 5];
+        if v6 {
+            a.extend(b"[");
+        }
+        a.extend(host.as_bytes());
+        a.extend(if v6 { &b"]:"[..] } else { b":" });
+        a.extend(crate::transport::decimal_u16(port, &mut digits));
         n.extend(host.as_bytes());
         l.extend(offer);
         // Zero capacity is a short buffer too: every host receives the complete defaults
         // before authentication signs the request.
         d.extend(DEFAULT_LINES.as_bytes());
-        if let Some(line) = timeout_line {
-            d.extend(line.as_bytes());
+        if let Some(remaining) = timeout_line {
+            let mut text = [0_u8; msg::TIMEOUT_TEXT_MAX];
+            d.extend(b"grpc-timeout: ");
+            d.extend(msg::timeout_text(remaining, &mut text));
+            d.extend(b"\r\n");
         }
         // One short answer for every buffer, each at its full size. The framer's own lines are
         // owed to every call, so a lent defaults buffer too small for them is a short answer too.
@@ -612,43 +645,43 @@ slot!(
     /// one length-prefixed message, into the wire buffer.
     Encode, EncodeIn, FramerOut, |_, i, o| {
         let fields = i.fields();
-        let mut pairs = Vec::with_capacity(fields.len() + 1);
+        if fields.iter().any(|f| f.name().as_str().is_err()) {
+            o.error("encode: a field name is not text");
+            return Outcome::Failed;
+        }
         // The target head word, where the host states one, names the method: it leads, so it wins
         // over a same-named envelope field. gRPC's method word is always POST: a method word is
         // not read.
         let word = i.target().bytes();
-        if !word.is_empty() {
-            pairs.push(("path", word));
-        }
-        for f in fields.iter() {
-            let Ok(name) = f.name().as_str() else {
-                o.error("encode: a field name is not text");
-                return Outcome::Failed;
-            };
-            if !word.is_empty() && name.eq_ignore_ascii_case("path") {
-                continue;
-            }
-            pairs.push((name, f.value().bytes()));
-        }
+        let pairs = || {
+            std::iter::once(("path", word))
+                .filter(|_| !word.is_empty())
+                .chain(fields.iter().filter_map(|f| {
+                    let name = f.name().as_str().ok()?;
+                    (word.is_empty() || !name.eq_ignore_ascii_case("path"))
+                        .then(|| (name, f.value().bytes()))
+                }))
+        };
         let body = i.body();
         let Some(prefix) = msg::prefix(body.len()) else {
             o.error("encode: the message is longer than a gRPC length prefix states");
             return Outcome::Failed;
         };
-        // The rendered head (the envelope's fields, an auth's lines among them) is wiped once it is
-        // copied into the host's wire buffer.
-        let Ok(bytes) = msg::render_head(&pairs, Some(msg::PREFIX + body.len()))
-            .map(zeroize::Zeroizing::new)
-        else {
+        let content_length = Some(msg::PREFIX + body.len());
+        let Ok(head) = msg::head_len(pairs(), content_length) else {
             o.error("encode: the envelope cannot be expressed on this wire");
             return Outcome::Failed;
         };
         let mut wire = i.sink().wire();
-        if bytes.len() + msg::PREFIX + body.len() > wire.cap() {
+        if head + msg::PREFIX + body.len() > wire.cap() {
             o.error("encode: the rendered call is larger than the wire buffer");
             return Outcome::Failed;
         }
-        wire.extend(&bytes);
+        // The head (the envelope's fields, an auth's lines among them) is written straight into
+        // the host's wire buffer: this framer keeps no copy of it to wipe.
+        msg::write_head(pairs(), content_length, |b| {
+            wire.extend(b);
+        });
         wire.extend(&prefix);
         wire.extend(body);
         o.set(|x| &x.yielded.wire_len, wire.written() as u64);
@@ -907,10 +940,24 @@ fn step(
     o.lease(
         |x| &x.head.extensions,
         host.leases,
-        busbar_contract::abi::sdk::transport::receive::encode(c.retained_input() as u64),
+        retained_report(c.retained_input() as u64),
         BLOB_OCTETS,
     );
     Outcome::Ready
+}
+
+/// The `framer.retained_input` report for `bytes` (`receive::encode(bytes)`, byte for byte), in
+/// one exact allocation: the envelope is the same for every count but its last eight bytes (the
+/// count, little-endian), so it is encoded once and each report is that copy with the count set.
+fn retained_report(bytes: u64) -> Vec<u8> {
+    static ENVELOPE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let envelope =
+        ENVELOPE.get_or_init(|| busbar_contract::abi::sdk::transport::receive::encode(0));
+    let mut report = Vec::with_capacity(envelope.len());
+    report.extend_from_slice(envelope);
+    let at = report.len() - 8;
+    report[at..].copy_from_slice(&bytes.to_le_bytes());
+    report
 }
 
 busbar_contract::plugin_door! {
