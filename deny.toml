@@ -51,6 +51,14 @@ deny = [
     { crate = "ed25519-compact", reason = "ONE Ed25519: ed25519-dalek 2" },
     { crate = "ed25519-zebra", reason = "ONE Ed25519: ed25519-dalek 2" },
     { crate = "ed25519-consensus", reason = "ONE Ed25519: ed25519-dalek 2" },
+    # THE ONE LOAD CHOKEPOINT (LINT-RULES LR-123, ABI-DECISION §3.1; mirrors busbar deny.toml): a
+    # dynamic library is loaded only by busbar-plugin-loader's stage, so libloading enters a plugin's
+    # graph only through the loader, and no other dlopen crate at all. Plugins never dlopen.
+    { crate = "libloading", wrappers = ["busbar-plugin-loader"], reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
+    { crate = "dlopen", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
+    { crate = "dlopen2", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
+    { crate = "sharedlib", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
+    { crate = "shared_library", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
     { crate = "openssl", reason = "TLS is rustls (core-only); no OpenSSL anywhere in the fleet" },
     { crate = "openssl-sys", reason = "TLS is rustls (core-only); no OpenSSL anywhere in the fleet" },
     { crate = "native-tls", reason = "TLS is rustls (core-only); no platform TLS anywhere in the fleet" },
