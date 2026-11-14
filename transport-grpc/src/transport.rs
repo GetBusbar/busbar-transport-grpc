@@ -1796,7 +1796,7 @@ fn close_unadmitted(reply: &Reply, code: u16, why: &str) {
 impl Accept {
     fn next_deadline(&self) -> Option<u64> {
         self.waiting
-            .iter()
+            .values()
             .filter_map(|request| request.deadline_ns)
             .chain(
                 self.calls
@@ -1808,13 +1808,11 @@ impl Accept {
     }
 
     fn expire(&mut self, out: &mut VecDeque<Piece>, room: &mut Room) {
-        self.waiting.retain(|_, request| {
-            if !request
-                .deadline_ns
-                .is_some_and(|deadline| self.now_ns >= deadline)
-            {
-                return true;
-            }
+        // The requests past their deadline are taken out in one pass, the rest keeping their order.
+        let now = self.now_ns;
+        for (_, request) in self.waiting.extract_if(.., |_, request| {
+            request.deadline_ns.is_some_and(|deadline| now >= deadline)
+        }) {
             if let (Some(policy), Some(ticket)) = (&mut self.policy, request.ticket) {
                 policy.loans.cancel(ticket);
             }
@@ -1824,8 +1822,7 @@ impl Accept {
                 status: Some(msg::DEADLINE_EXCEEDED),
                 ..Piece::failure(request.id, "deadline exceeded")
             });
-            false
-        });
+        }
         for (id, stream) in &mut self.calls {
             if stream.reply_over
                 || !stream
@@ -2077,10 +2074,11 @@ impl Accept {
         if !room.open() {
             return;
         }
-        self.waiting.retain(|_, request| {
-            if !request.reply.chan.gone() {
-                return true;
-            }
+        // The requests the far end let go of are taken out in one pass.
+        for (_, mut request) in self
+            .waiting
+            .extract_if(.., |_, request| request.reply.chan.gone())
+        {
             if let (Some(policy), Some(ticket)) = (&mut self.policy, request.ticket) {
                 policy.loans.cancel(ticket);
             }
@@ -2090,8 +2088,7 @@ impl Accept {
                 status: Some(code),
                 ..Piece::failure(request.id, &why)
             });
-            false
-        });
+        }
         // The arrivals are taken by swapping queues, so each keeps its room for the next
         // (no list is built per drive); a burst's room is let go of once it is drained.
         let mut new = std::mem::take(&mut self.intake);
