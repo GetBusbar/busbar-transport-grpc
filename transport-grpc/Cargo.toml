@@ -33,6 +33,8 @@ bytes = { workspace = true }
 # HTTP/2's own error codes: a far end's RST_STREAM code, read off the error `hyper` hands up
 # (`std::error::Error::source`), is mapped to its gRPC status. The same `h2` `hyper` runs on.
 h2 = { workspace = true }
+# `grpc-message` is percent-encoded (gRPC over HTTP/2, "Responses"): the codec is the crate's, the set ours.
+percent-encoding = { workspace = true }
 # A head block may carry an auth's credential lines: the copies this framer owns are wiped.
 zeroize = { workspace = true }
 
