@@ -37,8 +37,9 @@ h2 = { workspace = true }
 percent-encoding = { workspace = true }
 # A head block may carry an auth's credential lines: the copies this framer owns are wiped.
 zeroize = { workspace = true }
-# The request path's hash maps and sets: the fleet's foldhash aliases, not SipHash.
-foldhash = { workspace = true }
+# The head block's blank line and field separators, found a word at a time (already linked: the
+# contract and futures take it).
+memchr = { workspace = true }
 
 [dev-dependencies]
 # The settings-schema tests read the published schema and settings as JSON.

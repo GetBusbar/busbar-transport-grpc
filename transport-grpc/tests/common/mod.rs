@@ -10,37 +10,8 @@
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 
-use busbar_contract::abi::host::service::{SCHEME_PLAIN, SCHEME_SECURE};
-use busbar_contract::abi::mechanism::call::Span;
-use busbar_contract::abi::mechanism::call::{AbiStr, Blob, Field, InHead, Op, OutHead, Outcome};
-use busbar_contract::abi::mechanism::door::Door;
-use busbar_contract::abi::mechanism::lifecycle::{
-    slot as life, OpenIn, OpenOut, RefreshIn, ValidateIn,
-};
-use busbar_contract::abi::transport::check::{
-    check_framer, check_framer_fields, check_head_slots, check_locate,
-};
-use busbar_contract::abi::transport::{
-    slot, BeginIn, ConnFacts, EmitIn, EncodeIn, FinishIn, FramePiece, FrameSpan, FramerOut,
-    FramerSink, FramingIn, HeadSlots, IngestIn, LocateIn, LocateOut, Ops, RefuseIn, PIECE_END,
-    PIECE_END_OF_FRAME, PIECE_FIELDS, PIECE_HAS_CODE, PIECE_STREAM_FAILED, SIDE_ACCEPT_STREAM,
-    YIELD_HAS_DEADLINE, YIELD_MORE,
-};
-use busbar_plugin_loader::dispatch::load::{open_dropped_image, OpenedImage};
-use bytes::Bytes;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc;
-use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
-use tonic::{Request, Response, Status};
-
-pub const SEC: u64 = 1_000_000_000;
-
-/// The sink's capacities: wire bytes, frame bytes, pieces.
-#[derive(Clone, Copy)]
-pub struct Caps(pub usize, pub usize, pub usize);
-pub const ROOMY: Caps = Caps(64 * 1024, 64 * 1024, 64);
-/// Small enough that every answer overflows, so every op is re-called with `YIELD_MORE`.
-pub const TIGHT: Caps = Caps(7, 5, 1);
+use busbar_contract::abi::mechanism::call::{AbiStr, InHead, Op, OutHead, Outcome};
+use busbar_contract::abi::transport::Ops;
 
 pub fn z<T>() -> T {
     // SAFETY: every `in`/`out` here is plain C data; all-zero is a valid value of each.
@@ -91,7 +62,11 @@ pub fn dropped() -> (&'static Ops, &'static OpenedImage) {
             .expect("load")
             .expect("the door symbol"),
     ));
-    let d: *const Door = lib.door();
+    // SAFETY: the one exported symbol, a `DoorFn`.
+    let door: libloading::Symbol<'_, unsafe extern "C" fn() -> *const Door> =
+        unsafe { lib.get(DOOR_SYMBOL) }.expect("the door symbol");
+    // SAFETY: the exported door takes no argument and answers a `'static` door.
+    let d = unsafe { door() };
     // SAFETY: the dropped-in door's `'static` table.
     (unsafe { &*(*d).ops().cast::<Ops>() }, lib)
 }

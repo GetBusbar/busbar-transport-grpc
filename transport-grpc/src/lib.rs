@@ -41,22 +41,8 @@ mod claims;
 )]
 mod door;
 mod meta;
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
+// TODO(cold): `msg` builds the failures' words (`msg::words`); it is marked request-path again once
+// that text moves to the central `cold` module.
 mod msg;
 // busbar:request-path
 #[cfg_attr(

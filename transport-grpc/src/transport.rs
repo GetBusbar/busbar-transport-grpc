@@ -747,8 +747,7 @@ impl Conn {
                             return Ok(());
                         }
                         Ok(Some((head, took))) => {
-                            let rest =
-                                Bytes::copy_from_slice(&std::mem::take(&mut s.head_buf)[took..]);
+                            let rest = &block[took..];
                             if let Err(why) = s.send_head(&head, None) {
                                 s.fail_reply(msg::INTERNAL, why.as_bytes());
                                 self.out.push_back(Piece {
@@ -758,7 +757,7 @@ impl Conn {
                                 return Ok(());
                             }
                             if !rest.is_empty() {
-                                s.reply.chan.push(Frame::data(rest));
+                                s.reply.chan.push(Frame::data(Bytes::copy_from_slice(rest)));
                             }
                         }
                     }
@@ -981,11 +980,12 @@ impl Room {
         self.held_back |= !open;
         open
     }
+}
 
-    /// `got` was handed up.
-    fn took(&mut self, got: &Bytes) {
-        self.held += got.len() + PIECE_COST;
-    }
+/// The scheme and authority every call on a dialled connection is made to.
+struct Origin {
+    scheme: http::uri::Scheme,
+    authority: http::uri::Authority,
 }
 
 /// The scheme and authority every call on a dialled connection is made to.
@@ -1100,8 +1100,8 @@ impl DialStream {
     }
 
     /// Take `bytes` the host emitted on this stream.
-    fn take(&mut self, origin: &Origin, bytes: &[u8], end: bool, max: usize) -> Result<(), String> {
-        let body = match &mut self.stage {
+    fn take(&mut self, base: &str, bytes: &[u8], end: bool, max: usize) -> Result<(), String> {
+        let body: Bytes = match &mut self.stage {
             DStage::Head(buf) => {
                 // A head block whole in one emit is read where it lies (as on the accepting
                 // side): the request's messages after it are copied once, into their frame, and
@@ -1121,9 +1121,7 @@ impl DialStream {
                     *buf = held;
                     return Ok(());
                 };
-
-                let rest = Bytes::copy_from_slice(&std::mem::take(buf)[took..]);
-                let req = self.request(origin, &head)?;
+                let req = request(&self.sensitive, &self.chan, base, &head)?;
                 self.left = head.content_length;
                 let rest = Bytes::copy_from_slice(&block[took..]);
                 self.stage = DStage::Queued(req);
@@ -1158,50 +1156,16 @@ impl DialStream {
     }
 }
 
-    fn request(&self, origin: &Origin, head: &Head) -> Result<Request<ChanBody>, String> {
-        if self.sensitive.contains(b":path") {
-            return Err(
-                "sensitive request targets cannot be represented by this HTTP/2 client".into(),
-            );
-        }
-        let path = head.get("path").ok_or("the head names no path")?;
-        if !path.starts_with(b"/") {
-            return Err("the head's path is not absolute".into());
-        }
-        let uri = http::Uri::builder()
-            .scheme(origin.scheme.clone())
-            .authority(origin.authority.clone())
-            .path_and_query(path)
-            .build();
-        let mut content_type = match head.get("content-type") {
-            Some(ct) if msg::is_grpc_content_type(ct) => {
-                HeaderValue::from_bytes(ct).map_err(|_| "content-type is not a field value")?
-            }
-            Some(_) => return Err("content-type is not a gRPC content type".into()),
-            None => HeaderValue::from_static(msg::CONTENT_TYPE),
-        };
-        content_type.set_sensitive(self.sensitive.contains(b"content-type"));
-        let mut b = Request::builder()
-            .method(http::Method::POST)
-            .version(http::Version::HTTP_2)
-            .header(http::header::CONTENT_TYPE, content_type)
-            .header(http::header::TE, "trailers");
-
-        for (name, value) in &head.fields {
-            if RESERVED_ON_REQUEST.contains(&name.as_str()) || hop_by_hop(name, []) {
-                continue;
-            }
-            let n = HeaderName::from_bytes(name.as_bytes())
-                .map_err(|_| msg::words(format_args!("`{name}` is not a field name")))?;
-            let mut v = HeaderValue::from_bytes(value)
-                .map_err(|_| msg::words(format_args!("`{name}`'s value is not a field value")))?;
-            v.set_sensitive(self.sensitive.contains(name.as_bytes()));
-            b = b.header(n, v);
-        }
-        let uri = uri.map_err(|e| msg::words(format_args!("request: {e}")))?;
-        b.uri(uri)
-            .body(self.chan.body())
-            .map_err(|e| msg::words(format_args!("request: {e}")))
+/// The request a dialled stream's head block states, its body `chan`'s, each field marked as the
+/// host's `sensitive` classification says.
+fn request(
+    sensitive: &SensitiveFields,
+    chan: &Chan,
+    base: &str,
+    head: &HeadView<'_>,
+) -> Result<Request<ChanBody>, String> {
+    if sensitive.contains(b":path") {
+        return Err("sensitive request targets cannot be represented by this HTTP/2 client".into());
     }
     let path = head.get("path").ok_or("the head names no path")?;
     if !path.starts_with(b"/") {
@@ -1426,8 +1390,9 @@ fn advance(
                             ));
                         }
                         room.partial = room.partial.saturating_sub(msgs.buffered());
-                        msgs.push_each(d, |m| {
-                            room.took(&m);
+                        let held = &mut room.held;
+                        msgs.push_bytes_into(d, |m| {
+                            *held += m.len() + PIECE_COST;
                             out.push_back(Piece::data(id, m));
                         })
                         .map_err(|e| (dial_bad_text(&e), e.status(), false))?;
@@ -1544,7 +1509,7 @@ fn trailers(id: u64, fields: &HeaderMap, status: &HeaderMap) -> [Piece; 2] {
                 // far end sent, not a code it did not.
                 let canonical = msg::canonical_status(sent.as_bytes()).is_some();
                 if canonical {
-                    msg::words(format_args!("grpc-status {code}")).into_bytes()
+                    Bytes::from(msg::words(format_args!("grpc-status {code}")))
                 } else {
                     {
                         let mut text = msg::words(format_args!(
@@ -1556,12 +1521,7 @@ fn trailers(id: u64, fields: &HeaderMap, status: &HeaderMap) -> [Piece; 2] {
                     }
                 }
             } else {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: a failed call's text, built once on the failure that needs it"
-                )]
-                let none = b"the answer's trailers carry no grpc-status".to_vec();
-                none
+                Bytes::from_static(b"the answer's trailers carry no grpc-status")
             }
         });
     [
@@ -1749,17 +1709,15 @@ impl AStream {
     /// End the call failed with `code` and `why`: [`AStream::finish`]'s close, its two status
     /// fields written straight into the field map (trailers, or trailers-only before any head).
     fn fail_reply(&mut self, code: u16, why: &[u8]) {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: a failed call's closing fields are built once, on the failure"
-        )]
-        let done = self.finish(&Head {
+        let mut digits = [0_u8; 5];
+        let message = msg::encode_status_message(why);
+        let done = self.finish(&HeadView {
             fields: vec![
-                (msg::GRPC_STATUS.into(), code.to_string().into_bytes()),
                 (
-                    msg::GRPC_MESSAGE.into(),
-                    msg::encode_status_message(why).into_bytes(),
+                    Cow::Borrowed(msg::GRPC_STATUS),
+                    decimal_u16(code, &mut digits),
                 ),
+                (Cow::Borrowed(msg::GRPC_MESSAGE), message.as_bytes()),
             ],
             content_length: None,
         });
@@ -1795,10 +1753,9 @@ fn answer_fields<'h, 'v: 'h>(
             if not_the_hosts(name) {
                 continue;
             }
-            let n = HeaderName::from_bytes(name.as_bytes())
-                .map_err(|_| msg::words(format_args!("`{name}` is not a field name")))?;
-            let v = HeaderValue::from_bytes(value)
-                .map_err(|_| msg::words(format_args!("`{name}`'s value is not a field value")))?;
+            let n = header_name(name).map_err(|_| format!("`{name}` is not a field name"))?;
+            let v = header_value(value)
+                .map_err(|_| format!("`{name}`'s value is not a field value"))?;
             map.append(n, v);
         }
     }
@@ -2137,15 +2094,18 @@ impl Accept {
             });
             false
         });
+        // The arrivals are taken by swapping queues, so each keeps its room for the next
+        // (no list is built per drive); a burst's room is let go of once it is drained.
+        let mut new = std::mem::take(&mut self.intake);
         std::mem::swap(
-            &mut self.arrived,
             &mut self
                 .arrivals
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .new,
+            &mut new,
         );
-        while let Some((id, req, reply)) = self.arrived.pop_front() {
+        for (id, req, reply, received) in new.drain(..) {
             if req.method() != http::Method::POST {
                 // gRPC calls are POSTs (PROTOCOL-HTTP2.md): answered here, never handed up.
                 let mut fields = HeaderMap::new();
@@ -2182,13 +2142,7 @@ impl Accept {
                     HeaderValue::from_static(msg::ACCEPT_ENCODING),
                 );
                 fields.insert(msg::GRPC_STATUS, HeaderValue::from(bad.status()));
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: the refusal of an encoding this door does not take names it, once"
-                )]
-                let why = bad.to_string();
-                if let Ok(text) = HeaderValue::from_str(&msg::encode_status_message(why.as_bytes()))
-                {
+                if let Ok(text) = HeaderValue::from_str(&bad.encoded_message()) {
                     fields.insert(msg::GRPC_MESSAGE, text);
                 }
                 reply.head(StatusCode::OK, fields);
@@ -2289,11 +2243,12 @@ impl Accept {
                                 break;
                             }
                             room.partial = room.partial.saturating_sub(msgs.buffered());
-                            let pushed = msgs.push_each(d, |m| {
-                                room.took(&m);
-                                out.push_back(Piece::data(*id, m));
+                            let (held, stream) = (&mut room.held, *id);
+                            let cut = msgs.push_bytes_into(d, |m| {
+                                *held += m.len() + PIECE_COST;
+                                out.push_back(Piece::data(stream, m));
                             });
-                            match pushed {
+                            match cut {
                                 Ok(()) => {
                                     room.partial += msgs.buffered();
                                 }
