@@ -4,8 +4,7 @@
 //! THE `grpc` DOOR: this transport as a FRAMER on the transport kind's table
 //! (`busbar_contract::abi::transport`), compiled in or dropped in through the one door.
 
-use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
+use foldhash::{HashMap, HashMapExt};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -244,13 +243,13 @@ slot!(
         let mut partial = false;
         let mut busy = false;
         if let Some(inst) = mine(&p) {
-            // Only cancel visits every framing: it snapshots the table into its reused buffer so no
-            // framing is locked while the table is.
-            let mut framings = inst.cancel_scratch.lock().unwrap_or_else(PoisonError::into_inner);
-            framings.clear();
-            framings.extend(inst.framings.lock().unwrap_or_else(PoisonError::into_inner)
-                .values().cloned());
-            for framing in framings.iter() {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: only cancel visits every framing, the host aborting a parked op; it snapshots the table so no framing is locked while the table is"
+            )]
+            let framings: Vec<_> = inst.framings.lock().unwrap_or_else(PoisonError::into_inner)
+                .values().cloned().collect();
+            for framing in framings {
                 match framing.try_lock() {
                     Ok(mut conn) => partial |= conn.cancel_policy(i.ticket),
                     Err(std::sync::TryLockError::Poisoned(error)) => partial |= error.into_inner().cancel_policy(i.ticket),
