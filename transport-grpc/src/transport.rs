@@ -552,6 +552,7 @@ impl Conn {
                 ended: Ended::default(),
                 policy: None,
                 waiting: std::collections::BTreeMap::new(),
+                deadlines: std::collections::BTreeSet::new(),
                 taken_through: 0,
                 now_ns,
                 intake: VecDeque::new(),
@@ -588,6 +589,7 @@ impl Conn {
             return false;
         };
         if let Some(request) = accept.waiting.remove(&stream) {
+            untime(&mut accept.deadlines, request.deadline_ns, stream);
             request
                 .reply
                 .head(StatusCode::SERVICE_UNAVAILABLE, HeaderMap::new());
@@ -739,7 +741,7 @@ impl Conn {
                         }
                         Err(why) => {
                             s.fail_reply(msg::INTERNAL, why.as_bytes());
-
+                            untime(&mut a.deadlines, s.deadline_ns, stream);
                             self.out.push_back(Piece {
                                 status: Some(msg::INTERNAL),
                                 ..Piece::failure(stream, &why)
@@ -750,6 +752,7 @@ impl Conn {
                             let rest = &block[took..];
                             if let Err(why) = s.send_head(&head, None) {
                                 s.fail_reply(msg::INTERNAL, why.as_bytes());
+                                untime(&mut a.deadlines, s.deadline_ns, stream);
                                 self.out.push_back(Piece {
                                     status: Some(msg::INTERNAL),
                                     ..Piece::failure(stream, &why)
@@ -770,6 +773,7 @@ impl Conn {
                     s.reply.chan.drop_queued();
                     s.body = None;
                     s.fail_reply(msg::RESOURCE_EXHAUSTED, OVER_BOUND.as_bytes());
+                    untime(&mut a.deadlines, s.deadline_ns, stream);
                     self.out.push_back(Piece {
                         status: Some(msg::RESOURCE_EXHAUSTED),
                         ..Piece::failure(stream, OVER_BOUND)
@@ -825,6 +829,7 @@ impl Conn {
             }
             None => s.fail_reply(msg::UNKNOWN, trailers),
         }
+        untime(&mut a.deadlines, s.deadline_ns, stream);
         Ok(())
     }
 
@@ -1605,6 +1610,9 @@ struct Accept {
     /// The requests awaiting host admission, by id: ids count up as requests arrive, so this is
     /// their arrival order.
     waiting: std::collections::BTreeMap<u64, Unadmitted>,
+    /// The deadline of every waiting request and every call whose reply is not over, as
+    /// `(deadline_ns, id)`: the earliest is the first, so the next deadline is read without a scan.
+    deadlines: std::collections::BTreeSet<(u64, u64)>,
     /// The highest id an admission has taken up ([`Accept::admit`]); every waiting id up to it is
     /// tied to its operation's policy opening.
     taken_through: u64,
@@ -1776,6 +1784,25 @@ fn cancelled_request(body: Option<&mut Incoming>, cx: &mut Context<'_>) -> (u16,
     (msg::CANCELLED, "the far end cancelled the call".into())
 }
 
+/// Index request or call `id`'s deadline, if it has one ([`Accept::next_deadline`]).
+fn time(deadlines: &mut std::collections::BTreeSet<(u64, u64)>, deadline_ns: Option<u64>, id: u64) {
+    if let Some(deadline) = deadline_ns {
+        deadlines.insert((deadline, id));
+    }
+}
+
+/// Let go of request or call `id`'s deadline once it no longer bounds a drive: the request was
+/// closed or the call's reply is over.
+fn untime(
+    deadlines: &mut std::collections::BTreeSet<(u64, u64)>,
+    deadline_ns: Option<u64>,
+    id: u64,
+) {
+    if let Some(deadline) = deadline_ns {
+        deadlines.remove(&(deadline, id));
+    }
+}
+
 /// End a request before it was admitted; no host task or unit exists yet.
 fn close_unadmitted(reply: &Reply, code: u16, why: &str) {
     let mut fields = HeaderMap::new();
@@ -1795,21 +1822,21 @@ fn close_unadmitted(reply: &Reply, code: u16, why: &str) {
 
 impl Accept {
     fn next_deadline(&self) -> Option<u64> {
-        self.waiting
-            .values()
-            .filter_map(|request| request.deadline_ns)
-            .chain(
-                self.calls
-                    .iter()
-                    .filter(|(_, stream)| !stream.reply_over)
-                    .filter_map(|(_, stream)| stream.deadline_ns),
-            )
-            .min()
+        self.deadlines.first().map(|&(deadline, _)| deadline)
     }
 
     fn expire(&mut self, out: &mut VecDeque<Piece>, room: &mut Room) {
-        // The requests past their deadline are taken out in one pass, the rest keeping their order.
         let now = self.now_ns;
+        // Every deadline at or before now is met below (its request closed or its call failed), or
+        // was already let go of; either way it no longer bounds the next drive.
+        while self
+            .deadlines
+            .first()
+            .is_some_and(|&(deadline, _)| now >= deadline)
+        {
+            self.deadlines.pop_first();
+        }
+        // The requests past their deadline are taken out in one pass, the rest keeping their order.
         for (_, request) in self.waiting.extract_if(.., |_, request| {
             request.deadline_ns.is_some_and(|deadline| now >= deadline)
         }) {
@@ -1874,6 +1901,7 @@ impl Accept {
         if request.reply.chan.gone() {
             policy.loans.cancel(request.ticket.unwrap_or(ticket));
             let mut request = self.waiting.remove(&id).expect("found above");
+            untime(&mut self.deadlines, request.deadline_ns, id);
             let mut cx = Context::from_waker(std::task::Waker::noop());
             let (code, why) = cancelled_request(Some(request.request.body_mut()), &mut cx);
             self.ended.insert(request.id);
@@ -1891,6 +1919,7 @@ impl Accept {
             Err(error) => {
                 policy.loans.cancel(ticket);
                 let request = self.waiting.remove(&id).expect("found above");
+                untime(&mut self.deadlines, request.deadline_ns, id);
                 request
                     .reply
                     .head(StatusCode::SERVICE_UNAVAILABLE, HeaderMap::new());
@@ -1931,6 +1960,8 @@ impl Accept {
         match decision {
             Ok(Ok(unit)) => self.publish(request, max, Some(loan), unit, out),
             Ok(Err(refusal)) => {
+                // A refused call is over at once: its deadline no longer bounds a drive.
+                untime(&mut self.deadlines, request.deadline_ns, request.id);
                 let mut stream = AStream::new(
                     request.request,
                     request.reply,
@@ -1988,6 +2019,7 @@ impl Accept {
                 });
             }
             Err(error) => {
+                untime(&mut self.deadlines, request.deadline_ns, request.id);
                 request
                     .reply
                     .head(StatusCode::SERVICE_UNAVAILABLE, HeaderMap::new());
@@ -2079,6 +2111,7 @@ impl Accept {
             .waiting
             .extract_if(.., |_, request| request.reply.chan.gone())
         {
+            untime(&mut self.deadlines, request.deadline_ns, request.id);
             if let (Some(policy), Some(ticket)) = (&mut self.policy, request.ticket) {
                 policy.loans.cancel(ticket);
             }
@@ -2179,7 +2212,9 @@ impl Accept {
                         deadline_ns,
                     },
                 );
+                time(&mut self.deadlines, deadline_ns, id);
             } else {
+                time(&mut self.deadlines, deadline_ns, id);
                 self.publish(
                     Unadmitted {
                         id,
@@ -2210,6 +2245,7 @@ impl Accept {
                 s.body = None;
                 s.reply_over = true;
                 s.reply.chan.end();
+                untime(&mut self.deadlines, s.deadline_ns, *id);
                 out.push_back(Piece {
                     status: Some(code),
                     ..Piece::failure(*id, &why)
@@ -2231,6 +2267,7 @@ impl Accept {
                                     msg::RESOURCE_EXHAUSTED,
                                     b"connection partial-message budget exceeded",
                                 );
+                                untime(&mut self.deadlines, s.deadline_ns, *id);
                                 out.push_back(Piece {
                                     status: Some(msg::RESOURCE_EXHAUSTED),
                                     ..Piece::failure(
@@ -2254,6 +2291,7 @@ impl Accept {
                                     let (why, code) = (msg::words(format_args!("{e}")), e.status());
                                     s.body = None;
                                     s.fail_reply(code, why.as_bytes());
+                                    untime(&mut self.deadlines, s.deadline_ns, *id);
                                     out.push_back(Piece {
                                         status: Some(code),
                                         ..Piece::failure(*id, &why)
@@ -2271,6 +2309,7 @@ impl Accept {
                             Err(e) => {
                                 let why = msg::words(format_args!("{e}"));
                                 s.fail_reply(e.status(), why.as_bytes());
+                                untime(&mut self.deadlines, s.deadline_ns, *id);
                                 out.push_back(Piece {
                                     status: Some(e.status()),
                                     ..Piece::failure(*id, &why)
@@ -2284,6 +2323,7 @@ impl Accept {
                         s.body = None;
                         s.reply_over = true;
                         s.reply.chan.end();
+                        untime(&mut self.deadlines, s.deadline_ns, *id);
                         out.push_back(Piece {
                             status: Some(code),
                             ..Piece::failure(*id, &why)
