@@ -74,7 +74,7 @@ fn posture() -> Posture {
     Posture {
         keep_alive_interval: None,
         keep_alive_timeout: Duration::from_secs(10),
-        adaptive_window: false,
+        windows: crate::door::H2_WINDOWS,
         timeout: Duration::from_secs(300),
         max_message_bytes: 1 << 20,
     }

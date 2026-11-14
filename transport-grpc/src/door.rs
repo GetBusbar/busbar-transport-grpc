@@ -36,7 +36,7 @@ use busbar_contract::abi::transport::{
 
 use crate::msg;
 use crate::stream::StreamCall;
-use crate::transport::{self, Admission, AdmissionProgress, Conn, Posture};
+use crate::transport::{self, Admission, AdmissionProgress, Conn, H2Windows, Posture};
 
 use crate::claims::CLAIM_NAMES;
 use crate::meta::{class_of, decimal, fault_of, DEFAULT_TIMEOUT, SETTING_ROWS, TAIL};
@@ -125,8 +125,14 @@ const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(300);
 /// How long a keep-alive PING may go unanswered before the dialled connection is failed.
 const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// HTTP/2's adaptive flow-control window, both sides (fixed here, not an operator setting).
-const ADAPTIVE_WINDOW: bool = true;
+/// HTTP/2 static flow-control windows, both sides (fixed here, not an operator setting): 1 MiB per
+/// stream, 4 MiB per connection. Static, so no BDP PING is sent and a stalled reader buffers at
+/// most these (the adaptive window could grow to 16 MiB); one constant, so dial and accept cannot
+/// drift.
+pub(crate) const H2_WINDOWS: H2Windows = H2Windows {
+    stream: 1 << 20,
+    conn: 4 << 20,
+};
 
 /// The settings blob's bytes, parsed; `Err` names the first one that is not what its declaration
 /// says.
@@ -156,7 +162,7 @@ fn read_settings(bytes: &[u8]) -> Result<Posture, Refusal> {
     Ok(Posture {
         keep_alive_interval: Some(KEEP_ALIVE_INTERVAL),
         keep_alive_timeout: KEEP_ALIVE_TIMEOUT,
-        adaptive_window: ADAPTIVE_WINDOW,
+        windows: H2_WINDOWS,
         timeout: Duration::from_secs(secs),
         max_message_bytes: usize::try_from(max).unwrap_or(usize::MAX),
     })

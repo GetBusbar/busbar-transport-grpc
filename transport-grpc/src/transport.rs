@@ -39,6 +39,16 @@ use crate::msg::{self, HeadView, Messages};
 /// reach the framer as plaintext, and the framer wipes the copies it owns).
 type HeadBuf = zeroize::Zeroizing<Vec<u8>>;
 
+/// HTTP/2 flow-control windows a connection declares, in bytes: `SETTINGS_INITIAL_WINDOW_SIZE` per
+/// stream, and the connection window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct H2Windows {
+    /// The per-stream window (`SETTINGS_INITIAL_WINDOW_SIZE`).
+    pub stream: u32,
+    /// The connection window (raised from 65 535 by one `WINDOW_UPDATE` on stream 0).
+    pub conn: u32,
+}
+
 /// The connection posture every framing carries.
 #[derive(Debug, Clone, Copy)]
 pub struct Posture {
@@ -46,8 +56,8 @@ pub struct Posture {
     pub keep_alive_interval: Option<Duration>,
     /// How long a keep-alive ping may go unanswered.
     pub keep_alive_timeout: Duration,
-    /// HTTP/2 adaptive flow-control window.
-    pub adaptive_window: bool,
+    /// HTTP/2 static flow-control windows, both sides (no adaptive BDP window).
+    pub windows: H2Windows,
     /// A dialled call's deadline when the host states none.
     pub timeout: Duration,
     /// The largest message payload read from a far end; what the host emits is bounded by the
@@ -428,7 +438,12 @@ impl Conn {
         let conn_done = Arc::new(AtomicBool::new(false));
         let tasks = Tasks::default();
         let mut b = client::Builder::new(tasks.spawner());
-        b.timer(io.timer()).adaptive_window(posture.adaptive_window);
+        // `adaptive_window(false)` first: `adaptive_window(true)` after the sizes would reset both
+        // to 65 535.
+        b.timer(io.timer())
+            .adaptive_window(false)
+            .initial_stream_window_size(posture.windows.stream)
+            .initial_connection_window_size(posture.windows.conn);
         if let Some(every) = posture.keep_alive_interval {
             b.keep_alive_interval(every)
                 .keep_alive_timeout(posture.keep_alive_timeout);
@@ -495,7 +510,11 @@ impl Conn {
         });
         let tasks = Tasks::default();
         let mut b = server::Builder::new(tasks.spawner());
-        b.timer(io.timer()).adaptive_window(posture.adaptive_window);
+        // The same windows and call order as the dial, from the one posture.
+        b.timer(io.timer())
+            .adaptive_window(false)
+            .initial_stream_window_size(posture.windows.stream)
+            .initial_connection_window_size(posture.windows.conn);
         let conn = b.serve_connection(io.stream(), svc);
         watch(&tasks.spawner(), conn, &conn_err, &conn_done);
         Self {
