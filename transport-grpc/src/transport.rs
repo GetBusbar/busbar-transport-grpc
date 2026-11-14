@@ -3,6 +3,7 @@
 
 //! The engine: gRPC over `hyper`'s HTTP/2, both sides, run as a sans-IO framer.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::future::Future;
@@ -17,7 +18,7 @@ use busbar_contract::abi::host::service::UnitRef;
 use busbar_contract::abi::mechanism::ticket::Ticket;
 use busbar_contract::abi::sdk::services::{HeadViewArgs, RefusalCopy};
 use busbar_contract::abi::sdk::transport::policy::Loans;
-use busbar_contract::abi::sdk::Out;
+use busbar_contract::abi::sdk::{HostBuf, Out};
 use busbar_contract::abi::transport::fields::hop_by_hop;
 use busbar_contract::abi::transport::guest_policy::Policy;
 use busbar_contract::abi::transport::sensitive_fields::SensitiveFields;
@@ -31,7 +32,7 @@ use hyper::client::conn::http2 as client;
 use hyper::rt::{Executor, Sleep};
 use hyper::server::conn::http2 as server;
 
-use crate::msg::{self, Head, Messages};
+use crate::msg::{self, HeadView, Messages};
 
 /// A head block the host emitted, held until it is whole: wiped when it drops, since a dialled
 /// head carries the auth's credential lines (TSEAL: until the attach slot is sealed, credentials
@@ -100,6 +101,10 @@ struct ChanState {
     /// followed yet.
     announced: bool,
     waker: Option<Waker>,
+    /// An accepted call's answer head, once the host states it ([`Reply::head`]), and the
+    /// service future waiting on it.
+    head: Option<(StatusCode, HeaderMap)>,
+    head_waker: Option<Waker>,
 }
 
 /// A STREAM'S OWN BACKPRESSURE (the transport ABI): the payload bytes one stream may queue for
@@ -275,6 +280,8 @@ type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
 #[derive(Default)]
 struct TaskList {
     tasks: Vec<Task>,
+    /// The list a run hands back emptied: the next run's spawn list, its room kept.
+    spare: Vec<Task>,
     waker: Option<Arc<Waker>>,
 }
 
@@ -319,13 +326,16 @@ impl Tasks {
         let (mut tasks, old_wake) = {
             let mut list = self.0.lock().unwrap_or_else(PoisonError::into_inner);
             let old_wake = list.waker.replace(wake);
-            (std::mem::take(&mut list.tasks), old_wake)
+            let spare = std::mem::take(&mut list.spare);
+            (std::mem::replace(&mut list.tasks, spare), old_wake)
         };
         drop(old_wake);
         tasks.retain_mut(|task| task.as_mut().poll(cx).is_pending());
         let mut list = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         tasks.append(&mut list.tasks);
-        list.tasks = tasks;
+        // The list tasks were spawned onto this run is empty now: keep it (and its room) for
+        // the next run's spawns, rather than drop it and allocate another.
+        list.spare = std::mem::replace(&mut list.tasks, tasks);
     }
 }
 
@@ -354,6 +364,10 @@ enum Side {
 impl Owed for Conn {
     fn take_wire(&mut self, cap: usize) -> Vec<u8> {
         self.io.take_wire(cap)
+    }
+    /// Straight from the pipe into the host's buffer: no owned copy of the wire bytes between.
+    fn wire_into(&mut self, into: &mut HostBuf<'_, u8>) {
+        self.io.wire_into(into);
     }
     /// Wire bytes still owed, or a body the last drive left unread for the host's sake: either way
     /// the host calls again (`YIELD_MORE`), and the re-call reads on once it has taken its pieces.
@@ -460,8 +474,8 @@ impl Conn {
         let arrivals = Arc::new(Mutex::new(Arrivals::default()));
         let svc_arrivals = arrivals.clone();
         let clock = io.timer();
-        let svc = hyper::service::service_fn(move |mut req: Request<Incoming>| {
-            req.extensions_mut().insert(ReceivedAt(clock.now_ns()));
+        let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+            let received = clock.now_ns();
             let reply = Reply::default();
             {
                 let mut a = svc_arrivals.lock().unwrap_or_else(PoisonError::into_inner);
@@ -471,7 +485,7 @@ impl Conn {
                 } else {
                     a.next += 1;
                     let id = a.next;
-                    a.new.push_back((id, req, reply.clone()));
+                    a.new.push_back((id, req, reply.clone(), received));
                 }
             }
             ReplyFut {
@@ -501,6 +515,7 @@ impl Conn {
                 policy: None,
                 waiting: VecDeque::new(),
                 now_ns,
+                intake: VecDeque::new(),
             }),
         }
     }
@@ -670,13 +685,26 @@ impl Conn {
                     return Ok(());
                 }
                 if !s.head_sent {
-                    extend_wiped(&mut s.head_buf, bytes);
-                    let read = match msg::read_head(&s.head_buf, max) {
+                    // A head block that arrives whole in one emit (the usual case) is read where
+                    // it lies: neither it nor the messages after it are copied into (and wiped
+                    // out of) the head buffer. Only a block split across emits is gathered there.
+                    let mut held = std::mem::take(&mut s.head_buf);
+                    if !held.is_empty() {
+                        extend_wiped(&mut held, bytes);
+                    }
+                    let block: &[u8] = if held.is_empty() { bytes } else { &held };
+                    let read = match msg::read_head_view(block, max) {
                         Ok(None) if end => Err("the frame ended inside the head block".into()),
                         read => read,
                     };
                     match read {
-                        Ok(None) => return Ok(()),
+                        Ok(None) => {
+                            if held.is_empty() {
+                                extend_wiped(&mut held, bytes);
+                            }
+                            s.head_buf = held;
+                            return Ok(());
+                        }
                         Err(why) => {
                             s.fail_reply(msg::INTERNAL, why.as_bytes());
 
@@ -687,7 +715,7 @@ impl Conn {
                             return Ok(());
                         }
                         Ok(Some((head, took))) => {
-                            let rest = std::mem::take(&mut s.head_buf)[took..].to_vec();
+                            let rest = &block[took..];
                             if let Err(why) = s.send_head(&head, None) {
                                 s.fail_reply(msg::INTERNAL, why.as_bytes());
                                 self.out.push_back(Piece {
@@ -697,7 +725,7 @@ impl Conn {
                                 return Ok(());
                             }
                             if !rest.is_empty() {
-                                s.reply.chan.push(Frame::data(Bytes::from(rest)));
+                                s.reply.chan.push(Frame::data(Bytes::copy_from_slice(rest)));
                             }
                         }
                     }
@@ -754,7 +782,7 @@ impl Conn {
             return Ok(());
         }
 
-        match msg::refusal_block(trailers).map_err(Failure)? {
+        match msg::refusal_view(trailers).map_err(Failure)? {
             Some(h) => s.finish(&h).map_err(Failure)?,
             None if status != 0 => s.fail_reply(
                 msg::status_of_refusal(status),
@@ -917,11 +945,6 @@ impl Room {
         self.held_back |= !open;
         open
     }
-
-    /// `got` was handed up.
-    fn took(&mut self, got: &[Bytes]) {
-        self.held += got.iter().map(|m| m.len() + PIECE_COST).sum::<usize>();
-    }
 }
 
 struct Dial {
@@ -1031,24 +1054,34 @@ impl DialStream {
 
     /// Take `bytes` the host emitted on this stream.
     fn take(&mut self, base: &str, bytes: &[u8], end: bool, max: usize) -> Result<(), String> {
-        let body: Vec<u8> = match &mut self.stage {
+        let body: Bytes = match &mut self.stage {
             DStage::Head(buf) => {
-                extend_wiped(buf, bytes);
-                let Some((head, took)) = msg::read_head(buf, max)? else {
+                // A head block whole in one emit is read where it lies (as on the accepting
+                // side): the request's messages after it are copied once, into their frame, and
+                // never through the wiped head buffer. A block split across emits is gathered.
+                let mut held = std::mem::take(buf);
+                if !held.is_empty() {
+                    extend_wiped(&mut held, bytes);
+                }
+                let block: &[u8] = if held.is_empty() { bytes } else { &held };
+                let Some((head, took)) = msg::read_head_view(block, max)? else {
                     if end {
                         return Err("the frame ended inside the head block".into());
                     }
+                    if held.is_empty() {
+                        extend_wiped(&mut held, bytes);
+                    }
+                    *buf = held;
                     return Ok(());
                 };
-
-                let rest = std::mem::take(buf)[took..].to_vec();
-                let req = self.request(base, &head)?;
+                let req = request(&self.sensitive, &self.chan, base, &head)?;
                 self.left = head.content_length;
+                let rest = Bytes::copy_from_slice(&block[took..]);
                 self.stage = DStage::Queued(req);
                 rest
             }
             DStage::Done => return Ok(()),
-            _ => bytes.to_vec(),
+            _ => Bytes::copy_from_slice(bytes),
         };
         if !body.is_empty() {
             if self.chan.ended() {
@@ -1060,7 +1093,7 @@ impl DialStream {
                 }
                 *left -= body.len();
             }
-            self.chan.push(Frame::data(Bytes::from(body)));
+            self.chan.push(Frame::data(body));
         }
         if end {
             if let Some(short @ 1..) = self.left {
@@ -1074,47 +1107,81 @@ impl DialStream {
         }
         Ok(())
     }
+}
 
-    fn request(&self, base: &str, head: &Head) -> Result<Request<ChanBody>, String> {
-        if self.sensitive.contains(b":path") {
-            return Err(
-                "sensitive request targets cannot be represented by this HTTP/2 client".into(),
-            );
-        }
-        let path = head.get("path").ok_or("the head names no path")?;
-        if !path.starts_with(b"/") {
-            return Err("the head's path is not absolute".into());
-        }
-        let uri = format!("{base}{}", String::from_utf8_lossy(path));
-        let mut content_type = match head.get("content-type") {
-            Some(ct) if msg::is_grpc_content_type(ct) => {
-                HeaderValue::from_bytes(ct).map_err(|_| "content-type is not a field value")?
-            }
-            Some(_) => return Err("content-type is not a gRPC content type".into()),
-            None => HeaderValue::from_static(msg::CONTENT_TYPE),
-        };
-        content_type.set_sensitive(self.sensitive.contains(b"content-type"));
-        let mut b = Request::builder()
-            .method(http::Method::POST)
-            .uri(uri)
-            .version(http::Version::HTTP_2)
-            .header(http::header::CONTENT_TYPE, content_type)
-            .header(http::header::TE, "trailers");
-
-        for (name, value) in &head.fields {
-            if RESERVED_ON_REQUEST.contains(&name.as_str()) || hop_by_hop(name, []) {
-                continue;
-            }
-            let n = HeaderName::from_bytes(name.as_bytes())
-                .map_err(|_| format!("`{name}` is not a field name"))?;
-            let mut v = HeaderValue::from_bytes(value)
-                .map_err(|_| format!("`{name}`'s value is not a field value"))?;
-            v.set_sensitive(self.sensitive.contains(name.as_bytes()));
-            b = b.header(n, v);
-        }
-        b.body(self.chan.body())
-            .map_err(|e| format!("request: {e}"))
+/// The request a dialled stream's head block states, its body `chan`'s, each field marked as the
+/// host's `sensitive` classification says.
+fn request(
+    sensitive: &SensitiveFields,
+    chan: &Chan,
+    base: &str,
+    head: &HeadView<'_>,
+) -> Result<Request<ChanBody>, String> {
+    if sensitive.contains(b":path") {
+        return Err("sensitive request targets cannot be represented by this HTTP/2 client".into());
     }
+    let path = head.get("path").ok_or("the head names no path")?;
+    if !path.starts_with(b"/") {
+        return Err("the head's path is not absolute".into());
+    }
+    let path = String::from_utf8_lossy(path);
+    let mut uri = String::with_capacity(base.len() + path.len());
+    uri.push_str(base);
+    uri.push_str(&path);
+    let mut content_type = match head.get("content-type") {
+        Some(ct) if msg::is_grpc_content_type(ct) => {
+            HeaderValue::from_bytes(ct).map_err(|_| "content-type is not a field value")?
+        }
+        Some(_) => return Err("content-type is not a gRPC content type".into()),
+        None => HeaderValue::from_static(msg::CONTENT_TYPE),
+    };
+    content_type.set_sensitive(sensitive.contains(b"content-type"));
+    let mut b = Request::builder()
+        .method(http::Method::POST)
+        .uri(uri)
+        .version(http::Version::HTTP_2)
+        .header(http::header::CONTENT_TYPE, content_type)
+        .header(http::header::TE, "trailers");
+
+    for (name, value) in &head.fields {
+        if RESERVED_ON_REQUEST.contains(&name.as_ref()) || hop_by_hop(name, []) {
+            continue;
+        }
+        let n = header_name(name).map_err(|_| format!("`{name}` is not a field name"))?;
+        let mut v =
+            header_value(value).map_err(|_| format!("`{name}`'s value is not a field value"))?;
+        v.set_sensitive(sensitive.contains(name.as_bytes()));
+        b = b.header(n, v);
+    }
+    b.body(chan.body()).map_err(|e| format!("request: {e}"))
+}
+
+/// The field name `name` (lower case already), as `http` holds it: gRPC's own names are taken as
+/// the static names they are, so naming one copies nothing; any other is read as
+/// [`HeaderName::from_bytes`] reads it.
+fn header_name(name: &str) -> Result<HeaderName, http::header::InvalidHeaderName> {
+    const STATIC: [&str; 7] = [
+        msg::GRPC_STATUS,
+        msg::GRPC_MESSAGE,
+        "grpc-status-details-bin",
+        msg::GRPC_TIMEOUT,
+        msg::GRPC_ENCODING,
+        msg::GRPC_ACCEPT_ENCODING,
+        "grpc-message-type",
+    ];
+    match STATIC.iter().find(|known| **known == name) {
+        Some(known) => Ok(HeaderName::from_static(known)),
+        None => HeaderName::from_bytes(name.as_bytes()),
+    }
+}
+
+/// The field value `value`, as [`HeaderValue::from_bytes`] reads it; `0` (an OK `grpc-status`, the
+/// trailer every answered call closes with) is taken as the static value it is.
+fn header_value(value: &[u8]) -> Result<HeaderValue, http::header::InvalidHeaderValue> {
+    if value == b"0" {
+        return Ok(HeaderValue::from_static("0"));
+    }
+    HeaderValue::from_bytes(value)
 }
 
 /// Fields this layer owns on a request, beside the hop-by-hop ones HTTP/2 forbids: a head block's
@@ -1274,12 +1341,13 @@ fn advance(
                             ));
                         }
                         room.partial = room.partial.saturating_sub(msgs.buffered());
-                        let got = msgs
-                            .push_bytes(d)
-                            .map_err(|e| (dial_bad_text(&e), e.status(), false))?;
+                        let held = &mut room.held;
+                        msgs.push_bytes_into(d, |m| {
+                            *held += m.len() + PIECE_COST;
+                            out.push_back(Piece::data(id, m));
+                        })
+                        .map_err(|e| (dial_bad_text(&e), e.status(), false))?;
                         room.partial += msgs.buffered();
-                        room.took(&got);
-                        out.extend(got.into_iter().map(|m| Piece::data(id, m)));
                     }
                     Err(other) => {
                         if let Ok(t) = other.into_trailers() {
@@ -1410,33 +1478,27 @@ fn trailers(id: u64, fields: &HeaderMap, status: &HeaderMap) -> [Piece; 2] {
     ]
 }
 
-#[derive(Clone, Copy)]
-struct ReceivedAt(u64);
+/// A request the service took: its id, the request, its answer, and the host time it arrived at.
+type Arrival = (u64, Request<Incoming>, Reply, u64);
 
 #[derive(Default)]
 struct Arrivals {
     next: u64,
-    new: VecDeque<(u64, Request<Incoming>, Reply)>,
+    new: VecDeque<Arrival>,
 }
 
-#[derive(Default)]
-struct ReplyState {
-    head: Option<(StatusCode, HeaderMap)>,
-    waker: Option<Waker>,
-}
-
-/// The answer to one accepted call: its head once the host states it, and its body.
+/// The answer to one accepted call: its head once the host states it, and its body. The head
+/// waits in the body's own state ([`ChanState::head`]), so an answer is one shared allocation.
 #[derive(Clone, Default)]
 struct Reply {
-    state: Arc<Mutex<ReplyState>>,
     chan: Chan,
 }
 
 impl Reply {
     fn head(&self, status: StatusCode, fields: HeaderMap) {
-        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut s = self.chan.0.lock().unwrap_or_else(PoisonError::into_inner);
         s.head = Some((status, fields));
-        if let Some(w) = s.waker.take() {
+        if let Some(w) = s.head_waker.take() {
             w.wake();
         }
     }
@@ -1454,11 +1516,12 @@ impl Future for ReplyFut {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut s = self
             .reply
-            .state
+            .chan
+            .0
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let Some((status, fields)) = s.head.take() else {
-            s.waker = Some(cx.waker().clone());
+            s.head_waker = Some(cx.waker().clone());
             return Poll::Pending;
         };
         drop(s);
@@ -1489,7 +1552,12 @@ struct Accept {
     policy: Option<AcceptedPolicy>,
     waiting: VecDeque<Unadmitted>,
     now_ns: u64,
+    /// The drained queue the next drive swaps the arrivals into ([`Accept::step`]).
+    intake: VecDeque<Arrival>,
 }
+
+/// The arrivals room a connection keeps between drives; a burst's larger room is let go of.
+const INTAKE_KEPT: usize = 16;
 
 struct AcceptedPolicy {
     loans: Loans,
@@ -1547,7 +1615,11 @@ impl AStream {
     }
 
     /// Send the answer's head: `head`'s fields, and on a trailers-only answer `trailers`'.
-    fn send_head(&mut self, head: &Head, trailers: Option<&Head>) -> Result<(), String> {
+    fn send_head(
+        &mut self,
+        head: &HeadView<'_>,
+        trailers: Option<&HeadView<'_>>,
+    ) -> Result<(), String> {
         let mut fields = HeaderMap::new();
         fields.insert(http::header::CONTENT_TYPE, self.content_type.clone());
         answer_fields(std::iter::once(head).chain(trailers), &mut fields)?;
@@ -1562,13 +1634,13 @@ impl AStream {
     }
 
     /// End the call with `trailers` (trailers-only before any head).
-    fn finish(&mut self, trailers: &Head) -> Result<(), String> {
+    fn finish(&mut self, trailers: &HeadView<'_>) -> Result<(), String> {
         if self.head_sent {
             let mut map = HeaderMap::new();
             answer_fields([trailers], &mut map)?;
             self.reply.chan.push(Frame::trailers(map));
         } else {
-            self.send_head(&Head::default(), Some(trailers))?;
+            self.send_head(&HeadView::default(), Some(trailers))?;
         }
         self.reply.chan.end();
         self.reply_over = true;
@@ -1578,18 +1650,26 @@ impl AStream {
     }
 
     fn fail_reply(&mut self, code: u16, why: &[u8]) {
-        let done = self.finish(&Head {
+        let mut digits = [0_u8; 5];
+        let message = msg::encode_status_message(why);
+        let done = self.finish(&HeadView {
             fields: vec![
-                (msg::GRPC_STATUS.into(), code.to_string().into_bytes()),
                 (
-                    msg::GRPC_MESSAGE.into(),
-                    msg::encode_status_message(why).into_bytes(),
+                    Cow::Borrowed(msg::GRPC_STATUS),
+                    decimal_u16(code, &mut digits),
                 ),
+                (Cow::Borrowed(msg::GRPC_MESSAGE), message.as_bytes()),
             ],
             content_length: None,
         });
         debug_assert!(done.is_ok(), "{done:?}");
     }
+}
+
+/// `code` in decimal, written into `digits`.
+pub(crate) fn decimal_u16(code: u16, digits: &mut [u8; 5]) -> &[u8] {
+    let n = msg::decimal(u64::from(code), digits);
+    &digits[digits.len() - n..]
 }
 
 /// Fields this layer owns on an answer's head, beside the hop-by-hop ones.
@@ -1605,8 +1685,8 @@ pub(crate) fn not_the_hosts(name: &str) -> bool {
 /// The answer fields `blocks` state, appended to `map` in order: a head's or the trailers' alike,
 /// those this layer owns ([`RESERVED_ON_ANSWER`]) and the connection-specific ones HTTP/2 forbids in
 /// every field block (RFC 9113 §8.2.2) dropped.
-fn answer_fields<'h>(
-    blocks: impl IntoIterator<Item = &'h Head>,
+fn answer_fields<'h, 'v: 'h>(
+    blocks: impl IntoIterator<Item = &'h HeadView<'v>>,
     map: &mut HeaderMap,
 ) -> Result<(), String> {
     for h in blocks {
@@ -1614,9 +1694,8 @@ fn answer_fields<'h>(
             if not_the_hosts(name) {
                 continue;
             }
-            let n = HeaderName::from_bytes(name.as_bytes())
-                .map_err(|_| format!("`{name}` is not a field name"))?;
-            let v = HeaderValue::from_bytes(value)
+            let n = header_name(name).map_err(|_| format!("`{name}` is not a field name"))?;
+            let v = header_value(value)
                 .map_err(|_| format!("`{name}`'s value is not a field value"))?;
             map.append(n, v);
         }
@@ -1878,12 +1957,26 @@ impl Accept {
             ..
         } = request;
         let target = req.uri().path_and_query().map_or("/", |p| p.as_str());
+        let authority = req
+            .uri()
+            .authority()
+            .map_or("", http::uri::Authority::as_str);
+        // The target and authority share one buffer; the method is gRPC's one word (POST: every
+        // other method was answered before admission), copied only were it ever another.
+        let mut both = Vec::with_capacity(target.len() + authority.len());
+        both.extend_from_slice(target.as_bytes());
+        both.extend_from_slice(authority.as_bytes());
+        let mut authority = Bytes::from(both);
+        let target = authority.split_to(target.len());
+        let method = if req.method() == http::Method::POST {
+            Bytes::from_static(b"POST")
+        } else {
+            Bytes::copy_from_slice(req.method().as_str().as_bytes())
+        };
         let words = HeadWords {
-            method: Bytes::copy_from_slice(req.method().as_str().as_bytes()),
-            target: Bytes::copy_from_slice(target.as_bytes()),
-            authority: req.uri().authority().map_or_else(Bytes::new, |a| {
-                Bytes::copy_from_slice(a.as_str().as_bytes())
-            }),
+            method,
+            target,
+            authority,
             reason: Bytes::new(),
         };
         out.push_back(Piece {
@@ -1934,14 +2027,18 @@ impl Accept {
             });
             false
         });
-        let new: Vec<_> = self
-            .arrivals
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .new
-            .drain(..)
-            .collect();
-        for (id, req, reply) in new {
+        // The arrivals are taken by swapping queues, so each keeps its room for the next
+        // (no list is built per drive); a burst's room is let go of once it is drained.
+        let mut new = std::mem::take(&mut self.intake);
+        std::mem::swap(
+            &mut self
+                .arrivals
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .new,
+            &mut new,
+        );
+        for (id, req, reply, received) in new.drain(..) {
             if req.method() != http::Method::POST {
                 // gRPC calls are POSTs (PROTOCOL-HTTP2.md): answered here, never handed up.
                 let mut fields = HeaderMap::new();
@@ -1989,10 +2086,6 @@ impl Accept {
                 self.ended.insert(id);
                 continue;
             }
-            let received = req
-                .extensions()
-                .get::<ReceivedAt>()
-                .map_or(self.now_ns, |at| at.0);
             let deadline_ns = match req.headers().get(msg::GRPC_TIMEOUT) {
                 Some(value) => match msg::timeout_ns(value.as_bytes()) {
                     Ok(timeout) => Some(received.saturating_add(timeout)),
@@ -2039,6 +2132,10 @@ impl Accept {
                 );
             }
         }
+        if new.capacity() > INTAKE_KEPT {
+            new = VecDeque::new();
+        }
+        self.intake = new;
         room.held_back |= !self.waiting.is_empty();
         for at in room.order(self.calls.len()) {
             let (id, s) = &mut self.calls[at];
@@ -2081,11 +2178,14 @@ impl Accept {
                                 break;
                             }
                             room.partial = room.partial.saturating_sub(msgs.buffered());
-                            match msgs.push_bytes(d) {
-                                Ok(got) => {
+                            let (held, stream) = (&mut room.held, *id);
+                            let cut = msgs.push_bytes_into(d, |m| {
+                                *held += m.len() + PIECE_COST;
+                                out.push_back(Piece::data(stream, m));
+                            });
+                            match cut {
+                                Ok(()) => {
                                     room.partial += msgs.buffered();
-                                    room.took(&got);
-                                    out.extend(got.into_iter().map(|m| Piece::data(*id, m)));
                                 }
                                 Err(e) => {
                                     let (why, code) = (e.to_string(), e.status());
