@@ -158,3 +158,7 @@ ulid = "1"
 # takes from reviewed forks, each at a pinned commit (the row's reason is reviewed there).
 [patch.crates-io]
 h2 = { git = "https://github.com/MattJackson/h2", rev = "d6146a5c425e55653cdfebc5660e52d87430c588" }
+# busbar's root [patch.crates-io] at a425d51fae: serde-saphyr and granit-parser carry the opt-in
+# serde_yaml-compatibility options busbar_contract::yaml sets; busbar-contract builds only against them.
+serde-saphyr = { git = "https://github.com/MattJackson/serde-saphyr", rev = "61b12ca45482dbecb3b8461ead62ae05d3777493" }
+granit-parser = { git = "https://github.com/MattJackson/granit-parser", rev = "8c5ec50275a0056501615a039ca1a8e6be103da3" }
