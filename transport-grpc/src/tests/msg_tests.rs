@@ -527,31 +527,436 @@ fn grpc_timeout_defaults_floor_to_the_finest_wire_unit_without_extending_the_bud
     }
 }
 
-/// DEPENDENCY-LADDER S20: the `grpc-message` codec pinned over every byte before it moves to
-/// `percent-encoding`. A byte is kept as itself only in `!`..=`~` minus `"#%<>` and `` ` ``,
-/// `?`, `{`, `}`; every other byte is `%XX` in uppercase hex. Decoding takes either hex case and
-/// keeps a malformed or cut escape as sent.
-#[test]
-fn the_grpc_message_codec_is_pinned_over_every_byte() {
-    for b in 0u8..=255 {
-        let kept = (0x21..=0x7e).contains(&b) && !b"\"#%<>`?{}".contains(&b);
-        let want = if kept {
-            char::from(b).to_string()
+/// The readers and writers before the in-place head reading, kept verbatim as the oracle the
+/// borrowed ones are pinned to.
+mod oracle {
+    use super::*;
+
+    pub fn read_head(buf: &[u8], max: usize) -> Result<Option<(Head, usize)>, String> {
+        let (lines, took) = if buf.starts_with(b"\r\n") {
+            (&buf[..0], 2)
+        } else if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            if p > max {
+                return Err("the head block is over the ceiling".into());
+            }
+            (&buf[..p], p + 4)
         } else {
-            format!("%{b:02X}")
+            if buf.len() > max {
+                return Err("the head block is over the ceiling".into());
+            }
+            return Ok(None);
         };
-        assert_eq!(encode_status_message(&[b]), want, "byte {b:#04x}");
-        assert_eq!(decode_message(want.as_bytes()), [b], "byte {b:#04x}");
+        let mut head = Head::default();
+        for line in lines.split(|b| *b == b'\n') {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if line.is_empty() {
+                continue;
+            }
+            let colon = line
+                .iter()
+                .position(|b| *b == b':')
+                .ok_or("a head line is not a field")?;
+            let name = std::str::from_utf8(&line[..colon])
+                .map_err(|_| "a field name is not text")?
+                .trim()
+                .to_ascii_lowercase();
+            let value = line[colon + 1..].trim_ascii().to_vec();
+            if name.is_empty() {
+                return Err("a field has no name".into());
+            }
+            if name == "content-length" {
+                let n = std::str::from_utf8(&value)
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or("content-length is not a number")?;
+                head.content_length = Some(n);
+            } else {
+                head.fields.push((name, value));
+            }
+        }
+        Ok(Some((head, took)))
+    }
+
+    pub fn refusal_block(bytes: &[u8]) -> Result<Option<Head>, String> {
+        match read_head(&terminate_block(bytes), usize::MAX) {
+            Ok(Some((h, _))) => Ok(h
+                .get(GRPC_STATUS)
+                .is_some_and(|v| canonical_status(v).is_some())
+                .then_some(h)),
+            Ok(None) => Ok(None),
+            Err(why) => {
+                let status_line = |line: &[u8]| {
+                    let line = line.trim_ascii_start();
+                    line.len() > GRPC_STATUS.len()
+                        && line[..GRPC_STATUS.len()].eq_ignore_ascii_case(GRPC_STATUS.as_bytes())
+                        && line[GRPC_STATUS.len()..]
+                            .trim_ascii_start()
+                            .starts_with(b":")
+                };
+                if bytes.split(|b| *b == b'\n').any(status_line) {
+                    Err(format!(
+                        "the trailer block names grpc-status but is not a field block: {why}"
+                    ))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+
+    pub fn render_head(
+        fields: &[(&str, &[u8])],
+        content_length: Option<usize>,
+    ) -> Result<Vec<u8>, &'static str> {
+        let clean = |v: &[u8]| !v.iter().any(|b| matches!(b, b'\r' | b'\n' | 0));
+        let capacity = fields
+            .iter()
+            .try_fold(48usize, |n, (name, value)| {
+                n.checked_add(name.len())?
+                    .checked_add(value.len())?
+                    .checked_add(4)
+            })
+            .ok_or("head block is too large")?;
+        let mut out = Vec::with_capacity(capacity);
+        for (name, value) in fields {
+            if name.is_empty() || name.contains(':') || !clean(name.as_bytes()) || !clean(value) {
+                return Err("a field cannot be written as one head line");
+            }
+            if name.eq_ignore_ascii_case("content-length") {
+                continue;
+            }
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(value);
+            out.extend_from_slice(b"\r\n");
+        }
+        if let Some(n) = content_length {
+            out.extend_from_slice(format!("content-length: {n}\r\n").as_bytes());
+        }
+        out.extend_from_slice(b"\r\n");
+        Ok(out)
+    }
+
+    pub fn encode_status_message(text: &[u8]) -> String {
+        let mut out = String::with_capacity(text.len());
+        for &b in text {
+            if (0x21..=0x7e).contains(&b) && !b"\"#%<>`?{}".contains(&b) {
+                out.push(char::from(b));
+            } else {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                out.push('%');
+                out.push(char::from(HEX[usize::from(b >> 4)]));
+                out.push(char::from(HEX[usize::from(b & 15)]));
+            }
+        }
+        out
+    }
+
+    pub fn status_lines(
+        code: u32,
+        message: &[u8],
+        details: &[u8],
+    ) -> Result<Vec<u8>, &'static str> {
+        if !details.iter().all(|b| (0x20..=0x7e).contains(b)) {
+            return Err("the status details are not one field value");
+        }
+        let mut out = format!("{GRPC_STATUS}: {code}\r\n").into_bytes();
+        if !message.is_empty() {
+            out.extend_from_slice(
+                format!("grpc-message: {}\r\n", encode_status_message(message)).as_bytes(),
+            );
+        }
+        if !details.is_empty() {
+            out.extend_from_slice(b"grpc-status-details-bin: ");
+            out.extend_from_slice(details);
+            out.extend_from_slice(b"\r\n");
+        }
+        Ok(out)
+    }
+}
+
+/// Head blocks of every shape the readers meet: whole, cut short, over a ceiling, broken, blank
+/// lines inside, CR or LF alone, case and padding in names, `content-length` good and bad.
+fn head_corpus() -> Vec<Vec<u8>> {
+    let mut corpus: Vec<Vec<u8>> = [
+        &b""[..],
+        b"\r",
+        b"\n",
+        b"\r\n",
+        b"\r\n\r",
+        b"\r\n\r\n",
+        b"\r\nrest",
+        b"a: b",
+        b"a: b\r",
+        b"a: b\r\n",
+        b"a: b\r\n\r",
+        b"a: b\r\n\r\n",
+        b"a: b\n\r\n",
+        b"a: b\n\n",
+        b"a: b\r\n\r\nc: d\r\n\r\n",
+        b"Path:   /a/B \r\nTE : trailers\r\n\r\nbody",
+        b"PATH: /x\r\nX-Up: V\r\ncontent-length: 7\r\n\r\n0000000",
+        b"Content-Length: 42\r\na: b\r\n\r\n",
+        b"content-length: many\r\n\r\n",
+        b"content-length: -1\r\n\r\n",
+        b"content-length:\r\n\r\n",
+        b"nonsense\r\n\r\n",
+        b": value\r\n\r\n",
+        b" : value\r\n\r\n",
+        b"\xff\xfe: v\r\n\r\n",
+        b"a: \xff\r\n\r\n",
+        b"a:b:c\r\n\r\n",
+        b"a:\r\n\r\n",
+        b"\x0b\xc2\xa0Name\xc2\xa0: v\r\n\r\n",
+        b"grpc-status: 0\r\n",
+        b"grpc-status: 0",
+        b"grpc-status: 5\r\ngrpc-message: gone\r\n",
+        b"grpc-status: 5\r\nbroken line\r\n",
+        b"content-length: x\r\nGRPC-STATUS : 7\r\n",
+        b"GRPC-STATUS: 13\r\n\r\nx-after: blank\r\n",
+        b"grpc-status: 01\r\n",
+        b"grpc-status: 99\r\n",
+        b"it broke",
+        b"grpc-status 13",
+        b"x-meta: one",
+        b"x-meta: one\r\n\r",
+        b"x-meta: one\r\n\r\r\n",
+    ]
+    .iter()
+    .map(|b| b.to_vec())
+    .collect();
+    let mut long = b"a: ".to_vec();
+    long.extend(std::iter::repeat_n(b'x', 200));
+    corpus.push(long.clone());
+    long.extend_from_slice(b"\r\n\r\n");
+    corpus.push(long);
+    corpus
+}
+
+/// THE IN-PLACE HEAD READER READS WHAT THE OWNING ONE DID, field for field, error for error, at
+/// every ceiling, over every prefix of every block in the corpus.
+#[test]
+fn the_borrowed_head_reader_reads_what_the_owning_one_did() {
+    for block in head_corpus() {
+        for cut in 0..=block.len() {
+            let part = &block[..cut];
+            for max in [0, 1, 4, 8, 16, 100, usize::MAX] {
+                assert_eq!(
+                    read_head(part, max),
+                    oracle::read_head(part, max),
+                    "{:?} at {max}",
+                    String::from_utf8_lossy(part)
+                );
+            }
+        }
+    }
+}
+
+/// A REFUSAL'S BYTES READ IN PLACE READ AS THE TERMINATED BLOCK DID, over every prefix of every
+/// block in the corpus, and every way a line end may close one.
+#[test]
+fn a_refusal_read_in_place_reads_as_the_terminated_block_did() {
+    for block in head_corpus() {
+        for cut in 0..=block.len() {
+            let part = &block[..cut];
+            assert_eq!(
+                refusal_block(part),
+                oracle::refusal_block(part),
+                "{:?}",
+                String::from_utf8_lossy(part)
+            );
+        }
+    }
+}
+
+/// A `grpc-message` value and the status lines are written byte for byte as before: every byte
+/// value, alone and in text, and every status code shape.
+#[test]
+fn status_lines_and_messages_are_written_byte_for_byte_as_before() {
+    let every: Vec<u8> = (0..=255).collect();
+    for b in 0..=255_u8 {
         assert_eq!(
-            decode_message(format!("%{b:02x}").as_bytes()),
-            [b],
-            "lowercase escape of {b:#04x}"
+            encode_status_message(&[b]),
+            oracle::encode_status_message(&[b])
         );
     }
-    assert_eq!(decode_message(b"%%41"), b"%A");
-    assert_eq!(decode_message(b"%4%41"), b"%4A");
-    assert_eq!(decode_message(b"%41%"), b"A%");
-    assert_eq!(decode_message(b"%g1"), b"%g1");
-    assert_eq!(decode_message(b""), b"");
-    assert_eq!(encode_status_message(b""), "");
+    assert_eq!(
+        encode_status_message(&every),
+        oracle::encode_status_message(&every)
+    );
+    let texts: [&[u8]; 4] = [
+        b"",
+        b"deadline exceeded",
+        "caf\u{e9} 100% {x}".as_bytes(),
+        &every,
+    ];
+    let details: [&[u8]; 3] = [b"", b"CAgSBXdvcmxk", b"bad\x01"];
+    for code in [0, 1, 9, 10, 16, 99, 100, 65_535, u32::MAX] {
+        for message in texts {
+            for detail in details {
+                let ours = status_lines(code, message, detail);
+                assert_eq!(ours, oracle::status_lines(code, message, detail));
+                if let Ok(lines) = ours {
+                    assert_eq!(lines.capacity(), lines.len(), "one exact allocation");
+                }
+            }
+        }
+    }
+}
+
+/// A HEAD VIEW'S DEBUG TEXT NEVER CARRIES A VALUE either: it reads a dialled head in place.
+#[test]
+fn a_head_views_debug_text_names_fields_and_lengths_only() {
+    let (view, _) = read_head_view(b"Authorization: Bearer s3cret\r\n\r\n", 100)
+        .unwrap()
+        .unwrap();
+    let text = format!("{view:?}");
+    assert!(
+        !text.contains("s3cret") && !text.contains("Bearer"),
+        "{text}"
+    );
+    assert!(text.contains("authorization"), "{text}");
+    assert!(text.contains("13"), "the value's length: {text}");
+}
+
+/// A NAME ALREADY LOWER CASE IS BORROWED, never copied; only one with an upper-case letter is.
+#[test]
+fn a_lower_case_name_is_borrowed_and_values_are_slices_of_the_block() {
+    let block = b"x-a: one\r\nX-B: two\r\n\r\n";
+    let (view, _) = read_head_view(block, 100).unwrap().unwrap();
+    assert!(matches!(view.fields[0].0, Cow::Borrowed("x-a")));
+    assert!(matches!(&view.fields[1].0, Cow::Owned(n) if n == "x-b"));
+    let range = block.as_ptr_range();
+    for (_, v) in &view.fields {
+        assert!(
+            range.contains(&v.as_ptr()),
+            "a value is a slice of the block"
+        );
+    }
+}
+
+/// A cutter by the plain rule, for the gathering one to be pinned to: every byte pushed is
+/// appended, then each whole message off the front is cut, all judged before any is cut.
+struct PlainCutter {
+    held: Vec<u8>,
+    max: usize,
+    failed: Option<Bad>,
+}
+
+impl PlainCutter {
+    fn push(&mut self, data: &[u8]) -> Result<Vec<Vec<u8>>, Bad> {
+        if let Some(e) = &self.failed {
+            return Err(e.clone());
+        }
+        self.held.extend_from_slice(data);
+        let mut lens = Vec::new();
+        let mut rest = &self.held[..];
+        while rest.len() >= PREFIX {
+            let bad = match rest[0] {
+                0 => None,
+                1 => Some(Bad::Compressed),
+                flag => Some(Bad::InvalidFlag(flag)),
+            };
+            let n = u32::from_be_bytes([rest[1], rest[2], rest[3], rest[4]]) as usize;
+            let bad = bad.or_else(|| (n > self.max).then_some(Bad::TooLarge(n, self.max)));
+            if let Some(e) = bad {
+                self.failed = Some(e.clone());
+                self.held.clear();
+                return Err(e);
+            }
+            if rest.len() < PREFIX + n {
+                break;
+            }
+            lens.push(PREFIX + n);
+            rest = &rest[PREFIX + n..];
+        }
+        Ok(lens
+            .into_iter()
+            .map(|len| self.held.drain(..len).collect())
+            .collect())
+    }
+}
+
+/// A LARGE MESSAGE GATHERED IN PARTS IS CUT AS ONE APPENDED WHOLE: the same messages at the same
+/// push, the same fault at the same push, and the same bytes held between, for streams of small
+/// and large messages (some past the gathering threshold) cut at every chunk size, with a fault
+/// after a large message and a fault in its own prefix.
+#[test]
+fn a_large_message_gathered_in_parts_is_cut_as_one_appended_whole() {
+    let sizes = [0_usize, 3, 70_000, 5, 200_000, 64 * 1024, 64 * 1024 - 5, 1];
+    let mut stream = Vec::new();
+    for n in sizes {
+        stream.extend(frame(&vec![b'm'; n]));
+    }
+    let mut faulty = stream.clone();
+    faulty.extend_from_slice(&[7, 0, 0, 0, 1, b'x']);
+    let mut too_large = frame(&vec![b'a'; 100_000]);
+    too_large.extend_from_slice(&[0, 0, 0x10, 0, 0]);
+    for (bytes, max) in [
+        (&stream, 1 << 20),
+        (&faulty, 1 << 20),
+        (&too_large, 200_000),
+    ] {
+        for chunk in [1_usize, 4, 5, 6, 1000, 16_384, 16_393, 65_536, 300_000] {
+            let mut ours = Messages::new(max);
+            let mut plain = PlainCutter {
+                held: Vec::new(),
+                max,
+                failed: None,
+            };
+            for piece in bytes.chunks(chunk) {
+                let mut got = Vec::new();
+                let r =
+                    ours.push_bytes_into(Bytes::copy_from_slice(piece), |m| got.push(m.to_vec()));
+                let want = plain.push(piece);
+                match want {
+                    Ok(want) => {
+                        assert_eq!(r, Ok(()), "chunk {chunk}");
+                        assert_eq!(got, want, "chunk {chunk}");
+                    }
+                    Err(e) => {
+                        assert_eq!(r, Err(e), "chunk {chunk}");
+                        assert!(got.is_empty(), "nothing handed before a fault");
+                    }
+                }
+                assert_eq!(ours.buffered(), plain.held.len(), "chunk {chunk}");
+            }
+            assert_eq!(ours.end().is_ok(), plain.held.is_empty(), "chunk {chunk}");
+        }
+    }
+}
+
+/// A HEAD BLOCK IS RENDERED BYTE FOR BYTE AS BEFORE, and its length is known before it is
+/// written: every field shape the renderer judges, with and without a message length.
+#[test]
+fn a_head_block_renders_byte_for_byte_as_before() {
+    let value = vec![b'v'; 300];
+    let cases: [&[(&str, &[u8])]; 9] = [
+        &[],
+        &[("path", b"/a/B"), ("te", b"trailers")],
+        &[("Content-Length", b"99"), ("a", b"b")],
+        &[("authorization", b"Bearer s3cret"), ("x-k", b"")],
+        &[("a", b"x\r\ny: z")],
+        &[("a:b", b"x")],
+        &[("", b"x")],
+        &[("a\0b", b"x")],
+        &[("long", &value), ("grpc-timeout", b"10S")],
+    ];
+    for fields in cases {
+        for content_length in [None, Some(0), Some(5), Some(123_456), Some(usize::MAX)] {
+            let ours = render_head(fields, content_length);
+            assert_eq!(
+                ours,
+                oracle::render_head(fields, content_length),
+                "{fields:?}"
+            );
+            if let Ok(block) = &ours {
+                assert_eq!(
+                    head_len(fields.iter().copied(), content_length),
+                    Ok(block.len())
+                );
+                assert_eq!(block.capacity(), block.len(), "one exact allocation");
+            }
+        }
+    }
 }

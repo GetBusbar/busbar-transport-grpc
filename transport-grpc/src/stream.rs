@@ -42,6 +42,7 @@ use crate::msg::{self, Messages, PREFIX};
 use crate::transport::{
     not_the_hosts, stream_bound, Failure, OVER_BOUND, STREAM_HIGH_WATER, STREAM_LOW_WATER,
 };
+use busbar_contract::abi::sdk::HostBuf;
 
 /// The one stream a `SIDE_ACCEPT_STREAM` framing carries.
 pub const STREAM: u64 = 1;
@@ -166,12 +167,18 @@ impl StreamCall {
             return Err(bad(e.clone()));
         }
         // Every refusal the framer states is the call's own close, as on the connection side.
-        let got = self.messages.push(bytes).inspect_err(|e| {
-            self.refused = Some(e.clone());
-        });
-        for m in got.map_err(bad)? {
-            self.out.push_back(Piece::data(STREAM, m.slice(PREFIX..)));
-        }
+        let out = &mut self.out;
+        let got = self
+            .messages
+            .push_into(bytes, |mut m| {
+                // The payload alone: the view moves past the prefix (no copy, no new handle).
+                bytes::Buf::advance(&mut m, PREFIX);
+                out.push_back(Piece::data(STREAM, m));
+            })
+            .inspect_err(|e| {
+                self.refused = Some(e.clone());
+            });
+        got.map_err(bad)?;
         if end {
             self.messages
                 .end()
@@ -257,13 +264,13 @@ impl StreamCall {
         } else if let Some(why) = &self.cut {
             cut_lines(why)?
         } else {
-            match msg::refusal_block(bytes).map_err(Failure)? {
+            match msg::refusal_view(bytes).map_err(Failure)? {
                 Some(h) => {
                     let pairs: Vec<(&str, &[u8])> = h
                         .fields
                         .iter()
                         .filter(|(n, _)| !not_the_hosts(n))
-                        .map(|(n, v)| (n.as_str(), v.as_slice()))
+                        .map(|(n, v)| (n.as_ref(), *v))
                         .collect();
                     let mut lines =
                         msg::render_head(&pairs, None).map_err(|e| Failure(e.into()))?;
@@ -294,8 +301,7 @@ impl StreamCall {
                 status: Some(200),
                 ..Piece::fields(STREAM, bytes::Bytes::new())
             });
-            self.wire
-                .extend(format!("content-type: {}\r\n", msg::CONTENT_TYPE).as_bytes());
+            self.wire.extend(CONTENT_TYPE_LINE);
         }
         self.wire.extend(lines);
         Ok(())
@@ -336,6 +342,11 @@ impl StreamCall {
     }
 }
 
+/// The content-type line a trailers-only close leads with.
+const CONTENT_TYPE_LINE: &[u8] = b"content-type: application/grpc\r\n";
+const _: () =
+    assert!(CONTENT_TYPE_LINE.len() == "content-type: \r\n".len() + msg::CONTENT_TYPE.len());
+
 /// The closing lines of a call whose reply was cut for `why`.
 fn cut_lines(why: &str) -> Result<Vec<u8>, Failure> {
     msg::status_lines(u32::from(msg::RESOURCE_EXHAUSTED), why.as_bytes(), &[])
@@ -349,19 +360,25 @@ impl Owed for StreamCall {
 
     fn take_wire(&mut self, cap: usize) -> Vec<u8> {
         let n = cap.min(self.wire.len());
-        let taken = self.wire.drain(..n).collect();
-
-        // A reply given up (cut, or past its deadline) is never writable again.
-        if self.announced
-            && !self.closed
-            && self.cut.is_none()
-            && !self.timed_out
-            && self.wire.len() <= STREAM_LOW_WATER
-        {
-            self.announced = false;
-            self.out.push_back(Piece::writable(STREAM));
-        }
+        let mut taken = Vec::with_capacity(n);
+        let (a, b) = self.wire.as_slices();
+        let from_a = n.min(a.len());
+        taken.extend_from_slice(&a[..from_a]);
+        taken.extend_from_slice(&b[..n - from_a]);
+        self.wire.drain(..n);
+        self.took_wire();
         taken
+    }
+    /// Straight from the queue into the host's buffer, a slice at a time (no owned copy between,
+    /// and never a byte at a time).
+    fn wire_into(&mut self, into: &mut HostBuf<'_, u8>) {
+        let (a, b) = self.wire.as_slices();
+        let mut n = into.stream(a);
+        if n == a.len() {
+            n += into.stream(b);
+        }
+        self.wire.drain(..n);
+        self.took_wire();
     }
     fn wire_pending(&self) -> bool {
         !self.wire.is_empty()
@@ -378,6 +395,23 @@ impl Owed for StreamCall {
     }
     fn ended(&self) -> bool {
         self.closed && self.wire.is_empty() && self.out.is_empty()
+    }
+}
+
+impl StreamCall {
+    /// After wire bytes were taken: a reply answered full that drained to its low-water mark is
+    /// writable again, once.
+    fn took_wire(&mut self) {
+        // A reply given up (cut, or past its deadline) is never writable again.
+        if self.announced
+            && !self.closed
+            && self.cut.is_none()
+            && !self.timed_out
+            && self.wire.len() <= STREAM_LOW_WATER
+        {
+            self.announced = false;
+            self.out.push_back(Piece::writable(STREAM));
+        }
     }
 }
 
