@@ -66,9 +66,7 @@ pub fn runtime() -> tokio::runtime::Runtime {
 }
 
 pub fn linked() -> &'static Ops {
-    // SAFETY: `door()` answers the `'static` door of this crate.
-    #[allow(unused_unsafe)]
-    let d = unsafe { busbar_transport_grpc::door() };
+    let d = busbar_transport_grpc::door();
     // SAFETY: the door's `'static` table.
     unsafe { &*(*d).ops().cast::<Ops>() }
 }
@@ -106,7 +104,6 @@ pub fn dropped() -> (&'static Ops, &'static libloading::Library) {
     let door: libloading::Symbol<'_, unsafe extern "C" fn() -> *const Door> =
         unsafe { lib.get(DOOR_SYMBOL) }.expect("the door symbol");
     // SAFETY: the exported door takes no argument and answers a `'static` door.
-    #[allow(unused_unsafe)]
     let d = unsafe { door() };
     // SAFETY: the dropped-in door's `'static` table.
     (unsafe { &*(*d).ops().cast::<Ops>() }, lib)
@@ -275,7 +272,6 @@ pub unsafe fn call<I, O>(
         (*oh).size = size_of::<O>() as u32;
     }
     // SAFETY: the slot is the door's own, called with the `in` and `out` built above.
-    #[allow(unused_unsafe)]
     let raw = unsafe {
         (op.expect("every slot is filled"))(
             inst,

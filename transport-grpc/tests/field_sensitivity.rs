@@ -36,9 +36,7 @@ fn blob(value: &[u8]) -> Blob {
     }
 }
 fn ops() -> &'static Ops {
-    #[allow(unused_unsafe)]
-    // SAFETY: this crate's linked door takes no argument and returns its static table.
-    let door = unsafe { busbar_transport_grpc::door() };
+    let door = busbar_transport_grpc::door();
     // SAFETY: the linked door owns its static transport table.
     unsafe { &*(*door).ops().cast::<Ops>() }
 }
@@ -63,7 +61,6 @@ unsafe fn call<I, O>(
         };
         (*std::ptr::from_mut(output).cast::<OutHead>()).size = size_of::<O>() as u32;
     }
-    #[allow(unused_unsafe)]
     // SAFETY: all lent frames and their buffers remain live for the ABI crossing.
     unsafe {
         op.unwrap()(
