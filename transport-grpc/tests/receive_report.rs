@@ -5,6 +5,7 @@
 //! unread (`framer.retained_input`), so a host does not keep feeding a connection whose far end
 //! has stopped reading what it owes it.
 
+#[path = "common/receive_report.rs"]
 mod common;
 
 use busbar_contract::abi::mechanism::call::Outcome;

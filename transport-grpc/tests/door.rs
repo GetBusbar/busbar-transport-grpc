@@ -3,6 +3,7 @@
 
 //! THE `grpc` DOOR'S CONFORMANCE: the same door, compiled in and dropped in, driven the same way.
 
+#[path = "common/door.rs"]
 mod common;
 
 use std::time::Duration;
