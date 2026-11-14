@@ -201,11 +201,12 @@ fn the_retained_input_report_is_the_sdks_encoding() {
 }
 
 /// A TOKEN'S HASH SPREADS a counter's tokens over both the bucket bits and the tag byte, so the
-/// framing tables stay one probe deep.
+/// framing tables (keyed by the fleet's foldhash) stay one probe deep.
 #[test]
 fn token_hashes_spread_sequential_tokens() {
-    use std::hash::{BuildHasher, BuildHasherDefault};
-    let build = BuildHasherDefault::<super::TokenHasher>::default();
+    use std::hash::BuildHasher;
+    let table = super::Tokens::<()>::default();
+    let build = table.hasher();
     let hashes: Vec<u64> = (1..=4096_u64).map(|t| build.hash_one(t)).collect();
     let low: std::collections::HashSet<u64> = hashes.iter().map(|h| h & 4095).collect();
     let top: std::collections::HashSet<u64> = hashes.iter().map(|h| h >> 57).collect();

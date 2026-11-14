@@ -5,8 +5,6 @@
 //! and one slot call. Each test's own support root (`common/<test>.rs`) adds the layers only it
 //! drives: the dropped-in door, the test host, its ingest, and the tonic peer.
 
-#![allow(unsafe_code, missing_docs)]
-
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 

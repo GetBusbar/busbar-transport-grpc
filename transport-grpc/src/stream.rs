@@ -264,16 +264,14 @@ impl StreamCall {
         } else {
             match msg::refusal_view(bytes).map_err(Failure)? {
                 Some(h) => {
-                    let pairs: Vec<(&str, &[u8])> = h
-                        .fields
-                        .iter()
-                        .filter(|(n, _)| !not_the_hosts(n))
-                        .map(|(n, v)| (n.as_ref(), *v))
-                        .collect();
-                    let mut lines =
-                        msg::render_head(&pairs, None).map_err(|e| Failure(e.into()))?;
-                    lines.truncate(lines.len() - 2);
-                    lines
+                    msg::check_fields(
+                        h.fields
+                            .iter()
+                            .filter(|(n, _)| !not_the_hosts(n))
+                            .map(|(n, v)| (&**n, *v)),
+                    )
+                    .map_err(|e| Failure(e.into()))?;
+                    Close::Block(h)
                 }
                 None if status != 0 => {
                     u16::try_from(status)
@@ -310,7 +308,7 @@ impl StreamCall {
                     h.fields
                         .iter()
                         .filter(|(n, _)| !not_the_hosts(n))
-                        .map(|(n, v)| (n.as_str(), v.as_slice())),
+                        .map(|(n, v)| (&**n, *v)),
                 );
                 Ok(())
             }
@@ -362,17 +360,90 @@ impl StreamCall {
     }
 }
 
+/// How a refused call closes.
+enum Close<'a> {
+    /// Past its deadline.
+    Deadline,
+    /// Its body was refused for what it is.
+    Refused,
+    /// Its reply was cut.
+    Cut,
+    /// The block of fields the refusal states, read in place.
+    Block(msg::HeadView<'a>),
+    /// The refusal's neutral status, mapped.
+    Neutral,
+    /// The refusal's bytes, as words.
+    Words,
+}
+
 /// The content-type line a trailers-only close leads with.
 const CONTENT_TYPE_LINE: &[u8] = b"content-type: application/grpc\r\n";
 const _: () =
     assert!(CONTENT_TYPE_LINE.len() == "content-type: \r\n".len() + msg::CONTENT_TYPE.len());
 
-/// The closing lines of a call whose reply was cut for `why`.
-fn cut_lines(wire: &mut Vec<u8>, why: &str) -> Result<(), &'static str> {
+/// The closing lines of a call past its deadline.
+fn deadline_lines(wire: &mut Vec<u8>) -> Result<(), &'static str> {
+    msg::status_lines_into(
+        wire,
+        u32::from(msg::DEADLINE_EXCEEDED),
+        b"deadline exceeded",
+        &[],
+    )
+}
+
+/// Why a reply was cut ([`StreamCall::cut_reply`]): the close states it, and the failure handed
+/// to the host, in the same words.
+#[derive(Clone, Copy, Debug)]
+enum Cut {
+    /// Its queue went past its bound ([`OVER_BOUND`]).
+    OverBound,
+    /// Its message is this many bytes, longer than a gRPC length prefix states.
+    TooLong(usize),
+}
+
+/// [`Cut::TooLong`]'s words, before its count.
+const TOO_LONG_LEAD: &str = "the reply message is ";
+/// [`Cut::TooLong`]'s words, after its count.
+const TOO_LONG_TAIL: &str = " bytes, longer than a gRPC length prefix states";
+/// The most bytes [`Cut::words`] writes.
+const CUT_WORDS_MAX: usize = TOO_LONG_LEAD.len() + msg::DECIMAL_MAX + TOO_LONG_TAIL.len();
+
+impl Cut {
+    /// The cut's words, written at the front of `buf`.
+    fn words(self, buf: &mut [u8; CUT_WORDS_MAX]) -> &[u8] {
+        match self {
+            Self::OverBound => OVER_BOUND.as_bytes(),
+            Self::TooLong(len) => {
+                let mut digits = [0_u8; msg::DECIMAL_MAX];
+                let digits = msg::decimal_text(len as u64, &mut digits);
+                let mut at = 0;
+                for piece in [TOO_LONG_LEAD.as_bytes(), digits, TOO_LONG_TAIL.as_bytes()] {
+                    buf[at..at + piece.len()].copy_from_slice(piece);
+                    at += piece.len();
+                }
+                &buf[..at]
+            }
+        }
+    }
+
+    /// The failure the cut is reported to the host as, in [`Cut::words`].
+    fn failure(self) -> Failure {
+        match self {
+            Self::OverBound => Failure(OVER_BOUND.into()),
+            Self::TooLong(len) => {
+                Failure::words(format_args!("{TOO_LONG_LEAD}{len}{TOO_LONG_TAIL}"))
+            }
+        }
+    }
+}
+
+/// The closing lines of a call whose reply was cut, for `cut`.
+fn cut_lines(wire: &mut Vec<u8>, cut: Cut) -> Result<(), &'static str> {
+    let mut words = [0_u8; CUT_WORDS_MAX];
     msg::status_lines_into(
         wire,
         u32::from(msg::RESOURCE_EXHAUSTED),
-        why.as_bytes(),
+        cut.words(&mut words),
         &[],
     )
 }
@@ -384,23 +455,19 @@ impl Owed for StreamCall {
 
     fn take_wire(&mut self, cap: usize) -> Vec<u8> {
         let n = cap.min(self.wire.len());
-        let mut taken = Vec::with_capacity(n);
-        let (a, b) = self.wire.as_slices();
-        let from_a = n.min(a.len());
-        taken.extend_from_slice(&a[..from_a]);
-        taken.extend_from_slice(&b[..n - from_a]);
-        self.wire.drain(..n);
+        let taken = if n == self.wire.len() {
+            std::mem::take(&mut self.wire)
+        } else {
+            let rest = self.wire.split_off(n);
+            std::mem::replace(&mut self.wire, rest)
+        };
         self.took_wire();
         taken
     }
-    /// Straight from the queue into the host's buffer, a slice at a time (no owned copy between,
-    /// and never a byte at a time).
+    /// Straight from the queue into the host's buffer (no owned copy between, and never a byte
+    /// at a time).
     fn wire_into(&mut self, into: &mut HostBuf<'_, u8>) {
-        let (a, b) = self.wire.as_slices();
-        let mut n = into.stream(a);
-        if n == a.len() {
-            n += into.stream(b);
-        }
+        let n = into.stream(self.wire.as_slice());
         self.wire.drain(..n);
         self.took_wire();
     }
