@@ -2974,10 +2974,11 @@ fn accepted_headers_and_resets_wait_for_the_host_to_drain() {
         super::Reply::default(),
         accepted.now_ns,
     ));
-    let mut out = std::collections::VecDeque::from([Piece::data(
+    let mut out = std::collections::VecDeque::new();
+    out.push_back(Piece::data(
         99,
         bytes::Bytes::from(vec![0; super::INBOUND_HIGH_WATER]),
-    )]);
+    ));
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     for _ in 0..3 {
         let mut room = super::Room::of(&out, 0);
