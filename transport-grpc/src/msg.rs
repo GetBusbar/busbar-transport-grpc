@@ -676,15 +676,16 @@ pub fn render_head(
         if name.eq_ignore_ascii_case("content-length") {
             continue;
         }
-        out.extend_from_slice(name.as_bytes());
-        out.extend_from_slice(b": ");
-        out.extend_from_slice(value);
-        out.extend_from_slice(b"\r\n");
+        // Through the SDK's one wiping growth path (LINT-RULES LR-117).
+        busbar_contract::secure::append(&mut out, name.as_bytes());
+        busbar_contract::secure::append(&mut out, b": ");
+        busbar_contract::secure::append(&mut out, value);
+        busbar_contract::secure::append(&mut out, b"\r\n");
     }
     if let Some(n) = content_length {
-        out.extend_from_slice(format!("content-length: {n}\r\n").as_bytes());
+        busbar_contract::secure::append(&mut out, format!("content-length: {n}\r\n").as_bytes());
     }
-    out.extend_from_slice(b"\r\n");
+    busbar_contract::secure::append(&mut out, b"\r\n");
     Ok(std::mem::take(&mut *out))
 }
 
