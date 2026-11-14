@@ -307,6 +307,7 @@ dependencies = [
  "hyper-util",
  "jsonschema",
  "memchr",
+ "percent-encoding",
  "rcgen",
  "rustls",
  "serde_json",

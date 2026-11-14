@@ -4,7 +4,8 @@
 //! THE `grpc` DOOR: this transport as a FRAMER on the transport kind's table
 //! (`busbar_contract::abi::transport`), compiled in or dropped in through the one door.
 
-use foldhash::{HashMap, HashMapExt};
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -87,10 +88,7 @@ pub struct Instance {
     posture: Mutex<Posture>,
     framings: Mutex<Tokens<Arc<Mutex<Conn>>>>,
     /// The one-stream framings (`SIDE_ACCEPT_STREAM`), by the same token space.
-    calls: Mutex<HashMap<u64, Arc<Mutex<StreamCall>>>>,
-    /// `cancel`'s snapshot of the framings, reused: taken under the table's lock, visited with
-    /// the table unlocked, and emptied before `cancel` answers so no framing outlives its close.
-    cancel_scratch: Mutex<Vec<Arc<Mutex<Conn>>>>,
+    calls: Mutex<Tokens<Arc<Mutex<StreamCall>>>>,
     next: AtomicU64,
 }
 
@@ -199,12 +197,8 @@ macro_rules! slot {
             fn call(
                 $inst: sdk::Instance<'_, State, busbar_contract::plugin::markers::TransportKind>,
                 $input: Lent<'_, $in>,
-                mut $o: Out<'_, $out>,
-            ) -> Outcome {
-                // Most slots only answer through `o`; this keeps it `mut` for the ones that fill it.
-                let _ = &mut $o;
-                $body
-            }
+                $o: Out<'_, $out>,
+            ) -> Outcome $body
         }
     };
 }
@@ -221,9 +215,8 @@ impl Life for Instance {
     fn open(settings: &[u8], _: &[&[u8]], _: u64) -> Result<Self, Refusal> {
         Ok(Self {
             posture: Mutex::new(read_settings(settings)?),
-            framings: Mutex::new(HashMap::new()),
-            calls: Mutex::new(HashMap::new()),
-            cancel_scratch: Mutex::new(Vec::new()),
+            framings: Mutex::new(Tokens::default()),
+            calls: Mutex::new(Tokens::default()),
             next: AtomicU64::new(1),
         })
     }
@@ -243,13 +236,13 @@ slot!(
         let mut partial = false;
         let mut busy = false;
         if let Some(inst) = mine(&p) {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: only cancel visits every framing, the host aborting a parked op; it snapshots the table so no framing is locked while the table is"
-            )]
-            let framings: Vec<_> = inst.framings.lock().unwrap_or_else(PoisonError::into_inner)
-                .values().cloned().collect();
-            for framing in framings {
+            // Only cancel visits every framing: it snapshots the table into its reused buffer so no
+            // framing is locked while the table is.
+            let mut framings = inst.cancel_scratch.lock().unwrap_or_else(PoisonError::into_inner);
+            framings.clear();
+            framings.extend(inst.framings.lock().unwrap_or_else(PoisonError::into_inner)
+                .values().cloned());
+            for framing in framings.iter() {
                 match framing.try_lock() {
                     Ok(mut conn) => partial |= conn.cancel_policy(i.ticket),
                     Err(std::sync::TryLockError::Poisoned(error)) => partial |= error.into_inner().cancel_policy(i.ticket),
@@ -340,7 +333,7 @@ slot!(
                     return Outcome::Failed;
                 }
             };
-            Some(msg::timeout_parts(deadline.saturating_sub(reading.mono_ns)))
+            Some(deadline.saturating_sub(reading.mono_ns))
         };
         let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
         let host = host.trim_start_matches('[').trim_end_matches(']');
@@ -350,25 +343,26 @@ slot!(
         o.set(|x| &x.has_name, 1);
         let (mut a, mut n, mut l) = (i.authority_buf(), i.name_buf(), i.alpn_buf());
         let mut d = i.defaults_buf();
-        let mut digits = [0_u8; msg::DECIMAL_MAX];
-        if host.contains(':') {
+        // The authority, `host:port` (an IPv6 host in brackets), written straight into the
+        // host's buffer a piece at a time: the buffer counts every piece as one text.
+        let v6 = host.contains(':');
+        let mut digits = [0_u8; 5];
+        if v6 {
             a.extend(b"[");
-            a.extend(host.as_bytes());
-            a.extend(b"]:");
-        } else {
-            a.extend(host.as_bytes());
-            a.extend(b":");
         }
-        a.extend(msg::decimal(&mut digits, u64::from(port)));
+        a.extend(host.as_bytes());
+        a.extend(if v6 { &b"]:"[..] } else { b":" });
+        a.extend(crate::transport::decimal_u16(port, &mut digits));
         n.extend(host.as_bytes());
         l.extend(offer);
         // Zero capacity is a short buffer too: every host receives the complete defaults
         // before authentication signs the request.
         d.extend(DEFAULT_LINES.as_bytes());
-        if let Some((count, unit)) = timeout {
+        if let Some(remaining) = timeout_line {
+            let mut text = [0_u8; msg::TIMEOUT_TEXT_MAX];
             d.extend(b"grpc-timeout: ");
-            d.extend(msg::decimal(&mut digits, count));
-            d.extend(&[unit, b'\r', b'\n']);
+            d.extend(msg::timeout_text(remaining, &mut text));
+            d.extend(b"\r\n");
         }
         // One short answer for every buffer, each at its full size. The framer's own lines are
         // owed to every call, so a lent defaults buffer too small for them is a short answer too.
