@@ -35,6 +35,8 @@ bytes = { workspace = true }
 h2 = { workspace = true }
 # A head block may carry an auth's credential lines: the copies this framer owns are wiped.
 zeroize = { workspace = true }
+# The request path's hash maps and sets: the fleet's foldhash aliases, not SipHash.
+foldhash = { workspace = true }
 
 [dev-dependencies]
 # The settings-schema tests read the published schema and settings as JSON.
