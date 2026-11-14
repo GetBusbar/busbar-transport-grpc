@@ -2751,9 +2751,9 @@ fn sensitive_query_targets_fail_before_request_construction() {
 
 #[test]
 fn head_buffer_growth_preserves_credentials_until_consumed() {
-    let mut head = super::HeadBuf::new(Vec::with_capacity(1));
-    super::extend_wiped(&mut head, b"authorization: secret");
-    super::extend_wiped(&mut head, b"\r\nx-other: value\r\n\r\n");
+    let mut head = super::HeadBuf::with_capacity(1).expect("one byte");
+    head.extend_from_slice(b"authorization: secret");
+    head.extend_from_slice(b"\r\nx-other: value\r\n\r\n");
     assert_eq!(
         head.as_slice(),
         b"authorization: secret\r\nx-other: value\r\n\r\n"

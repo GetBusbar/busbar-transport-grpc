@@ -1056,12 +1056,13 @@ pub fn render_head(
     content_length: Option<usize>,
 ) -> Result<Vec<u8>, &'static str> {
     let len = head_len(fields.iter().copied(), content_length)?;
-    let mut out = zeroize::Zeroizing::new(Vec::with_capacity(len));
+    let mut out = busbar_contract::secure::SecureVec::with_capacity(len)
+        .map_err(|_| "no memory for the head block")?;
+    // Through the SDK's wiping buffer (LINT-RULES LR-117).
     write_head(fields.iter().copied(), content_length, |b| {
-        // Through the SDK's one wiping growth path (LINT-RULES LR-117).
-        busbar_contract::secure::append(&mut out, b);
+        out.extend_from_slice(b)
     });
-    Ok(std::mem::take(&mut *out))
+    Ok(out.into_vec())
 }
 
 /// The length of the head block [`render_head`] renders for `fields`, judged as it judges them:

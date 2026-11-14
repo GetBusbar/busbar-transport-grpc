@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use crate::hyper_io::{extend_wiped, field_block, held_bytes, HeadWords, HostIo, Owed, Piece};
+use crate::hyper_io::{field_block, held_bytes, HeadWords, HostIo, Owed, Piece};
 use busbar_contract::abi::host::service::UnitRef;
 use busbar_contract::abi::mechanism::ticket::Ticket;
 use busbar_contract::abi::sdk::services::{HeadViewArgs, RefusalCopy};
@@ -37,7 +37,7 @@ use crate::msg::{self, HeadView, Messages};
 /// A head block the host emitted, held until it is whole: wiped when it drops, since a dialled
 /// head carries the auth's credential lines (TSEAL: until the attach slot is sealed, credentials
 /// reach the framer as plaintext, and the framer wipes the copies it owns).
-type HeadBuf = zeroize::Zeroizing<Vec<u8>>;
+type HeadBuf = busbar_contract::secure::SecureVec;
 
 /// HTTP/2 flow-control windows a connection declares, in bytes: `SETTINGS_INITIAL_WINDOW_SIZE` per
 /// stream, and the connection window.
@@ -724,7 +724,7 @@ impl Conn {
                     // out of) the head buffer. Only a block split across emits is gathered there.
                     let mut held = std::mem::take(&mut s.head_buf);
                     if !held.is_empty() {
-                        extend_wiped(&mut held, bytes);
+                        held.extend_from_slice(bytes);
                     }
                     let block: &[u8] = if held.is_empty() { bytes } else { &held };
                     let read = match msg::read_head_view(block, max) {
@@ -734,7 +734,7 @@ impl Conn {
                     match read {
                         Ok(None) => {
                             if held.is_empty() {
-                                extend_wiped(&mut held, bytes);
+                                held.extend_from_slice(bytes);
                             }
                             s.head_buf = held;
                             return Ok(());
@@ -1104,7 +1104,7 @@ impl DialStream {
                 // never through the wiped head buffer. A block split across emits is gathered.
                 let mut held = std::mem::take(buf);
                 if !held.is_empty() {
-                    extend_wiped(&mut held, bytes);
+                    held.extend_from_slice(bytes);
                 }
                 let block: &[u8] = if held.is_empty() { bytes } else { &held };
                 let Some((head, took)) = msg::read_head_view(block, max)? else {
@@ -1112,7 +1112,7 @@ impl DialStream {
                         return Err("the frame ended inside the head block".into());
                     }
                     if held.is_empty() {
-                        extend_wiped(&mut held, bytes);
+                        held.extend_from_slice(bytes);
                     }
                     *buf = held;
                     return Ok(());
@@ -2077,7 +2077,7 @@ impl Accept {
             head: Some(words),
             ..Piece::fields(
                 id,
-                held_bytes(HeadBuf::new(field_block(req.headers(), &[]))),
+                held_bytes(HeadBuf::from(field_block(req.headers(), &[]))),
             )
         });
         self.calls
