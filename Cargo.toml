@@ -34,6 +34,20 @@ repository = "https://github.com/GetBusbar/busbar-transport-grpc"
 # today trips as needless_update. Members take it with `[lints] workspace = true`.
 [workspace.lints.clippy]
 needless_update = "allow"
+# Fleet bad-pattern rules (clippy.toml block). The list is raised to deny only inside module trees that
+# carry the request-path marker; everywhere else these three stay off.
+disallowed_macros = "allow"
+disallowed_methods = "allow"
+disallowed_types = "allow"
+# Always on, every crate and target: each one's suggested fix is itself allowed.
+assigning_clones = "deny"
+cloned_instead_of_copied = "deny"
+stable_sort_primitive = "deny"
+unnecessary_to_owned = "deny"
+mutex_atomic = "deny"
+rc_buffer = "deny"
+large_stack_arrays = "deny"
+large_futures = "deny"
 
 [workspace.dependencies]
 busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "0c9e61af5c56bd8f3e4e4fd75bfcc7130dfc8a88" }

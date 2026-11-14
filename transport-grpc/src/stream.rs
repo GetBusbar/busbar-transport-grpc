@@ -52,9 +52,8 @@ pub struct StreamCall {
     /// The largest message payload read from the far end; it also sizes the reply's queue bound.
     max: usize,
     writing: Vec<u8>,
-    /// The bytes owed the host's wire, taken from the front ([`Owed::take_wire`]): a deque, so a
-    /// partial take copies only what it takes, never the rest.
-    wire: VecDeque<u8>,
+    /// The bytes owed the host's wire, taken from the front ([`Owed::take_wire`]).
+    wire: Vec<u8>,
     out: VecDeque<Piece>,
     /// A reply message went out: a close is trailers, not the whole answer.
     answered: bool,
@@ -117,7 +116,7 @@ impl StreamCall {
             messages: Messages::new(max),
             max,
             writing: Vec::new(),
-            wire: VecDeque::new(),
+            wire: Vec::new(),
             out: VecDeque::new(),
             answered: false,
             closed: false,
@@ -161,17 +160,20 @@ impl StreamCall {
 
     /// The call's body bytes (`end` = its last): each message they complete is a piece.
     pub fn ingest(&mut self, bytes: &[u8], end: bool) -> Result<(), Failure> {
-        let bad = |e: msg::Bad| Failure(e.to_string());
+        let bad = |e: msg::Bad| Failure::words(format_args!("{e}"));
         if let Some(e @ msg::Bad::Encoding(_)) = &self.refused {
             return Err(bad(e.clone()));
         }
         // Every refusal the framer states is the call's own close, as on the connection side.
-        let got = self.messages.push(bytes).inspect_err(|e| {
-            self.refused = Some(e.clone());
-        });
-        for m in got.map_err(bad)? {
-            self.out.push_back(Piece::data(STREAM, m.slice(PREFIX..)));
-        }
+        let out = &mut self.out;
+        self.messages
+            .push_slice(bytes, |m| {
+                out.push_back(Piece::data(STREAM, m.slice(PREFIX..)));
+            })
+            .inspect_err(|e| {
+                self.refused = Some(e.clone());
+            })
+            .map_err(bad)?;
         if end {
             self.messages
                 .end()
@@ -204,9 +206,9 @@ impl StreamCall {
         }
         let len = self.writing.len().saturating_add(bytes.len());
         let Some(prefix) = msg::prefix(len) else {
-            return Err(self.cut_reply(format!(
+            return Err(self.cut_reply(msg::words(format_args!(
                 "the reply message is {len} bytes, longer than a gRPC length prefix states"
-            )));
+            ))));
         };
         self.wire.extend(prefix);
         self.wire.extend(std::mem::take(&mut self.writing));
@@ -238,6 +240,7 @@ impl StreamCall {
     /// far end never takes a reply missing a message for a whole one).
     fn cut_reply(&mut self, why: String) -> Failure {
         self.writing = Vec::new();
+        // busbar:expect(bp::clone_alloc, reason = "error: a cut reply keeps its words for the close and reports them to the host once")
         self.cut = Some(why.clone());
         Failure(why)
     }
@@ -249,42 +252,34 @@ impl StreamCall {
         if self.closed {
             return Ok(());
         }
-        let lines = if self.timed_out {
-            msg::status_lines(u32::from(msg::DEADLINE_EXCEEDED), b"deadline exceeded", &[])
-                .map_err(|e| Failure(e.into()))?
-        } else if let Some(e) = &self.refused {
-            e.close_lines().map_err(|e| Failure(e.into()))?
-        } else if let Some(why) = &self.cut {
-            cut_lines(why)?
+        // How the call closes is settled, and everything that can fail checked, before a byte is
+        // queued.
+        let close = if self.timed_out {
+            Close::Deadline
+        } else if self.refused.is_some() {
+            Close::Refused
+        } else if self.cut.is_some() {
+            Close::Cut
         } else {
             match msg::refusal_block(bytes).map_err(Failure)? {
                 Some(h) => {
-                    let pairs: Vec<(&str, &[u8])> = h
-                        .fields
-                        .iter()
-                        .filter(|(n, _)| !not_the_hosts(n))
-                        .map(|(n, v)| (n.as_str(), v.as_slice()))
-                        .collect();
-                    let mut lines =
-                        msg::render_head(&pairs, None).map_err(|e| Failure(e.into()))?;
-                    lines.truncate(lines.len() - 2);
-                    lines
+                    msg::check_fields(
+                        h.fields
+                            .iter()
+                            .filter(|(n, _)| !not_the_hosts(n))
+                            .map(|(n, v)| (n.as_str(), v.as_slice())),
+                    )
+                    .map_err(|e| Failure(e.into()))?;
+                    Close::Block(h)
                 }
                 None if status != 0 => {
                     u16::try_from(status)
                         .ok()
                         .filter(|s| (200..=599).contains(s))
-                        .ok_or(Failure("the host refusal has an invalid status".into()))?;
-                    msg::status_lines(
-                        u32::from(msg::status_of_refusal(status)),
-                        msg::refusal_message(status).as_bytes(),
-                        &[],
-                    )
-                    .map_err(|e| Failure(e.into()))?
+                        .ok_or_else(|| Failure("the host refusal has an invalid status".into()))?;
+                    Close::Neutral
                 }
-
-                None => msg::status_lines(u32::from(msg::UNKNOWN), bytes, &[])
-                    .map_err(|e| Failure(e.into()))?,
+                None => Close::Words,
             }
         };
 
@@ -294,11 +289,44 @@ impl StreamCall {
                 status: Some(200),
                 ..Piece::fields(STREAM, bytes::Bytes::new())
             });
-            self.wire
-                .extend(format!("content-type: {}\r\n", msg::CONTENT_TYPE).as_bytes());
+            self.wire.extend(b"content-type: ");
+            self.wire.extend(msg::CONTENT_TYPE.as_bytes());
+            self.wire.extend(b"\r\n");
         }
-        self.wire.extend(lines);
-        Ok(())
+        let queued = match close {
+            Close::Deadline => deadline_lines(&mut self.wire),
+            Close::Refused => match &self.refused {
+                Some(e) => e.close_lines_into(&mut self.wire),
+                None => Ok(()),
+            },
+            Close::Cut => match &self.cut {
+                Some(why) => cut_lines(&mut self.wire, why),
+                None => Ok(()),
+            },
+            Close::Block(h) => {
+                msg::write_fields(
+                    &mut self.wire,
+                    h.fields
+                        .iter()
+                        .filter(|(n, _)| !not_the_hosts(n))
+                        .map(|(n, v)| (n.as_str(), v.as_slice())),
+                );
+                Ok(())
+            }
+            Close::Neutral => {
+                let mut text = [0_u8; msg::REFUSAL_MESSAGE_MAX];
+                msg::status_lines_into(
+                    &mut self.wire,
+                    u32::from(msg::status_of_refusal(status)),
+                    msg::refusal_message_bytes(status, &mut text),
+                    &[],
+                )
+            }
+            Close::Words => {
+                msg::status_lines_into(&mut self.wire, u32::from(msg::UNKNOWN), bytes, &[])
+            }
+        };
+        queued.map_err(|e| Failure(e.into()))
     }
 
     /// Close the call with the unit's final status (`status` in gRPC's numbering, its message and
@@ -316,30 +344,57 @@ impl StreamCall {
             return Err(Failure("finish: the reply ended inside a message".into()));
         }
 
-        let lines = if self.timed_out {
-            msg::status_lines(u32::from(msg::DEADLINE_EXCEEDED), b"deadline exceeded", &[])
-                .map_err(|e| Failure(e.into()))?
+        // The lines are queued before the call is marked closed: a refused status leaves it open.
+        let queued = if self.timed_out {
+            deadline_lines(&mut self.wire)
         } else if let Some(e) = &self.refused {
-            e.close_lines().map_err(|e| Failure(e.into()))?
+            e.close_lines_into(&mut self.wire)
+        } else if let Some(why) = &self.cut {
+            cut_lines(&mut self.wire, why)
         } else {
-            match &self.cut {
-                Some(why) => cut_lines(why)?,
-                None => {
-                    msg::status_lines(status, message, details).map_err(|e| Failure(e.into()))?
-                }
-            }
+            msg::status_lines_into(&mut self.wire, status, message, details)
         };
+        queued.map_err(|e| Failure(e.into()))?;
         self.writing = Vec::new();
         self.closed = true;
-        self.wire.extend(lines);
         Ok(())
     }
 }
 
+/// How a refused call closes.
+enum Close {
+    /// Past its deadline.
+    Deadline,
+    /// Its body was refused for what it is.
+    Refused,
+    /// Its reply was cut.
+    Cut,
+    /// The block of fields the refusal states.
+    Block(msg::Head),
+    /// The refusal's neutral status, mapped.
+    Neutral,
+    /// The refusal's bytes, as words.
+    Words,
+}
+
+/// The closing lines of a call past its deadline.
+fn deadline_lines(wire: &mut Vec<u8>) -> Result<(), &'static str> {
+    msg::status_lines_into(
+        wire,
+        u32::from(msg::DEADLINE_EXCEEDED),
+        b"deadline exceeded",
+        &[],
+    )
+}
+
 /// The closing lines of a call whose reply was cut for `why`.
-fn cut_lines(why: &str) -> Result<Vec<u8>, Failure> {
-    msg::status_lines(u32::from(msg::RESOURCE_EXHAUSTED), why.as_bytes(), &[])
-        .map_err(|e| Failure(e.into()))
+fn cut_lines(wire: &mut Vec<u8>, why: &str) -> Result<(), &'static str> {
+    msg::status_lines_into(
+        wire,
+        u32::from(msg::RESOURCE_EXHAUSTED),
+        why.as_bytes(),
+        &[],
+    )
 }
 
 impl Owed for StreamCall {
@@ -349,7 +404,12 @@ impl Owed for StreamCall {
 
     fn take_wire(&mut self, cap: usize) -> Vec<u8> {
         let n = cap.min(self.wire.len());
-        let taken = self.wire.drain(..n).collect();
+        let taken = if n == self.wire.len() {
+            std::mem::take(&mut self.wire)
+        } else {
+            let rest = self.wire.split_off(n);
+            std::mem::replace(&mut self.wire, rest)
+        };
 
         // A reply given up (cut, or past its deadline) is never writable again.
         if self.announced
