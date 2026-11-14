@@ -13,14 +13,13 @@
 //! (the least of several runs), the numbers that stay stable on a shared machine. A counting
 //! global allocator lives in this bench binary only. Run one case with an argument naming it.
 
-#![allow(unsafe_code, clippy::cast_possible_truncation)]
-
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use busbar_contract::abi::mechanism::call::{AbiStr, Blob, Field, InHead, Op, OutHead, Outcome};
+use busbar_contract::abi::mechanism::door::Door;
 use busbar_contract::abi::mechanism::lifecycle::{slot as life, OpenIn, OpenOut, ReleaseIn};
 use busbar_contract::abi::transport::{
     slot, BeginIn, EmitIn, EncodeIn, FinishIn, FramePiece, FramerOut, FramerSink, FramingIn,
@@ -205,9 +204,11 @@ fn by_op_report(iters: u64) {
 }
 
 fn ops() -> &'static Ops {
-    #[allow(unused_unsafe)]
+    // Taken as an `unsafe` fn pointer so the call reads the same whether the contract's door is
+    // declared safe or `unsafe`.
+    let door: unsafe extern "C" fn() -> &'static Door = busbar_transport_grpc::door;
     // SAFETY: `door()` answers the `'static` door of this crate.
-    let d = unsafe { busbar_transport_grpc::door() };
+    let d = unsafe { door() };
     // SAFETY: the door's `'static` table.
     unsafe { &*(*d).ops().cast::<Ops>() }
 }
