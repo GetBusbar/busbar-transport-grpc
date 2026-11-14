@@ -69,6 +69,13 @@ pub struct Posture {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure(pub String);
 
+impl Failure {
+    /// A failure worded from `args`.
+    pub(crate) fn words(args: std::fmt::Arguments<'_>) -> Self {
+        Self(msg::words(args))
+    }
+}
+
 /// The host selects an immutable loan and admits a matched no-auth request before it is framed.
 pub(crate) trait Admission {
     fn ticket(&self) -> Ticket;
@@ -428,11 +435,14 @@ impl Conn {
             return Err(Failure("not a target".into()));
         };
 
-        let authority = authority
+        let host = authority
             .as_str()
             .rsplit_once('@')
             .map_or(authority.as_str(), |(_, host)| host);
-        let base = format!("{scheme}://{authority}");
+        let origin = Origin {
+            scheme: scheme.clone(),
+            authority: host.parse().map_err(|_| Failure("not a target".into()))?,
+        };
         let io = HostIo::new(now_ns);
         let conn_err = Arc::new(Mutex::new(None));
         let conn_done = Arc::new(AtomicBool::new(false));
@@ -473,7 +483,7 @@ impl Conn {
             side: Side::Dial(Dial {
                 handshake: Some(handshake),
                 sender: None,
-                base,
+                origin,
                 calls: Vec::new(),
                 ended: Ended::default(),
             }),
@@ -533,6 +543,7 @@ impl Conn {
                 ended: Ended::default(),
                 policy: None,
                 waiting: VecDeque::new(),
+                arrived: VecDeque::new(),
                 now_ns,
                 intake: VecDeque::new(),
             }),
@@ -623,7 +634,7 @@ impl Conn {
         end: bool,
         deadline_ns: u64,
         now_ns: u64,
-        sensitive: SensitiveFields,
+        sensitive: &SensitiveFields,
     ) -> Result<(), Failure> {
         self.emit_marked(stream, bytes, end, deadline_ns, now_ns, Some(sensitive))
     }
@@ -635,7 +646,7 @@ impl Conn {
         end: bool,
         deadline_ns: u64,
         now_ns: u64,
-        sensitive: Option<SensitiveFields>,
+        sensitive: Option<&SensitiveFields>,
     ) -> Result<(), Failure> {
         let max = self
             .posture
@@ -661,20 +672,18 @@ impl Conn {
                             deadline_ns
                         };
                         let mut call = DialStream::new(timer.sleep_until_ns(at));
-                        call.sensitive = sensitive.clone().unwrap_or_default();
+                        call.sensitive = sensitive.cloned().unwrap_or_default();
                         d.calls.push((stream, call));
                         d.calls.len() - 1
                     }
                 };
                 let s = &mut d.calls[idx].1;
                 let read = if matches!(s.stage, DStage::Head(_))
-                    && sensitive
-                        .as_ref()
-                        .is_some_and(|fields| fields != &s.sensitive)
+                    && sensitive.is_some_and(|fields| fields != &s.sensitive)
                 {
                     Err("request sensitivity changed during its head".into())
                 } else {
-                    s.take(&d.base, bytes, end, max)
+                    s.take(&d.origin, bytes, end, max)
                 };
                 if let Err(why) = read {
                     s.chan.reset();
@@ -734,7 +743,8 @@ impl Conn {
                             return Ok(());
                         }
                         Ok(Some((head, took))) => {
-                            let rest = &block[took..];
+                            let rest =
+                                Bytes::copy_from_slice(&std::mem::take(&mut s.head_buf)[took..]);
                             if let Err(why) = s.send_head(&head, None) {
                                 s.fail_reply(msg::INTERNAL, why.as_bytes());
                                 self.out.push_back(Piece {
@@ -744,7 +754,7 @@ impl Conn {
                                 return Ok(());
                             }
                             if !rest.is_empty() {
-                                s.reply.chan.push(Frame::data(Bytes::copy_from_slice(rest)));
+                                s.reply.chan.push(Frame::data(rest));
                             }
                         }
                     }
@@ -788,7 +798,7 @@ impl Conn {
 
     /// End accepted `stream` with `trailers` (a block of `name: value` lines). A block that does
     /// not state `grpc-status` ends the call with the refusal's neutral `status` mapped
-    /// ([`msg::status_of_refusal`], with [`msg::refusal_message`]); with no status stated either
+    /// ([`msg::status_of_refusal`], with [`msg::refusal_message_bytes`]); with no status stated either
     /// (`0`), `UNKNOWN` with the bytes as its message.
     pub fn end_call(&mut self, stream: u64, trailers: &[u8], status: u32) -> Result<(), Failure> {
         let Side::Accept(a) = &mut self.side else {
@@ -803,10 +813,13 @@ impl Conn {
 
         match msg::refusal_view(trailers).map_err(Failure)? {
             Some(h) => s.finish(&h).map_err(Failure)?,
-            None if status != 0 => s.fail_reply(
-                msg::status_of_refusal(status),
-                msg::refusal_message(status).as_bytes(),
-            ),
+            None if status != 0 => {
+                let mut text = [0_u8; msg::REFUSAL_MESSAGE_MAX];
+                s.fail_reply(
+                    msg::status_of_refusal(status),
+                    msg::refusal_message_bytes(status, &mut text),
+                );
+            }
             None => s.fail_reply(msg::UNKNOWN, trailers),
         }
         Ok(())
@@ -893,7 +906,7 @@ impl Conn {
                     return;
                 }
             }
-            self.failed = Some(Failure(e.to_string()));
+            self.failed = Some(Failure::words(format_args!("{e}")));
         }
     }
 
@@ -964,12 +977,23 @@ impl Room {
         self.held_back |= !open;
         open
     }
+
+    /// `got` was handed up.
+    fn took(&mut self, got: &Bytes) {
+        self.held += got.len() + PIECE_COST;
+    }
+}
+
+/// The scheme and authority every call on a dialled connection is made to.
+struct Origin {
+    scheme: http::uri::Scheme,
+    authority: http::uri::Authority,
 }
 
 struct Dial {
     handshake: Option<BoxFut<hyper::Result<client::SendRequest<ChanBody>>>>,
     sender: Option<client::SendRequest<ChanBody>>,
-    base: String,
+    origin: Origin,
     calls: Vec<(u64, DialStream)>,
     /// Streams that have ended (their terminal piece is out). An `emit` on one is late and is
     /// dropped: it never opens a second call under the same stream.
@@ -1072,8 +1096,8 @@ impl DialStream {
     }
 
     /// Take `bytes` the host emitted on this stream.
-    fn take(&mut self, base: &str, bytes: &[u8], end: bool, max: usize) -> Result<(), String> {
-        let body: Bytes = match &mut self.stage {
+    fn take(&mut self, origin: &Origin, bytes: &[u8], end: bool, max: usize) -> Result<(), String> {
+        let body = match &mut self.stage {
             DStage::Head(buf) => {
                 // A head block whole in one emit is read where it lies (as on the accepting
                 // side): the request's messages after it are copied once, into their frame, and
@@ -1093,7 +1117,9 @@ impl DialStream {
                     *buf = held;
                     return Ok(());
                 };
-                let req = request(&self.sensitive, &self.chan, base, &head)?;
+
+                let rest = Bytes::copy_from_slice(&std::mem::take(buf)[took..]);
+                let req = self.request(origin, &head)?;
                 self.left = head.content_length;
                 let rest = Bytes::copy_from_slice(&block[took..]);
                 self.stage = DStage::Queued(req);
@@ -1116,9 +1142,9 @@ impl DialStream {
         }
         if end {
             if let Some(short @ 1..) = self.left {
-                return Err(format!(
+                return Err(msg::words(format_args!(
                     "the frame ended {short} bytes short of the head's content-length"
-                ));
+                )));
             }
         }
         if self.left == Some(0) || (end && self.left.is_none()) {
@@ -1128,16 +1154,50 @@ impl DialStream {
     }
 }
 
-/// The request a dialled stream's head block states, its body `chan`'s, each field marked as the
-/// host's `sensitive` classification says.
-fn request(
-    sensitive: &SensitiveFields,
-    chan: &Chan,
-    base: &str,
-    head: &HeadView<'_>,
-) -> Result<Request<ChanBody>, String> {
-    if sensitive.contains(b":path") {
-        return Err("sensitive request targets cannot be represented by this HTTP/2 client".into());
+    fn request(&self, origin: &Origin, head: &Head) -> Result<Request<ChanBody>, String> {
+        if self.sensitive.contains(b":path") {
+            return Err(
+                "sensitive request targets cannot be represented by this HTTP/2 client".into(),
+            );
+        }
+        let path = head.get("path").ok_or("the head names no path")?;
+        if !path.starts_with(b"/") {
+            return Err("the head's path is not absolute".into());
+        }
+        let uri = http::Uri::builder()
+            .scheme(origin.scheme.clone())
+            .authority(origin.authority.clone())
+            .path_and_query(path)
+            .build();
+        let mut content_type = match head.get("content-type") {
+            Some(ct) if msg::is_grpc_content_type(ct) => {
+                HeaderValue::from_bytes(ct).map_err(|_| "content-type is not a field value")?
+            }
+            Some(_) => return Err("content-type is not a gRPC content type".into()),
+            None => HeaderValue::from_static(msg::CONTENT_TYPE),
+        };
+        content_type.set_sensitive(self.sensitive.contains(b"content-type"));
+        let mut b = Request::builder()
+            .method(http::Method::POST)
+            .version(http::Version::HTTP_2)
+            .header(http::header::CONTENT_TYPE, content_type)
+            .header(http::header::TE, "trailers");
+
+        for (name, value) in &head.fields {
+            if RESERVED_ON_REQUEST.contains(&name.as_str()) || hop_by_hop(name, []) {
+                continue;
+            }
+            let n = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| msg::words(format_args!("`{name}` is not a field name")))?;
+            let mut v = HeaderValue::from_bytes(value)
+                .map_err(|_| msg::words(format_args!("`{name}`'s value is not a field value")))?;
+            v.set_sensitive(self.sensitive.contains(name.as_bytes()));
+            b = b.header(n, v);
+        }
+        let uri = uri.map_err(|e| msg::words(format_args!("request: {e}")))?;
+        b.uri(uri)
+            .body(self.chan.body())
+            .map_err(|e| msg::words(format_args!("request: {e}")))
     }
     let path = head.get("path").ok_or("the head names no path")?;
     if !path.starts_with(b"/") {
@@ -1225,7 +1285,7 @@ impl Dial {
         if let Some(h) = self.handshake.as_mut() {
             if let Poll::Ready(r) = h.as_mut().poll(cx) {
                 self.handshake = None;
-                self.sender = Some(r.map_err(|e| Failure(e.to_string()))?);
+                self.sender = Some(r.map_err(|e| Failure::words(format_args!("{e}")))?);
             }
         }
         let mut stream_failed = false;
@@ -1278,7 +1338,9 @@ fn advance(
                 };
                 match snd.poll_ready(cx) {
                     Poll::Pending => return Ok(()),
-                    Poll::Ready(r) => r.map_err(|e| (e.to_string(), msg::UNAVAILABLE, true))?,
+                    Poll::Ready(r) => {
+                        r.map_err(|e| (msg::words(format_args!("{e}")), msg::UNAVAILABLE, true))?;
+                    }
                 }
                 let DStage::Queued(req) = std::mem::replace(&mut s.stage, DStage::Done) else {
                     unreachable!("matched above")
@@ -1307,7 +1369,7 @@ fn advance(
                         );
                         status.insert(
                             msg::GRPC_MESSAGE,
-                            HeaderValue::from_str(&format!("HTTP status {code}"))
+                            HeaderValue::from_str(&msg::words(format_args!("HTTP status {code}")))
                                 .expect("digits and spaces are a field value"),
                         );
 
@@ -1360,9 +1422,8 @@ fn advance(
                             ));
                         }
                         room.partial = room.partial.saturating_sub(msgs.buffered());
-                        let held = &mut room.held;
-                        msgs.push_bytes_into(d, |m| {
-                            *held += m.len() + PIECE_COST;
+                        msgs.push_each(d, |m| {
+                            room.took(&m);
                             out.push_back(Piece::data(id, m));
                         })
                         .map_err(|e| (dial_bad_text(&e), e.status(), false))?;
@@ -1379,7 +1440,11 @@ fn advance(
                                     .get(msg::GRPC_STATUS)
                                     .map_or(msg::UNKNOWN, |v| msg::parse_status(v.as_bytes()));
                                 if code == msg::OK {
-                                    return Err((e.to_string(), e.status(), false));
+                                    return Err((
+                                        msg::words(format_args!("{e}")),
+                                        e.status(),
+                                        false,
+                                    ));
                                 }
                             }
                             out.extend(trailers(id, &t, &t));
@@ -1421,7 +1486,10 @@ fn wire_failure(e: &(dyn std::error::Error + 'static)) -> (u16, String) {
                 } else {
                     msg::status_of_reset(code)
                 };
-                return (status, format!("{what}: {}", msg::reset_name(code)));
+                return (
+                    status,
+                    msg::words(format_args!("{what}: {}", msg::reset_name(code))),
+                );
             }
             break;
         }
@@ -1429,20 +1497,18 @@ fn wire_failure(e: &(dyn std::error::Error + 'static)) -> (u16, String) {
     }
     (
         msg::UNAVAILABLE,
-        format!("the connection to the far end was lost: {e}"),
+        msg::words(format_args!("the connection to the far end was lost: {e}")),
     )
 }
 
 /// What a dialled answer that is no message stream is called, in this framer's own words.
 fn dial_bad_text(e: &msg::Bad) -> String {
     match e {
-        msg::Bad::TooLarge(n, limit) => {
-            format!(
-                "the answer's message is {n} bytes, over the limit of {limit} bytes ({})",
-                crate::meta::setting::BODY_MAX_BYTES
-            )
-        }
-        other => other.to_string(),
+        msg::Bad::TooLarge(n, limit) => msg::words(format_args!(
+            "the answer's message is {n} bytes, over the limit of {limit} bytes ({})",
+            crate::meta::setting::BODY_MAX_BYTES
+        )),
+        other => msg::words(format_args!("{other}")),
     }
 }
 
@@ -1467,32 +1533,33 @@ fn trailers(id: u64, fields: &HeaderMap, status: &HeaderMap) -> [Piece; 2] {
         .get(msg::GRPC_MESSAGE)
         .map(|v| msg::message_text(v.as_bytes()))
         .filter(|t| !t.is_empty())
+        .map(Bytes::from)
         .unwrap_or_else(|| {
             if let Some(sent) = status.get(msg::GRPC_STATUS) {
                 // A value that is not a canonical code reads as UNKNOWN: the text says what the
                 // far end sent, not a code it did not.
                 let canonical = msg::canonical_status(sent.as_bytes()).is_some();
                 if canonical {
-                    format!("grpc-status {code}").into_bytes()
+                    Bytes::from(msg::words(format_args!("grpc-status {code}")))
                 } else {
                     {
-                        let mut text = format!(
+                        let mut text = msg::words(format_args!(
                             "grpc-status {} (not a gRPC status; read as UNKNOWN)",
                             sent.as_bytes().escape_ascii()
-                        );
+                        ));
                         text.truncate(msg::MESSAGE_TEXT_MAX);
-                        text.into_bytes()
+                        Bytes::from(text)
                     }
                 }
             } else {
-                b"the answer's trailers carry no grpc-status".to_vec()
+                Bytes::from_static(b"the answer's trailers carry no grpc-status")
             }
         });
     [
         block,
         Piece {
             failed: true,
-            ..Piece::data(id, Bytes::from(text))
+            ..Piece::data(id, text)
         },
     ]
 }
@@ -1570,6 +1637,8 @@ struct Accept {
     ended: Ended,
     policy: Option<AcceptedPolicy>,
     waiting: VecDeque<Unadmitted>,
+    /// The arrivals taken off the shared list for one step, kept to reuse its room.
+    arrived: VecDeque<(u64, Request<Incoming>, Reply)>,
     now_ns: u64,
     /// The drained queue the next drive swaps the arrivals into ([`Accept::step`]).
     intake: VecDeque<Arrival>,
@@ -1668,20 +1737,28 @@ impl AStream {
         Ok(())
     }
 
+    /// End the call failed with `code` and `why`: [`AStream::finish`]'s close, its two status
+    /// fields written straight into the field map (trailers, or trailers-only before any head).
     fn fail_reply(&mut self, code: u16, why: &[u8]) {
-        let mut digits = [0_u8; 5];
-        let message = msg::encode_status_message(why);
-        let done = self.finish(&HeadView {
-            fields: vec![
-                (
-                    Cow::Borrowed(msg::GRPC_STATUS),
-                    decimal_u16(code, &mut digits),
-                ),
-                (Cow::Borrowed(msg::GRPC_MESSAGE), message.as_bytes()),
-            ],
-            content_length: None,
-        });
-        debug_assert!(done.is_ok(), "{done:?}");
+        let mut fields = HeaderMap::new();
+        if !self.head_sent {
+            fields.insert(http::header::CONTENT_TYPE, self.content_type.clone());
+        }
+        fields.append(msg::GRPC_STATUS, HeaderValue::from(code));
+        fields.append(
+            msg::GRPC_MESSAGE,
+            HeaderValue::from_str(&msg::encode_status_message(why)).expect("encoded message"),
+        );
+        if self.head_sent {
+            self.reply.chan.push(Frame::trailers(fields));
+        } else {
+            self.head_sent = true;
+            self.reply.head(StatusCode::OK, fields);
+        }
+        self.reply.chan.end();
+        self.reply_over = true;
+
+        self.body = None;
     }
 }
 
@@ -1713,9 +1790,10 @@ fn answer_fields<'h, 'v: 'h>(
             if not_the_hosts(name) {
                 continue;
             }
-            let n = header_name(name).map_err(|_| format!("`{name}` is not a field name"))?;
-            let v = header_value(value)
-                .map_err(|_| format!("`{name}`'s value is not a field value"))?;
+            let n = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| msg::words(format_args!("`{name}` is not a field name")))?;
+            let v = HeaderValue::from_bytes(value)
+                .map_err(|_| msg::words(format_args!("`{name}`'s value is not a field value")))?;
             map.append(n, v);
         }
     }
@@ -2015,7 +2093,7 @@ impl Accept {
         if self.ended.contains(stream) {
             Ok(())
         } else {
-            Err(Failure(format!("no such stream: {stream}")))
+            Err(Failure::words(format_args!("no such stream: {stream}")))
         }
     }
 
@@ -2046,18 +2124,15 @@ impl Accept {
             });
             false
         });
-        // The arrivals are taken by swapping queues, so each keeps its room for the next
-        // (no list is built per drive); a burst's room is let go of once it is drained.
-        let mut new = std::mem::take(&mut self.intake);
         std::mem::swap(
+            &mut self.arrived,
             &mut self
                 .arrivals
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .new,
-            &mut new,
         );
-        for (id, req, reply, received) in new.drain(..) {
+        while let Some((id, req, reply)) = self.arrived.pop_front() {
             if req.method() != http::Method::POST {
                 // gRPC calls are POSTs (PROTOCOL-HTTP2.md): answered here, never handed up.
                 let mut fields = HeaderMap::new();
@@ -2094,9 +2169,7 @@ impl Accept {
                     HeaderValue::from_static(msg::ACCEPT_ENCODING),
                 );
                 fields.insert(msg::GRPC_STATUS, HeaderValue::from(bad.status()));
-                if let Ok(text) =
-                    HeaderValue::from_str(&msg::encode_status_message(bad.to_string().as_bytes()))
-                {
+                if let Ok(text) = HeaderValue::from_str(&bad.encoded_message()) {
                     fields.insert(msg::GRPC_MESSAGE, text);
                 }
                 reply.head(StatusCode::OK, fields);
@@ -2197,17 +2270,16 @@ impl Accept {
                                 break;
                             }
                             room.partial = room.partial.saturating_sub(msgs.buffered());
-                            let (held, stream) = (&mut room.held, *id);
-                            let cut = msgs.push_bytes_into(d, |m| {
-                                *held += m.len() + PIECE_COST;
-                                out.push_back(Piece::data(stream, m));
+                            let pushed = msgs.push_each(d, |m| {
+                                room.took(&m);
+                                out.push_back(Piece::data(*id, m));
                             });
-                            match cut {
+                            match pushed {
                                 Ok(()) => {
                                     room.partial += msgs.buffered();
                                 }
                                 Err(e) => {
-                                    let (why, code) = (e.to_string(), e.status());
+                                    let (why, code) = (msg::words(format_args!("{e}")), e.status());
                                     s.body = None;
                                     s.fail_reply(code, why.as_bytes());
                                     out.push_back(Piece {
@@ -2225,7 +2297,7 @@ impl Accept {
                         match whole {
                             Ok(()) => out.push_back(Piece::end(*id)),
                             Err(e) => {
-                                let why = e.to_string();
+                                let why = msg::words(format_args!("{e}"));
                                 s.fail_reply(e.status(), why.as_bytes());
                                 out.push_back(Piece {
                                     status: Some(e.status()),
