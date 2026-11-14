@@ -23,6 +23,8 @@
 //! payload is still five bytes; the stream's end is its own piece (`PIECE_END`), never an empty
 //! frame. One-stream framings hand up the payload alone, which may be empty.
 
+use std::borrow::Cow;
+
 use bytes::{Bytes, BytesMut};
 use percent_encoding::{percent_decode, percent_encode, AsciiSet, CONTROLS};
 
@@ -138,6 +140,12 @@ impl std::fmt::Display for Bad {
     }
 }
 
+/// The length (prefix and payload) of the whole message [`Messages::whole`] found at the front of
+/// `data`.
+fn whole_len(data: &[u8]) -> usize {
+    PREFIX + u32::from_be_bytes([data[1], data[2], data[3], data[4]]) as usize
+}
+
 /// Cuts a byte stream into whole length-prefixed messages.
 #[derive(Debug)]
 pub struct Messages {
@@ -145,7 +153,26 @@ pub struct Messages {
     max: usize,
     /// The stream is not one: every later push answers this, and nothing more is held.
     failed: Option<Bad>,
+    /// A LARGE MESSAGE STILL ARRIVING ([`GATHER_FROM`] bytes or more still owed): its length
+    /// (prefix and payload), whose front `buf` holds. Shared bytes pushed meanwhile wait in
+    /// `parts` as they came (no copy) and are joined once, when the message is whole, into one
+    /// buffer of their exact size, rather than copied into a buffer that doubles its way up.
+    /// `0`: none (a message is never shorter than its prefix).
+    gathering: usize,
+    parts: Vec<Bytes>,
+    /// Pieces below [`PART_FLOOR`], copied together until they fill one part: a tiny piece must
+    /// not cost a slot and pin its slice of the shared read buffer.
+    tail: BytesMut,
+    /// The bytes `parts` and `tail` hold.
+    parts_len: usize,
 }
+
+/// The bytes a message must still be owed, past its prefix, for its parts to be gathered rather
+/// than appended ([`Messages::gathering`]).
+const GATHER_FROM: usize = 64 * 1024;
+
+/// A piece shorter than this is copied into the tail rather than kept as its own part.
+const PART_FLOOR: usize = 8 * 1024;
 
 impl Messages {
     /// A cutter whose messages are at most `max` payload bytes.
@@ -155,33 +182,43 @@ impl Messages {
             buf: BytesMut::new(),
             max,
             failed: None,
+            gathering: 0,
+            parts: Vec::new(),
+            tail: BytesMut::new(),
+            parts_len: 0,
         }
     }
 
     /// Take `bytes`, and answer every message they complete (each in its length-prefixed form).
+    #[cfg(test)]
     pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<Bytes>, Bad> {
-        if self.buf.is_empty() {
-            return self.push_bytes(Bytes::copy_from_slice(bytes));
-        }
-        self.buf.extend_from_slice(bytes);
-        self.cut_buffer()
+        let mut out = Vec::new();
+        self.push_into(bytes, |m| out.push(m)).map(|()| out)
     }
 
-    fn cut_buffer(&mut self) -> Result<Vec<Bytes>, Bad> {
-        let cut = self.whole(&self.buf).map(|lens| {
-            lens.into_iter()
-                .map(|n| self.buf.split_to(n).freeze())
-                .collect()
+    /// [`Messages::push`], handing each message to `each` as it is cut (no list of them is built).
+    /// All or none: bytes that are no message stream hand none of the messages before the fault.
+    pub fn push_into(&mut self, bytes: &[u8], each: impl FnMut(Bytes)) -> Result<(), Bad> {
+        if self.buf.is_empty() || self.gathering != 0 {
+            return self.push_bytes_into(Bytes::copy_from_slice(bytes), each);
+        }
+        self.buf.extend_from_slice(bytes);
+        self.cut_buffer(each)
+    }
+
+    fn cut_buffer(&mut self, mut each: impl FnMut(Bytes)) -> Result<(), Bad> {
+        let cut = self.whole(&self.buf).inspect(|whole| {
+            for _ in 0..*whole {
+                let len = whole_len(&self.buf);
+                each(self.buf.split_to(len).freeze());
+            }
         });
         if self.buf.is_empty() {
             self.buf = BytesMut::new();
-        } else if cut
-            .as_ref()
-            .is_ok_and(|messages: &Vec<Bytes>| !messages.is_empty())
-        {
+        } else if cut.as_ref().is_ok_and(|whole| *whole != 0) {
             self.buf = BytesMut::from(self.buf.as_ref());
         }
-        cut.inspect_err(|e| {
+        cut.map(|_| ()).inspect_err(|e| {
             self.failed = Some(e.clone());
             self.buf = BytesMut::new();
         })
@@ -189,33 +226,102 @@ impl Messages {
 
     /// [`Messages::push`] for bytes already shared: with nothing held back, each whole message in
     /// `data` is a slice of it (no copy), and only a cut tail is held.
-    pub fn push_bytes(&mut self, mut data: Bytes) -> Result<Vec<Bytes>, Bad> {
+    #[cfg(test)]
+    pub fn push_bytes(&mut self, data: Bytes) -> Result<Vec<Bytes>, Bad> {
+        let mut out = Vec::new();
+        self.push_bytes_into(data, |m| out.push(m)).map(|()| out)
+    }
+
+    /// [`Messages::push_bytes`], handing each message to `each` as it is cut.
+    pub fn push_bytes_into(
+        &mut self,
+        mut data: Bytes,
+        mut each: impl FnMut(Bytes),
+    ) -> Result<(), Bad> {
         if let Some(e) = &self.failed {
             return Err(e.clone());
         }
+        if self.gathering != 0 {
+            let total = self.gathering;
+            self.parts_len += data.len();
+            if data.len() >= PART_FLOOR {
+                self.seal_tail();
+                self.parts.push(data);
+            } else {
+                self.tail.extend_from_slice(&data);
+                if self.tail.len() >= PART_FLOOR {
+                    self.seal_tail();
+                }
+            }
+            if self.buffered() < total {
+                return Ok(());
+            }
+            // Whole: the held front and every part, joined once into their exact size, are the
+            // bytes appending would have held, and are cut as they would have been.
+            self.seal_tail();
+            let mut joined = BytesMut::with_capacity(self.buffered());
+            joined.extend_from_slice(&self.buf);
+            for part in self.parts.drain(..) {
+                joined.extend_from_slice(&part);
+            }
+            self.buf = joined;
+            self.parts = Vec::new();
+            self.parts_len = 0;
+            self.gathering = 0;
+            let cut = self.cut_buffer(each);
+            if self.buf.is_empty() {
+                self.buf = BytesMut::new();
+            }
+            self.gather();
+            return cut;
+        }
         let cut = if self.buf.is_empty() {
-            self.whole(&data).map(|lens| {
-                let out = lens.into_iter().map(|n| data.split_to(n)).collect();
+            self.whole(&data).map(|whole| {
+                for _ in 0..whole {
+                    let len = whole_len(&data);
+                    each(data.split_to(len));
+                }
                 self.buf.extend_from_slice(&data);
-                out
             })
         } else {
             self.buf.extend_from_slice(&data);
-            self.cut_buffer()
+            self.cut_buffer(each)
         };
         if self.buf.is_empty() {
             self.buf = BytesMut::new();
         }
-        cut.inspect_err(|e| {
+        let cut = cut.inspect_err(|e| {
             self.failed = Some(e.clone());
             self.buf = BytesMut::new();
-        })
+        });
+        self.gather();
+        cut
     }
 
-    /// THE ONE CUT: the length (prefix and payload) of each whole message off the front of `data`,
-    /// in order; a cut tail is left for the next push.
-    fn whole(&self, data: &[u8]) -> Result<Vec<usize>, Bad> {
-        let mut lens = Vec::new();
+    /// The tail, as the next part.
+    fn seal_tail(&mut self) {
+        if !self.tail.is_empty() {
+            self.parts.push(self.tail.split().freeze());
+        }
+    }
+
+    /// Whether what `buf` holds is the front of a large message still arriving: if so, gather
+    /// its parts from here ([`Messages::gathering`]). The front's prefix was judged by the cut
+    /// that left it.
+    fn gather(&mut self) {
+        if self.failed.is_some() || self.buf.len() < PREFIX {
+            return;
+        }
+        let total = whole_len(&self.buf);
+        if total.saturating_sub(self.buf.len()) >= GATHER_FROM {
+            self.gathering = total;
+        }
+    }
+
+    /// THE ONE CUT: how many whole messages lie off the front of `data`, every one judged before
+    /// any is cut; a cut tail is left for the next push.
+    fn whole(&self, data: &[u8]) -> Result<usize, Bad> {
+        let mut whole = 0;
         let mut rest = data;
         while rest.len() >= PREFIX {
             match rest[0] {
@@ -231,19 +337,19 @@ impl Messages {
             if rest.len() < len {
                 break;
             }
-            lens.push(len);
+            whole += 1;
             rest = &rest[len..];
         }
-        Ok(lens)
+        Ok(whole)
     }
 
     pub(crate) fn buffered(&self) -> usize {
-        self.buf.len()
+        self.buf.len() + self.parts_len
     }
 
     /// The stream ended.
     pub fn end(&self) -> Result<(), Bad> {
-        if self.buf.is_empty() {
+        if self.buffered() == 0 {
             Ok(())
         } else {
             Err(Bad::Truncated)
@@ -283,21 +389,48 @@ pub(crate) fn timeout_ns(value: &[u8]) -> Result<u64, &'static str> {
 
 /// Render a remaining nanosecond budget without extending it. Use the finest unit that
 /// fits gRPC's eight-digit limit; an exhausted budget is explicitly `0n`, never absent.
+#[cfg(test)]
 pub(crate) fn timeout_value(remaining_ns: u64) -> String {
+    let mut text = [0_u8; TIMEOUT_TEXT_MAX];
+    String::from_utf8(timeout_text(remaining_ns, &mut text).to_vec()).expect("digits and a unit")
+}
+
+/// The longest `grpc-timeout` value: eight digits and the unit.
+pub(crate) const TIMEOUT_TEXT_MAX: usize = 9;
+
+/// [`timeout_value`]'s text, written into `text` (no allocation): what `locate` declares.
+pub(crate) fn timeout_text(remaining_ns: u64, text: &mut [u8; TIMEOUT_TEXT_MAX]) -> &[u8] {
     for (unit, scale) in [
-        ('n', 1_u64),
-        ('u', 1_000),
-        ('m', 1_000_000),
-        ('S', 1_000_000_000),
-        ('M', 60_000_000_000),
-        ('H', 3_600_000_000_000),
+        (b'n', 1_u64),
+        (b'u', 1_000),
+        (b'm', 1_000_000),
+        (b'S', 1_000_000_000),
+        (b'M', 60_000_000_000),
+        (b'H', 3_600_000_000_000),
     ] {
         let value = remaining_ns / scale;
         if value <= 99_999_999 {
-            return format!("{value}{unit}");
+            text[TIMEOUT_TEXT_MAX - 1] = unit;
+            let digits = decimal(value, &mut text[..TIMEOUT_TEXT_MAX - 1]);
+            let from = TIMEOUT_TEXT_MAX - 1 - digits;
+            return &text[from..];
         }
     }
     unreachable!("every u64 nanosecond budget fits in eight digits of hours")
+}
+
+/// `n` in decimal, right-aligned at the end of `out` (which must hold every digit): how many
+/// digits it took.
+pub(crate) fn decimal(mut n: u64, out: &mut [u8]) -> usize {
+    let mut at = out.len();
+    loop {
+        at -= 1;
+        out[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            return out.len() - at;
+        }
+    }
 }
 
 /// The field naming the compression a call's messages are in.
@@ -488,10 +621,26 @@ const STATUS_MESSAGE_SET: &AsciiSet = &CONTROLS
 /// side.
 #[must_use]
 pub fn encode_status_message(text: &[u8]) -> String {
-    percent_encode(text, STATUS_MESSAGE_SET).to_string()
+    let mut out = Vec::with_capacity(encoded_len(text));
+    encode_status_message_into(text, &mut out);
+    String::from_utf8(out).expect("percent-encoding writes ASCII only")
 }
 
-/// A trailer block ended as a block: its last line closed, then the blank line.
+/// The length of [`encode_status_message`]'s value for `text`.
+fn encoded_len(text: &[u8]) -> usize {
+    percent_encode(text, STATUS_MESSAGE_SET).map(str::len).sum()
+}
+
+/// [`encode_status_message`], appended to `out`.
+fn encode_status_message_into(text: &[u8], out: &mut Vec<u8>) {
+    for piece in percent_encode(text, STATUS_MESSAGE_SET) {
+        out.extend_from_slice(piece.as_bytes());
+    }
+}
+
+/// A trailer block ended as a block: its last line closed, then the blank line. (The reading
+/// [`refusal_view`] does in place, kept as the tests' oracle for it.)
+#[cfg(test)]
 pub fn terminate_block(bytes: &[u8]) -> Vec<u8> {
     let mut block = bytes.to_vec();
     if !block.ends_with(b"\r\n\r\n") {
@@ -503,16 +652,50 @@ pub fn terminate_block(bytes: &[u8]) -> Vec<u8> {
     block
 }
 
+/// The field lines [`read_head`] reads off `terminate_block(bytes)`, without building that block:
+/// the terminator it appends is only line ends, so the lines before its first blank line are
+/// always a prefix of `bytes` itself.
+fn terminated_lines(bytes: &[u8]) -> &[u8] {
+    const END: &[u8] = b"\r\n\r\n";
+    if bytes.starts_with(b"\r\n") || bytes.is_empty() {
+        // `terminate_block` of these starts with a line end: the empty head.
+        return &bytes[..0];
+    }
+    if let Some(p) = memchr::memmem::find(bytes, END) {
+        return &bytes[..p];
+    }
+    // The block's first blank line spans the end of `bytes` and the terminator: search the last
+    // three bytes and the terminator `terminate_block` appends (`bytes` holds no whole `END`).
+    let suffix: &[u8] = if bytes.ends_with(b"\r\n") {
+        b"\r\n"
+    } else {
+        END
+    };
+    let from = bytes.len().saturating_sub(END.len() - 1);
+    let mut tail = [0_u8; 2 * 4 - 1];
+    let n = bytes.len() - from;
+    tail[..n].copy_from_slice(&bytes[from..]);
+    tail[n..n + suffix.len()].copy_from_slice(suffix);
+    let at = memchr::memmem::find(&tail[..n + suffix.len()], END)
+        .expect("a terminated block ends with a blank line");
+    &bytes[..from + at]
+}
+
 /// A refusal's bytes read as a trailer block: the block, where it states a `grpc-status`; `None`
 /// where it states none, or where the bytes are words and no block at all (both close with the
 /// refusal's neutral status).
+#[cfg(test)]
 pub fn refusal_block(bytes: &[u8]) -> Result<Option<Head>, String> {
-    match read_head(&terminate_block(bytes), usize::MAX) {
-        Ok(Some((h, _))) => Ok(h
+    refusal_view(bytes).map(|view| view.map(|v| v.to_owned()))
+}
+
+/// [`refusal_block`], borrowed from `bytes`.
+pub fn refusal_view(bytes: &[u8]) -> Result<Option<HeadView<'_>>, String> {
+    match parse_lines(terminated_lines(bytes)) {
+        Ok(h) => Ok(h
             .get(GRPC_STATUS)
             .is_some_and(|v| canonical_status(v).is_some())
             .then_some(h)),
-        Ok(None) => Ok(None),
         Err(why) => {
             let status_line = |line: &[u8]| {
                 let line = line.trim_ascii_start();
@@ -540,11 +723,27 @@ pub fn status_lines(code: u32, message: &[u8], details: &[u8]) -> Result<Vec<u8>
     if !details.iter().all(|b| (0x20..=0x7e).contains(b)) {
         return Err("the status details are not one field value");
     }
-    let mut out = format!("{GRPC_STATUS}: {code}\r\n").into_bytes();
+    let mut digits = [0_u8; 10];
+    let taken = decimal(u64::from(code), &mut digits);
+    let code = &digits[digits.len() - taken..];
+    // One allocation, sized exactly for every line: the status, its message and its details.
+    let line = |name: &str, len: usize| name.len() + 2 + len + 2;
+    let mut capacity = line(GRPC_STATUS, code.len());
     if !message.is_empty() {
-        out.extend_from_slice(
-            format!("grpc-message: {}\r\n", encode_status_message(message)).as_bytes(),
-        );
+        capacity += line(GRPC_MESSAGE, encoded_len(message));
+    }
+    if !details.is_empty() {
+        capacity += line("grpc-status-details-bin", details.len());
+    }
+    let mut out = Vec::with_capacity(capacity);
+    out.extend_from_slice(GRPC_STATUS.as_bytes());
+    out.extend_from_slice(b": ");
+    out.extend_from_slice(code);
+    out.extend_from_slice(b"\r\n");
+    if !message.is_empty() {
+        out.extend_from_slice(b"grpc-message: ");
+        encode_status_message_into(message, &mut out);
+        out.extend_from_slice(b"\r\n");
     }
     if !details.is_empty() {
         out.extend_from_slice(b"grpc-status-details-bin: ");
@@ -554,7 +753,8 @@ pub fn status_lines(code: u32, message: &[u8], details: &[u8]) -> Result<Vec<u8>
     Ok(out)
 }
 
-/// A head block, read.
+/// A head block, read, owning its fields (the tests' reading of [`HeadView`]).
+#[cfg(test)]
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Head {
     /// Every field line but `content-length`, in order.
@@ -565,6 +765,7 @@ pub struct Head {
 
 /// A head's debug text names its fields and the length of each value, never a value: a dialled head
 /// carries the auth's credential lines.
+#[cfg(test)]
 impl std::fmt::Debug for Head {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         struct Lengths<'a>(&'a [(String, Vec<u8>)]);
@@ -587,6 +788,7 @@ impl std::fmt::Debug for Head {
 }
 
 /// A head's values are wiped when it drops: a dialled head carries the auth's credential lines.
+#[cfg(test)]
 impl Drop for Head {
     fn drop(&mut self) {
         use zeroize::Zeroize;
@@ -596,6 +798,7 @@ impl Drop for Head {
     }
 }
 
+#[cfg(test)]
 impl Head {
     /// The value of the first field named `name` (any case).
     #[must_use]
@@ -607,9 +810,72 @@ impl Head {
     }
 }
 
+/// A head block, read in place: [`Head`]'s fields, each name lower case (borrowed where it already
+/// was) and each value a slice of the block it was read from, so reading one copies no value.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct HeadView<'a> {
+    /// Every field line but `content-length`, in order.
+    pub fields: Vec<(Cow<'a, str>, &'a [u8])>,
+    /// The message stream's length, when the block states it.
+    pub content_length: Option<usize>,
+}
+
+impl<'a> HeadView<'a> {
+    /// The value of the first field named `name` (any case).
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&'a [u8]> {
+        self.fields
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| *v)
+    }
+
+    /// The head as one that owns its fields.
+    #[cfg(test)]
+    #[must_use]
+    pub fn to_owned(&self) -> Head {
+        Head {
+            fields: self
+                .fields
+                .iter()
+                .map(|(k, v)| (k.clone().into_owned(), v.to_vec()))
+                .collect(),
+            content_length: self.content_length,
+        }
+    }
+}
+
+/// A view's debug text is a [`Head`]'s: names and value lengths, never a value.
+impl std::fmt::Debug for HeadView<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        struct Lengths<'v, 'a>(&'v [(Cow<'a, str>, &'a [u8])]);
+        impl std::fmt::Debug for Lengths<'_, '_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_list()
+                    .entries(
+                        self.0
+                            .iter()
+                            .map(|(k, v)| format!("{k}: <{} bytes>", v.len())),
+                    )
+                    .finish()
+            }
+        }
+        f.debug_struct("Head")
+            .field("fields", &Lengths(&self.fields))
+            .field("content_length", &self.content_length)
+            .finish()
+    }
+}
+
 /// Read a head block off the front of `buf`: `Ok(None)` while it is incomplete, else the head and
 /// how many bytes of `buf` it took.
+#[cfg(test)]
 pub fn read_head(buf: &[u8], max: usize) -> Result<Option<(Head, usize)>, String> {
+    read_head_view(buf, max).map(|read| read.map(|(view, took)| (view.to_owned(), took)))
+}
+
+/// [`read_head`], in place: the head's values are slices of `buf`.
+pub fn read_head_view(buf: &[u8], max: usize) -> Result<Option<(HeadView<'_>, usize)>, String> {
     let (lines, took) = if buf.starts_with(b"\r\n") {
         (&buf[..0], 2)
     } else if let Some(p) = memchr::memmem::find(buf, b"\r\n\r\n") {
@@ -623,26 +889,41 @@ pub fn read_head(buf: &[u8], max: usize) -> Result<Option<(Head, usize)>, String
         }
         return Ok(None);
     };
-    let mut head = Head::default();
+    parse_lines(lines).map(|head| Some((head, took)))
+}
+
+/// The field lines of a head block (its blank line already cut off), read.
+fn parse_lines(lines: &[u8]) -> Result<HeadView<'_>, String> {
+    // One allocation for the fields, sized by the lines: a line is at most one field.
+    let lines_at_most = if lines.is_empty() {
+        0
+    } else {
+        memchr::memchr_iter(b'\n', lines).count() + 1
+    };
+    let mut head = HeadView {
+        fields: Vec::with_capacity(lines_at_most),
+        content_length: None,
+    };
     for line in lines.split(|b| *b == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.is_empty() {
             continue;
         }
-        let colon = line
-            .iter()
-            .position(|b| *b == b':')
-            .ok_or("a head line is not a field")?;
+        let colon = memchr::memchr(b':', line).ok_or("a head line is not a field")?;
         let name = std::str::from_utf8(&line[..colon])
             .map_err(|_| "a field name is not text")?
-            .trim()
-            .to_ascii_lowercase();
-        let value = line[colon + 1..].trim_ascii().to_vec();
+            .trim();
+        let name = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(name.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(name)
+        };
+        let value = line[colon + 1..].trim_ascii();
         if name.is_empty() {
             return Err("a field has no name".into());
         }
         if name == "content-length" {
-            let n = std::str::from_utf8(&value)
+            let n = std::str::from_utf8(value)
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .ok_or("content-length is not a number")?;
@@ -651,7 +932,7 @@ pub fn read_head(buf: &[u8], max: usize) -> Result<Option<(Head, usize)>, String
             head.fields.push((name, value));
         }
     }
-    Ok(Some((head, took)))
+    Ok(head)
 }
 
 /// Render a head block: `fields`, then `content-length` when given, then the blank line.
@@ -659,16 +940,30 @@ pub fn render_head(
     fields: &[(&str, &[u8])],
     content_length: Option<usize>,
 ) -> Result<Vec<u8>, &'static str> {
+    let len = head_len(fields.iter().copied(), content_length)?;
+    let mut out = zeroize::Zeroizing::new(Vec::with_capacity(len));
+    write_head(fields.iter().copied(), content_length, |b| {
+        out.extend_from_slice(b);
+    });
+    Ok(std::mem::take(&mut *out))
+}
+
+/// The length of the head block [`render_head`] renders for `fields`, judged as it judges them:
+/// `Err` for a field it cannot write as one line (or a block past `usize`).
+pub fn head_len<'f>(
+    fields: impl Iterator<Item = (&'f str, &'f [u8])> + Clone,
+    content_length: Option<usize>,
+) -> Result<usize, &'static str> {
     let clean = |v: &[u8]| !v.iter().any(|b| matches!(b, b'\r' | b'\n' | 0));
-    let capacity = fields
-        .iter()
+    fields
+        .clone()
         .try_fold(48usize, |n, (name, value)| {
             n.checked_add(name.len())?
                 .checked_add(value.len())?
                 .checked_add(4)
         })
         .ok_or("head block is too large")?;
-    let mut out = zeroize::Zeroizing::new(Vec::with_capacity(capacity));
+    let mut len = b"\r\n".len();
     for (name, value) in fields {
         if name.is_empty() || name.contains(':') || !clean(name.as_bytes()) || !clean(value) {
             return Err("a field cannot be written as one head line");
@@ -676,16 +971,42 @@ pub fn render_head(
         if name.eq_ignore_ascii_case("content-length") {
             continue;
         }
-        out.extend_from_slice(name.as_bytes());
-        out.extend_from_slice(b": ");
-        out.extend_from_slice(value);
-        out.extend_from_slice(b"\r\n");
+        len += name.len() + b": ".len() + value.len() + b"\r\n".len();
     }
     if let Some(n) = content_length {
-        out.extend_from_slice(format!("content-length: {n}\r\n").as_bytes());
+        let mut digits = [0_u8; 20];
+        len += CONTENT_LENGTH_LINE.len() + decimal(n as u64, &mut digits) + b"\r\n".len();
     }
-    out.extend_from_slice(b"\r\n");
-    Ok(std::mem::take(&mut *out))
+    Ok(len)
+}
+
+/// The field line naming a head block's message length, before its digits.
+const CONTENT_LENGTH_LINE: &[u8] = b"content-length: ";
+
+/// Write the head block [`render_head`] renders for `fields` (judged by [`head_len`] first) to
+/// `out`, a piece at a time, so it can be written straight into a host's buffer.
+pub fn write_head<'f>(
+    fields: impl Iterator<Item = (&'f str, &'f [u8])>,
+    content_length: Option<usize>,
+    mut out: impl FnMut(&[u8]),
+) {
+    for (name, value) in fields {
+        if name.eq_ignore_ascii_case("content-length") {
+            continue;
+        }
+        out(name.as_bytes());
+        out(b": ");
+        out(value);
+        out(b"\r\n");
+    }
+    if let Some(n) = content_length {
+        let mut digits = [0_u8; 20];
+        let taken = decimal(n as u64, &mut digits);
+        out(CONTENT_LENGTH_LINE);
+        out(&digits[digits.len() - taken..]);
+        out(b"\r\n");
+    }
+    out(b"\r\n");
 }
 
 #[cfg(test)]
