@@ -46,8 +46,8 @@ memchr = { workspace = true }
 serde_json = { workspace = true }
 jsonschema = { workspace = true }
 # THE DOOR'S BEHAVIOUR, BOTH WAYS IN (`tests/door.rs`): the shipped dropped-in image, the plugin
-# crate's cdylib, loaded beside the linked door.
-libloading = { workspace = true }
+# crate's cdylib, loaded beside the linked door through busbar's loader (its one dlopen, LR-123).
+busbar-plugin-loader = { workspace = true, features = ["test-support"] }
 # THE REAL PEERS (`tests/peers.rs`): tonic servers and clients on real sockets, over cleartext and
 # over TLS, with this door on the other end through a test host that carries the socket's bytes.
 tonic = { version = "0.14", default-features = false, features = ["server", "channel", "router", "codegen"] }

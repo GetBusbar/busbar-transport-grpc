@@ -22,7 +22,6 @@ use busbar_contract::abi::mechanism::door::Door;
 use busbar_contract::abi::mechanism::lifecycle::{
     slot as life, OpenIn, OpenOut, RefreshIn, ValidateIn,
 };
-use busbar_contract::abi::mechanism::DOOR_SYMBOL;
 use busbar_contract::abi::transport::check::{
     check_framer, check_framer_fields, check_head_slots, check_locate,
 };
@@ -32,6 +31,7 @@ use busbar_contract::abi::transport::{
     PIECE_END_OF_FRAME, PIECE_FIELDS, PIECE_HAS_CODE, PIECE_STREAM_FAILED, SIDE_ACCEPT_STREAM,
     YIELD_HAS_DEADLINE, YIELD_MORE,
 };
+use busbar_plugin_loader::dispatch::load::{open_dropped_image, OpenedImage};
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -73,7 +73,7 @@ pub fn linked() -> &'static Ops {
     unsafe { &*(*d).ops().cast::<Ops>() }
 }
 
-pub fn dropped() -> (&'static Ops, &'static libloading::Library) {
+pub fn dropped() -> (&'static Ops, &'static OpenedImage) {
     let exe = std::env::current_exe().expect("the test binary has a path");
     let profile = exe
         .parent()
@@ -97,17 +97,16 @@ pub fn dropped() -> (&'static Ops, &'static libloading::Library) {
         "build this product's actual cdylib before testing: {}",
         path.display()
     );
-    // SAFETY: the test runner supplies this freshly built actual product cdylib; local runs
-    // use the same product's deterministic target/profile path, with a missing image fatal.
-    let lib: &'static libloading::Library = Box::leak(Box::new(
-        unsafe { libloading::Library::new(path) }.expect("load"),
+    // The test runner supplies this freshly built actual product cdylib; local runs use the same
+    // product's deterministic target/profile path, with a missing image fatal. The loader opens it
+    // (its one dlopen, LINT-RULES LR-123), runs the door function and validates the door; the image
+    // is held open (leaked) for the test binary's life.
+    let lib: &'static OpenedImage = Box::leak(Box::new(
+        open_dropped_image(&path)
+            .expect("load")
+            .expect("the door symbol"),
     ));
-    // SAFETY: the one exported symbol, a `DoorFn`.
-    let door: libloading::Symbol<'_, unsafe extern "C" fn() -> *const Door> =
-        unsafe { lib.get(DOOR_SYMBOL) }.expect("the door symbol");
-    // SAFETY: the exported door takes no argument and answers a `'static` door.
-    #[allow(unused_unsafe)]
-    let d = unsafe { door() };
+    let d: *const Door = lib.door();
     // SAFETY: the dropped-in door's `'static` table.
     (unsafe { &*(*d).ops().cast::<Ops>() }, lib)
 }
