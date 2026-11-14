@@ -150,7 +150,7 @@ fn mine<'a>(
 /// One slot body on the SDK's safe surface, over this framer's [`Instance`].
 macro_rules! slot {
     ($(#[$doc:meta])* $name:ident, $in:ty, $out:ty,
-     |$inst:pat_param, $input:pat_param, $o:ident| $body:block) => {
+     |$inst:pat_param, $input:pat_param, $o:pat_param| $body:block) => {
         $(#[$doc])*
         pub struct $name;
         impl SafeSlot for $name {
@@ -161,7 +161,7 @@ macro_rules! slot {
             fn call(
                 $inst: sdk::Instance<'_, State, busbar_contract::plugin::markers::TransportKind>,
                 $input: Lent<'_, $in>,
-                #[allow(unused_mut)] mut $o: Out<'_, $out>,
+                $o: Out<'_, $out>,
             ) -> Outcome $body
         }
     };
@@ -196,7 +196,7 @@ impl Life for Instance {
 
 slot!(
     /// `cancel`: forget only the unadmitted request whose policy opening belongs to this ticket.
-    Cancel, CancelIn, CancelOut, |p, i, o| {
+    Cancel, CancelIn, CancelOut, |p, i, mut o| {
         let mut partial = false;
         let mut busy = false;
         if let Some(inst) = mine(&p) {
@@ -238,7 +238,7 @@ slot!(
     /// listener (`LocateIn::accept`), the offer that listener makes: `h2` alone, the protocol a
     /// gRPC client negotiates over TLS. A listener names no far end, so no target is read and no
     /// authority, name or head line is stated.
-    Locate, LocateIn, LocateOut, |p, i, o| {
+    Locate, LocateIn, LocateOut, |p, i, mut o| {
         if i.accept() != 0 {
             let mut alpn = i.alpn_buf();
             alpn.extend(OFFER_H2);
@@ -353,7 +353,7 @@ const DEFAULT_LINES: &str = "content-type: application/grpc\r\nte: trailers\r\n"
 
 slot!(
     /// `begin`.
-    Begin, BeginIn, FramerOut, |p, i, o| {
+    Begin, BeginIn, FramerOut, |p, i, mut o| {
         let Some(inst) = mine(&p) else {
             o.error("begin: no open instance");
             return Outcome::Failed;
@@ -445,7 +445,7 @@ slot!(
 
 slot!(
     /// `ingest`.
-    Ingest, IngestIn, FramerOut, |p, i, o| {
+    Ingest, IngestIn, FramerOut, |p, i, mut o| {
         let bytes = i.bytes();
         if let Some(call) = one_stream(&p, i.framing()) {
             let end = i.end() != 0;
@@ -460,7 +460,7 @@ slot!(
 
 slot!(
     /// `emit`.
-    Emit, EmitIn, FramerOut, |p, i, o| {
+    Emit, EmitIn, FramerOut, |p, i, mut o| {
         // This framer renders terminal status through finish/refuse, never a neutral trailer
         // emit. TEXT is only a hint on wires with distinct text frames; gRPC has no such opcode.
         if i.flags() & !busbar_contract::abi::transport::EMIT_TEXT != 0 {
@@ -507,7 +507,7 @@ slot!(
     /// `refuse`: on an accepted stream, the call's end with its trailer block, or with the
     /// refusal's neutral status mapped when the block states no `grpc-status`. A connection is
     /// never refused whole, and a dialled call is never answered.
-    Refuse, RefuseIn, FramerOut, |p, i, o| {
+    Refuse, RefuseIn, FramerOut, |p, i, mut o| {
         if i.has_stream() == 0 {
             o.error("refuse: gRPC refuses a call, never a connection");
             return Outcome::Refused;
@@ -527,7 +527,7 @@ slot!(
 
 slot!(
     /// `timer`.
-    Timer, FramingIn, FramerOut, |p, i, o| {
+    Timer, FramingIn, FramerOut, |p, i, mut o| {
         if let Some(call) = one_stream(&p, i.framing()) {
             // on_stream applies the host clock before filling the deadline failure.
             return on_stream("timer", &call, i.sink(), &mut o, |_| Ok(()));
@@ -539,7 +539,7 @@ slot!(
 slot!(
     /// `finish`: the connection is dropped, with every call on it. A one-stream framing's finish
     /// closes its call with the final status the close states (its final tail), as trailers.
-    Finish, FinishIn, FramerOut, |p, i, o| {
+    Finish, FinishIn, FramerOut, |p, i, mut o| {
         let call = mine(&p)
             .and_then(|inst| inst.calls.lock().unwrap_or_else(PoisonError::into_inner).get(&i.framing()).cloned());
         if let Some(call) = call {
@@ -610,7 +610,7 @@ slot!(
 slot!(
     /// `encode`: a head block (the envelope's fields and the message's length) and the body as
     /// one length-prefixed message, into the wire buffer.
-    Encode, EncodeIn, FramerOut, |_, i, o| {
+    Encode, EncodeIn, FramerOut, |_, i, mut o| {
         let fields = i.fields();
         let mut pairs = Vec::with_capacity(fields.len() + 1);
         // The target head word, where the host states one, names the method: it leads, so it wins
