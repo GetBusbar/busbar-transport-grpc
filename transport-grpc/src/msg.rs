@@ -216,14 +216,13 @@ impl Messages {
     }
 
     fn cut_buffer(&mut self, mut each: impl FnMut(Bytes)) -> Result<(), Bad> {
-        let cut = self.whole(&self.buf).map(|whole| {
+        let cut = self.whole(&self.buf).inspect(|&whole| {
             let mut left = whole;
             while left > 0 {
                 let n = frame_len(&self.buf);
                 each(self.buf.split_to(n).freeze());
                 left -= n;
             }
-            whole
         });
         if self.buf.is_empty() {
             self.buf = BytesMut::new();
