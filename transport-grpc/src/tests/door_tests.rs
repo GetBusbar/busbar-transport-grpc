@@ -303,7 +303,8 @@ fn dialled() -> (Conn, Vec<u8>) {
     (d, sent)
 }
 
-/// A message's bytes a stream's pieces hand up (heads, trailers and failures excluded).
+/// The message bytes (length prefixes included, as pieces carry them) a stream's pieces hand up;
+/// heads, trailers and failures excluded.
 fn message_bytes(got: &[Piece], stream: u64) -> usize {
     got.iter()
         .filter(|p| p.stream == stream && !p.fields && p.status.is_none() && !p.failed)
@@ -347,8 +348,8 @@ fn dial_no_bdp_ping_after_three_frames() {
     let frames = h2_frames(&sent);
     assert_eq!(
         message_bytes(&got, 1),
-        3 * 16_384 - 5,
-        "the message reached the host: {got:?}"
+        message.len(),
+        "the message reached the host, framed: {got:?}"
     );
     assert!(
         !frames.iter().any(|(ty, _, _, _)| *ty == 7 || *ty == 3),
@@ -441,8 +442,8 @@ fn accept_large_upload_needs_no_window_update() {
     }
     assert_eq!(
         message_bytes(&got, 1),
-        512 * 1024,
-        "the whole message reached the host on the handshake's grant ({grant} B, {sent} B sent)"
+        message.len(),
+        "the whole framed message reached the host on the handshake's grant ({grant} B, {sent} B sent)"
     );
     assert_eq!(sent, message.len(), "the grant covers the whole upload");
     assert!(
