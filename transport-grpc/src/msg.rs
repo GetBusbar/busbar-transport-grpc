@@ -24,6 +24,7 @@
 //! frame. One-stream framings hand up the payload alone, which may be empty.
 
 use bytes::{Bytes, BytesMut};
+use percent_encoding::{percent_decode, percent_encode, AsciiSet, CONTROLS};
 
 /// The prefix of a length-prefixed message.
 pub const PREFIX: usize = 5;
@@ -431,25 +432,7 @@ pub const MESSAGE_TEXT_MAX: usize = 4096;
 /// `grpc-message`, percent-decoded (a malformed escape stays as it was sent).
 #[must_use]
 pub fn decode_message(v: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(v.len());
-    let mut i = 0;
-    while i < v.len() {
-        if v[i] == b'%'
-            && i + 2 < v.len()
-            && v[i + 1].is_ascii_hexdigit()
-            && v[i + 2].is_ascii_hexdigit()
-        {
-            let hex = std::str::from_utf8(&v[i + 1..i + 3]).ok();
-            if let Some(b) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
-                out.push(b);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(v[i]);
-        i += 1;
-    }
-    out
+    percent_decode(v).collect()
 }
 
 /// A far end's `grpc-message` value as the text the host is handed for the call's failure:
@@ -486,22 +469,26 @@ pub fn message_text(v: &[u8]) -> Vec<u8> {
     out.into_bytes()
 }
 
+/// The bytes a `grpc-message` this door writes escapes: every control, space, every non-ASCII byte
+/// and `"#%<>` `` ` `` `?{}` (a stricter set than gRPC's `%` plus outside `0x20..=0x7e`, so the
+/// value is a valid header value and a URL-safe one).
+const STATUS_MESSAGE_SET: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'<')
+    .add(b'>')
+    .add(b'`')
+    .add(b'?')
+    .add(b'{')
+    .add(b'}');
+
 /// `text` as a `grpc-message` value, for every `grpc-message` this door writes, on either accept
 /// side.
 #[must_use]
 pub fn encode_status_message(text: &[u8]) -> String {
-    let mut out = String::with_capacity(text.len());
-    for &b in text {
-        if (0x21..=0x7e).contains(&b) && !b"\"#%<>`?{}".contains(&b) {
-            out.push(char::from(b));
-        } else {
-            const HEX: &[u8; 16] = b"0123456789ABCDEF";
-            out.push('%');
-            out.push(char::from(HEX[usize::from(b >> 4)]));
-            out.push(char::from(HEX[usize::from(b & 15)]));
-        }
-    }
-    out
+    percent_encode(text, STATUS_MESSAGE_SET).to_string()
 }
 
 /// A trailer block ended as a block: its last line closed, then the blank line.

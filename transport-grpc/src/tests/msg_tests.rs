@@ -526,3 +526,32 @@ fn grpc_timeout_defaults_floor_to_the_finest_wire_unit_without_extending_the_bud
         assert!(timeout_ns(encoded.as_bytes()).unwrap() <= remaining);
     }
 }
+
+/// DEPENDENCY-LADDER S20: the `grpc-message` codec pinned over every byte before it moves to
+/// `percent-encoding`. A byte is kept as itself only in `!`..=`~` minus `"#%<>` and `` ` ``,
+/// `?`, `{`, `}`; every other byte is `%XX` in uppercase hex. Decoding takes either hex case and
+/// keeps a malformed or cut escape as sent.
+#[test]
+fn the_grpc_message_codec_is_pinned_over_every_byte() {
+    for b in 0u8..=255 {
+        let kept = (0x21..=0x7e).contains(&b) && !b"\"#%<>`?{}".contains(&b);
+        let want = if kept {
+            char::from(b).to_string()
+        } else {
+            format!("%{b:02X}")
+        };
+        assert_eq!(encode_status_message(&[b]), want, "byte {b:#04x}");
+        assert_eq!(decode_message(want.as_bytes()), [b], "byte {b:#04x}");
+        assert_eq!(
+            decode_message(format!("%{b:02x}").as_bytes()),
+            [b],
+            "lowercase escape of {b:#04x}"
+        );
+    }
+    assert_eq!(decode_message(b"%%41"), b"%A");
+    assert_eq!(decode_message(b"%4%41"), b"%4A");
+    assert_eq!(decode_message(b"%41%"), b"A%");
+    assert_eq!(decode_message(b"%g1"), b"%g1");
+    assert_eq!(decode_message(b""), b"");
+    assert_eq!(encode_status_message(b""), "");
+}
