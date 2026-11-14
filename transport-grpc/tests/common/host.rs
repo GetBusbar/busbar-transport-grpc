@@ -244,7 +244,7 @@ impl<S: Far> Host<S> {
         sock: Option<Arc<S>>,
     ) -> Outcome {
         self.sock = sock;
-        self.facts_text = agreed.to_owned();
+        agreed.clone_into(&mut self.facts_text);
         let mut facts: ConnFacts = z();
         facts.size = size_of::<ConnFacts>() as u32;
         if !agreed.is_empty() {
