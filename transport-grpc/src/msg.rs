@@ -159,13 +159,19 @@ pub struct Messages {
     /// `0`: none (a message is never shorter than its prefix).
     gathering: usize,
     parts: Vec<Bytes>,
-    /// The bytes `parts` holds.
+    /// Pieces below [`PART_FLOOR`], copied together until they fill one part: a tiny piece must
+    /// not cost a slot and pin its slice of the shared read buffer.
+    tail: BytesMut,
+    /// The bytes `parts` and `tail` hold.
     parts_len: usize,
 }
 
 /// The bytes a message must still be owed, past its prefix, for its parts to be gathered rather
 /// than appended ([`Messages::gathering`]).
 const GATHER_FROM: usize = 64 * 1024;
+
+/// A piece shorter than this is copied into the tail rather than kept as its own part.
+const PART_FLOOR: usize = 8 * 1024;
 
 impl Messages {
     /// A cutter whose messages are at most `max` payload bytes.
@@ -177,6 +183,7 @@ impl Messages {
             failed: None,
             gathering: 0,
             parts: Vec::new(),
+            tail: BytesMut::new(),
             parts_len: 0,
         }
     }
@@ -236,12 +243,21 @@ impl Messages {
         if self.gathering != 0 {
             let total = self.gathering;
             self.parts_len += data.len();
-            self.parts.push(data);
+            if data.len() >= PART_FLOOR {
+                self.seal_tail();
+                self.parts.push(data);
+            } else {
+                self.tail.extend_from_slice(&data);
+                if self.tail.len() >= PART_FLOOR {
+                    self.seal_tail();
+                }
+            }
             if self.buffered() < total {
                 return Ok(());
             }
             // Whole: the held front and every part, joined once into their exact size, are the
             // bytes appending would have held, and are cut as they would have been.
+            self.seal_tail();
             let mut joined = BytesMut::with_capacity(self.buffered());
             joined.extend_from_slice(&self.buf);
             for part in self.parts.drain(..) {
@@ -279,6 +295,13 @@ impl Messages {
         });
         self.gather();
         cut
+    }
+
+    /// The tail, as the next part.
+    fn seal_tail(&mut self) {
+        if !self.tail.is_empty() {
+            self.parts.push(self.tail.split().freeze());
+        }
     }
 
     /// Whether what `buf` holds is the front of a large message still arriving: if so, gather
