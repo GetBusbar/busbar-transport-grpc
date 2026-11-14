@@ -3174,3 +3174,234 @@ fn eof_buffered_body_with_truncated_frame_still_fails() {
     let (p, _) = buffered_reply_eof(true, true);
     assert!(p.d.failure().is_some());
 }
+
+/// The HTTP/2 flow-control windows both sides open with: static, 1 MiB per stream and 4 MiB per
+/// connection, granted in the handshake so no later `WINDOW_UPDATE` is waited for and no BDP probe
+/// is sent.
+mod static_windows {
+    use super::*;
+
+    type H2Frame = (u8, u8, u32, Vec<u8>);
+
+    const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+    /// The HTTP/2 frames of `wire` (its connection preface stripped), as (type, flags, stream,
+    /// payload).
+    fn h2_frames(wire: &[u8]) -> Vec<H2Frame> {
+        let wire = wire.strip_prefix(PREFACE).unwrap_or(wire);
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i + 9 <= wire.len() {
+            let len = usize::from(wire[i]) << 16
+                | usize::from(wire[i + 1]) << 8
+                | usize::from(wire[i + 2]);
+            let stream = u32::from_be_bytes([wire[i + 5], wire[i + 6], wire[i + 7], wire[i + 8]])
+                & 0x7fff_ffff;
+            let end = (i + 9 + len).min(wire.len());
+            out.push((wire[i + 3], wire[i + 4], stream, wire[i + 9..end].to_vec()));
+            i += 9 + len;
+        }
+        out
+    }
+
+    /// The `SETTINGS_INITIAL_WINDOW_SIZE` (id 4) the first non-ACK SETTINGS in `frames` states,
+    /// and that frame's index.
+    fn initial_window(frames: &[H2Frame]) -> (usize, Option<u32>) {
+        let at = frames
+            .iter()
+            .position(|(ty, flags, _, _)| *ty == 4 && flags & 0x1 == 0)
+            .expect("a SETTINGS frame");
+        let window = frames[at]
+            .3
+            .chunks_exact(6)
+            .find(|p| u16::from_be_bytes([p[0], p[1]]) == 4)
+            .map(|p| u32::from_be_bytes([p[2], p[3], p[4], p[5]]));
+        (at, window)
+    }
+
+    /// Every `WINDOW_UPDATE` on stream 0 in `frames`: (index, increment).
+    fn connection_updates(frames: &[H2Frame]) -> Vec<(usize, u32)> {
+        frames
+            .iter()
+            .enumerate()
+            .filter(|(_, (ty, _, stream, p))| *ty == 8 && *stream == 0 && p.len() == 4)
+            .map(|(i, (_, _, _, p))| {
+                (
+                    i,
+                    u32::from_be_bytes([p[0], p[1], p[2], p[3]]) & 0x7fff_ffff,
+                )
+            })
+            .collect()
+    }
+
+    /// The windows' assertions on one side's handshake frames.
+    fn assert_static_windows(side: &str, frames: &[H2Frame]) {
+        let (settings, window) = initial_window(frames);
+        assert_eq!(
+            window,
+            Some(1 << 20),
+            "{side}: SETTINGS_INITIAL_WINDOW_SIZE is 1 MiB: {frames:?}"
+        );
+        let updates = connection_updates(frames);
+        assert_eq!(
+            updates.first().map(|(_, incr)| *incr),
+            Some((4 << 20) - 65_535),
+            "{side}: one WINDOW_UPDATE(0) raises the connection window to 4 MiB: {frames:?}"
+        );
+        assert!(
+            updates[0].0 > settings,
+            "{side}: the WINDOW_UPDATE follows the SETTINGS"
+        );
+    }
+
+    /// A dialled call on stream 1 at the door's posture, with the far end's SETTINGS (and its ACK
+    /// of ours) in; every byte the dial wrote so far.
+    fn dialled() -> (Conn, Vec<u8>) {
+        let now = 5 * SEC;
+        let mut d = Conn::dial("http://peer.test:50051", posture(), now).expect("dial");
+        d.emit(1, &call("/pkg.Svc/Get", &[], &[b"k"]), true, 0, now)
+            .expect("emit");
+        let mut sent = Vec::new();
+        for _ in 0..20 {
+            d.drive(now);
+            sent.extend(d.take_wire(usize::MAX));
+            d.pieces().clear();
+        }
+        let mut far = h2(4, 0, 0, &[]);
+        far.extend(h2(4, 0x1, 0, &[]));
+        d.ingest(&far, false);
+        for _ in 0..20 {
+            d.drive(now);
+            sent.extend(d.take_wire(usize::MAX));
+            d.pieces().clear();
+        }
+        (d, sent)
+    }
+
+    /// The message bytes (length prefixes included, as pieces carry them) a stream's pieces hand
+    /// up; heads, trailers and failures excluded.
+    fn message_bytes(got: &[Piece], stream: u64) -> usize {
+        got.iter()
+            .filter(|p| p.stream == stream && !p.fields && p.status.is_none() && !p.failed)
+            .map(|p| p.bytes.len())
+            .sum()
+    }
+
+    #[test]
+    fn dial_sends_static_windows_settings() {
+        let (_, sent) = dialled();
+        assert!(sent.starts_with(PREFACE), "the dial opens with the preface");
+        assert_static_windows("dial", &h2_frames(&sent));
+    }
+
+    /// Three full DATA frames of an answer, taken by the dial (no GOAWAY or `RST_STREAM`), draw
+    /// no PING: there is no BDP probe with static windows.
+    #[test]
+    fn dial_no_bdp_ping_after_three_frames() {
+        let now = 5 * SEC;
+        let (mut d, _) = dialled();
+
+        let mut block = vec![0x88];
+        block.extend_from_slice(&[0x00, 12]);
+        block.extend_from_slice(b"content-type");
+        block.push(16);
+        block.extend_from_slice(b"application/grpc");
+        let mut far = h2(1, 0x4, 1, &block);
+        // One message of 3 x 16 384 bytes on the wire (its 5-byte prefix included), in three
+        // frames.
+        let message = msg::frame(&[7u8].repeat(3 * 16_384 - 5));
+        for chunk in message.chunks(16_384) {
+            far.extend(h2(0, 0, 1, chunk));
+        }
+        d.ingest(&far, false);
+
+        let (mut sent, mut got) = (Vec::new(), Vec::new());
+        for _ in 0..20 {
+            d.drive(now);
+            sent.extend(d.take_wire(usize::MAX));
+            got.extend(d.pieces().drain(..));
+        }
+        let frames = h2_frames(&sent);
+        assert_eq!(
+            message_bytes(&got, 1),
+            message.len(),
+            "the message reached the host, framed: {got:?}"
+        );
+        assert!(
+            !frames.iter().any(|(ty, _, _, _)| *ty == 7 || *ty == 3),
+            "the dial took the frames (no GOAWAY or RST_STREAM): {frames:?}"
+        );
+        assert!(
+            !frames.iter().any(|(ty, _, _, _)| *ty == 6),
+            "no BDP PING after three DATA frames: {frames:?}"
+        );
+    }
+
+    /// An accepted connection at the door's posture, a client's opening in; what it wrote back.
+    fn accepted() -> (Conn, Vec<u8>) {
+        let now = 5 * SEC;
+        let mut a = Conn::accept(posture(), now);
+        a.ingest(&opening(Some("trailers")), false);
+        let mut wire = Vec::new();
+        for _ in 0..20 {
+            a.drive(now);
+            wire.extend(a.take_wire(usize::MAX));
+        }
+        (a, wire)
+    }
+
+    #[test]
+    fn accept_sends_static_windows_settings() {
+        let (_, wire) = accepted();
+        assert_static_windows("accept", &h2_frames(&wire));
+    }
+
+    /// A 512 KiB upload from a client that honours only the grant the server's handshake gave
+    /// (its SETTINGS and connection `WINDOW_UPDATE`; no later `WINDOW_UPDATE` is waited for)
+    /// reaches the host whole: the static windows grant it up front. Red at 65 535 B: the message
+    /// never completes.
+    #[test]
+    fn accept_large_upload_needs_no_window_update() {
+        let now = 5 * SEC;
+        let (mut a, wire) = accepted();
+        let frames = h2_frames(&wire);
+        let stream_grant = initial_window(&frames).1.unwrap_or(65_535) as usize;
+        let conn_grant = 65_535
+            + connection_updates(&frames)
+                .iter()
+                .map(|(_, incr)| *incr as usize)
+                .sum::<usize>();
+        let grant = stream_grant.min(conn_grant);
+
+        let message = msg::frame(&[7u8].repeat(512 * 1024));
+        let mut far = h2(4, 0x1, 0, &[]);
+        let mut sent = 0;
+        let chunks: Vec<&[u8]> = message.chunks(16_384).collect();
+        for (i, chunk) in chunks.iter().enumerate() {
+            if sent + chunk.len() > grant {
+                break;
+            }
+            let end = if i + 1 == chunks.len() { 0x1 } else { 0 };
+            far.extend(h2(0, end, 1, chunk));
+            sent += chunk.len();
+        }
+        a.ingest(&far, false);
+
+        let mut got: Vec<Piece> = Vec::new();
+        for _ in 0..200 {
+            a.drive(now);
+            drop(a.take_wire(usize::MAX));
+            got.extend(a.pieces().drain(..));
+        }
+        assert_eq!(
+            message_bytes(&got, 1),
+            message.len(),
+            "the whole framed message reached the host on the handshake's grant ({grant} B, {sent} B sent)"
+        );
+        assert_eq!(sent, message.len(), "the grant covers the whole upload");
+        assert!(
+            !got.iter().any(|p| p.stream == 1 && p.failed),
+            "the call did not fail: {got:?}"
+        );
+    }
+}
