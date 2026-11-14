@@ -1199,7 +1199,7 @@ fn sent_message(c: &Conn, stream: u64) -> Option<Vec<u8>> {
         panic!("an accepted connection");
     };
     let (_, s) = a.calls.iter().find(|(id, _)| *id == stream)?;
-    if let Some((_, h)) = s.reply.state.lock().expect("reply").head.as_ref() {
+    if let Some((_, h)) = s.reply.chan.0.lock().expect("reply").head.as_ref() {
         if let Some(v) = h.get(msg::GRPC_MESSAGE) {
             return Some(v.as_bytes().to_vec());
         }
@@ -2895,14 +2895,14 @@ fn admission_queue_is_capped_and_reaps_all_reset_requests_in_one_round() {
         .lock()
         .unwrap()
         .new
-        .push_back((201, request, reply.clone()));
+        .push_back((201, request, reply.clone(), accepted.now_ns));
     let mut out = std::collections::VecDeque::new();
     let mut room = super::Room::of(&out, 0);
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     accepted.step(&mut out, &mut room, posture().max_message_bytes, &mut cx);
     assert_eq!(accepted.waiting.len(), super::PENDING_REQUEST_LIMIT);
     assert_eq!(
-        reply.state.lock().unwrap().head.as_ref().unwrap().0,
+        reply.chan.0.lock().unwrap().head.as_ref().unwrap().0,
         http::StatusCode::SERVICE_UNAVAILABLE
     );
     assert!(reply.chan.ended());
@@ -2968,12 +2968,12 @@ fn accepted_headers_and_resets_wait_for_the_host_to_drain() {
         http::header::CONTENT_TYPE,
         http::HeaderValue::from_static(msg::CONTENT_TYPE),
     );
-    accepted
-        .arrivals
-        .lock()
-        .unwrap()
-        .new
-        .push_back((2, request, super::Reply::default()));
+    accepted.arrivals.lock().unwrap().new.push_back((
+        2,
+        request,
+        super::Reply::default(),
+        accepted.now_ns,
+    ));
     let mut out = std::collections::VecDeque::from([Piece::data(
         99,
         bytes::Bytes::from(vec![0; super::INBOUND_HIGH_WATER]),

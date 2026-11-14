@@ -176,3 +176,39 @@ fn the_claim_declares_only_the_selector_forms_something_honours() {
         ]
     );
 }
+
+/// THE RETAINED-INPUT REPORT IS THE SDK'S ENCODING, byte for byte, for every count shape: the
+/// envelope is encoded once and only its count is written per answer.
+#[test]
+fn the_retained_input_report_is_the_sdks_encoding() {
+    use busbar_contract::abi::sdk::transport::receive;
+    for n in [
+        0,
+        1,
+        255,
+        256,
+        65_535,
+        1 << 20,
+        u64::from(u32::MAX),
+        u64::MAX - 1,
+        u64::MAX,
+    ] {
+        let report = super::retained_report(n);
+        assert_eq!(report, receive::encode(n), "{n}");
+        assert_eq!(receive::decode(&report), Ok(Some(n)));
+        assert_eq!(report.capacity(), report.len(), "one exact allocation");
+    }
+}
+
+/// A TOKEN'S HASH SPREADS a counter's tokens over both the bucket bits and the tag byte, so the
+/// framing tables stay one probe deep.
+#[test]
+fn token_hashes_spread_sequential_tokens() {
+    use std::hash::{BuildHasher, BuildHasherDefault};
+    let build = BuildHasherDefault::<super::TokenHasher>::default();
+    let hashes: Vec<u64> = (1..=4096_u64).map(|t| build.hash_one(t)).collect();
+    let low: std::collections::HashSet<u64> = hashes.iter().map(|h| h & 4095).collect();
+    let top: std::collections::HashSet<u64> = hashes.iter().map(|h| h >> 57).collect();
+    assert!(low.len() > 2500, "bucket bits: {}", low.len());
+    assert_eq!(top.len(), 128, "every tag byte value is used");
+}
