@@ -1,0 +1,10 @@
+# RENDERED by `busbar-release plugin heal` from example-private/busbar-release template/; a hand edit is
+# overwritten by the next sync.
+# The CRATE-WIDE clippy rows: this plugin's own rows from plugins.yaml `disallowed_methods` (none for
+# most plugins). They bind every crate and target, unlike clippy.toml's request-path rows, which the
+# workspace lints turn off outside the request-path marker. CI runs them as a second clippy pass with
+# this directory as the clippy configuration and the disallowed lints raised on the command line:
+#   CLIPPY_CONF_DIR=clippy-crate-wide cargo clippy --locked --workspace --all-targets --all-features -- -D clippy::disallowed_macros -D clippy::disallowed_methods -D clippy::disallowed_types
+# Escapes are forbidden (coordinator ruling 308): fix the site.
+disallowed-methods = [
+]
