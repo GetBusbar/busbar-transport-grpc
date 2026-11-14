@@ -34,9 +34,12 @@ pub const PREFIX: usize = 5;
 /// The words of a failure, from `args`: the one place a failure's or refusal's text is built, on
 /// the error path that reports it.
 pub(crate) fn words(args: std::fmt::Arguments<'_>) -> String {
-    // TODO(cold): move to the central `cold` module once it is on dev; until then this module is
-    // not marked request-path.
-    std::fmt::format(args)
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a failure's text names the cause it reports, built once where it is reported"
+    )]
+    let text = std::fmt::format(args);
+    text
 }
 
 /// The most digits a `u64` has in decimal.
@@ -123,13 +126,12 @@ impl Bad {
             out.extend(ACCEPT_ENCODING.as_bytes());
             out.extend(b"\r\n");
         }
-        // TODO(cold): the failure's words, built on the close that states them.
-        status_lines_into(
-            out,
-            u32::from(self.status()),
-            self.to_string().as_bytes(),
-            &[],
-        )
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the close of a call whose message stream is not one states why, in the failure's words"
+        )]
+        let why = self.to_string();
+        status_lines_into(out, u32::from(self.status()), why.as_bytes(), &[])
     }
 
     /// [`Bad::close_lines_into`], as a block of its own.
@@ -155,8 +157,12 @@ pub fn unsupported_encoding(v: &[u8]) -> Option<Bad> {
     if v == ACCEPT_ENCODING.as_bytes() {
         return None;
     }
-    // TODO(cold): a refused call names the encoding it asked for, as text.
-    Some(Bad::Encoding(v.escape_ascii().to_string()))
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a refused call names the encoding it asked for, as text"
+    )]
+    let name = v.escape_ascii().to_string();
+    Some(Bad::Encoding(name))
 }
 
 impl std::fmt::Display for Bad {
@@ -573,8 +579,26 @@ pub const MESSAGE_TEXT_MAX: usize = 4096;
 /// `grpc-message`, percent-decoded (a malformed escape stays as it was sent).
 #[must_use]
 pub fn decode_message(v: &[u8]) -> Vec<u8> {
-    // TODO(cold): the far end's grpc-message, read once on the failure that carries it.
-    percent_decode(v).collect()
+    // busbar:expect(bp::fresh_buffer, reason = "error: the far end's grpc-message is read once, on the failure that carries it")
+    let mut out = Vec::with_capacity(v.len());
+    let mut i = 0;
+    while i < v.len() {
+        if v[i] == b'%'
+            && i + 2 < v.len()
+            && v[i + 1].is_ascii_hexdigit()
+            && v[i + 2].is_ascii_hexdigit()
+        {
+            let hex = std::str::from_utf8(&v[i + 1..i + 3]).ok();
+            if let Some(b) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(v[i]);
+        i += 1;
+    }
+    out
 }
 
 /// A far end's `grpc-message` value as the text the host is handed for the call's failure:
@@ -585,6 +609,7 @@ pub fn decode_message(v: &[u8]) -> Vec<u8> {
 #[must_use]
 pub fn message_text(v: &[u8]) -> Vec<u8> {
     let decoded = decode_message(v);
+    // busbar:expect(bp::fresh_buffer, reason = "error: the far end's grpc-message is read once, on the failure that carries it")
     let mut out = String::with_capacity(decoded.len().min(MESSAGE_TEXT_MAX));
     for c in String::from_utf8_lossy(&decoded).chars() {
         let before = out.len();
@@ -630,8 +655,19 @@ const STATUS_MESSAGE_SET: &AsciiSet = &CONTROLS
 /// side.
 #[must_use]
 pub fn encode_status_message(text: &[u8]) -> String {
-    // TODO(cold): a message rides a head only on a failed close.
-    percent_encode(text, STATUS_MESSAGE_SET).to_string()
+    // busbar:expect(bp::fresh_buffer, reason = "error: a message rides a head only on a failed close")
+    let mut out = String::with_capacity(text.len());
+    for &b in text {
+        if (0x21..=0x7e).contains(&b) && !b"\"#%<>`?{}".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            out.push('%');
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 15)]));
+        }
+    }
+    out
 }
 
 /// The length of [`encode_status_message`]'s value for `text`.
@@ -650,7 +686,10 @@ fn encode_status_message_into(text: &[u8], out: &mut Vec<u8>) {
 /// [`refusal_view`] does in place, kept as the tests' oracle for it.)
 #[cfg(test)]
 pub fn terminate_block(bytes: &[u8]) -> Vec<u8> {
-    // TODO(cold): a refusal's bytes, read as a trailer block once on the close that carries them.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a refusal's bytes are read as a trailer block once, on the close that carries them"
+    )]
     let mut block = bytes.to_vec();
     if !block.ends_with(b"\r\n\r\n") {
         if !block.is_empty() && !block.ends_with(b"\r\n") {
@@ -817,6 +856,59 @@ pub(crate) fn write_fields<'a>(
     }
 }
 
+/// The most bytes [`refusal_message_bytes`] writes.
+pub(crate) const REFUSAL_MESSAGE_MAX: usize = 32;
+
+/// [`refusal_message`] as bytes, written at the front of `buf`.
+pub(crate) fn refusal_message_bytes(status: u32, buf: &mut [u8; REFUSAL_MESSAGE_MAX]) -> &[u8] {
+    const LEAD: &[u8] = b"busbar answered HTTP ";
+    let mut digits = [0_u8; DECIMAL_MAX];
+    let digits = decimal(&mut digits, u64::from(status));
+    let len = LEAD.len() + digits.len();
+    buf[..LEAD.len()].copy_from_slice(LEAD);
+    buf[LEAD.len()..len].copy_from_slice(digits);
+    &buf[..len]
+}
+
+/// Whether `fields` can all be written as head lines ([`write_fields`]); `Err` names why not.
+pub(crate) fn check_fields<'a>(
+    fields: impl Iterator<Item = (&'a str, &'a [u8])>,
+) -> Result<(), &'static str> {
+    let clean = |v: &[u8]| !v.iter().any(|b| matches!(b, b'\r' | b'\n' | 0));
+    let mut size = Some(48usize);
+    let mut writable = true;
+    for (name, value) in fields {
+        size = size.and_then(|n| {
+            n.checked_add(name.len())?
+                .checked_add(value.len())?
+                .checked_add(4)
+        });
+        writable &=
+            !(name.is_empty() || name.contains(':') || !clean(name.as_bytes()) || !clean(value));
+    }
+    if size.is_none() {
+        return Err("head block is too large");
+    }
+    if !writable {
+        return Err("a field cannot be written as one head line");
+    }
+    Ok(())
+}
+
+/// `fields` as head lines, each closed, at the end of `out`: the lines [`render_head`] renders,
+/// less its closing blank line. They must have passed [`check_fields`].
+pub(crate) fn write_fields<'a>(
+    out: &mut Vec<u8>,
+    fields: impl Iterator<Item = (&'a str, &'a [u8])>,
+) {
+    for (name, value) in fields.filter(|(name, _)| !name.eq_ignore_ascii_case("content-length")) {
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(value);
+        out.extend_from_slice(b"\r\n");
+    }
+}
+
 /// A head block, read, owning its fields (the tests' reading of [`HeadView`]).
 #[cfg(test)]
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -843,86 +935,6 @@ impl std::fmt::Debug for Head {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.debug_list()
                     .entries(self.0.iter().map(|(k, v)| Entry(k, v.len())))
-                    .finish()
-            }
-        }
-        f.debug_struct("Head")
-            .field("fields", &Lengths(&self.fields))
-            .field("content_length", &self.content_length)
-            .finish()
-    }
-}
-
-/// A head's values are wiped when it drops: a dialled head carries the auth's credential lines.
-#[cfg(test)]
-impl Drop for Head {
-    fn drop(&mut self) {
-        use zeroize::Zeroize;
-        for (_, value) in &mut self.fields {
-            value.zeroize();
-        }
-    }
-}
-
-#[cfg(test)]
-impl Head {
-    /// The value of the first field named `name` (any case).
-    #[must_use]
-    pub fn get(&self, name: &str) -> Option<&[u8]> {
-        self.fields
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_slice())
-    }
-}
-
-/// A head block, read in place: [`Head`]'s fields, each name lower case (borrowed where it already
-/// was) and each value a slice of the block it was read from, so reading one copies no value.
-#[derive(Clone, Default, PartialEq, Eq)]
-pub struct HeadView<'a> {
-    /// Every field line but `content-length`, in order.
-    pub fields: Vec<(Cow<'a, str>, &'a [u8])>,
-    /// The message stream's length, when the block states it.
-    pub content_length: Option<usize>,
-}
-
-impl<'a> HeadView<'a> {
-    /// The value of the first field named `name` (any case).
-    #[must_use]
-    pub fn get(&self, name: &str) -> Option<&'a [u8]> {
-        self.fields
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| *v)
-    }
-
-    /// The head as one that owns its fields.
-    #[cfg(test)]
-    #[must_use]
-    pub fn to_owned(&self) -> Head {
-        Head {
-            fields: self
-                .fields
-                .iter()
-                .map(|(k, v)| (k.clone().into_owned(), v.to_vec()))
-                .collect(),
-            content_length: self.content_length,
-        }
-    }
-}
-
-/// A view's debug text is a [`Head`]'s: names and value lengths, never a value.
-impl std::fmt::Debug for HeadView<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        struct Lengths<'v, 'a>(&'v [(Cow<'a, str>, &'a [u8])]);
-        impl std::fmt::Debug for Lengths<'_, '_> {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.debug_list()
-                    .entries(
-                        self.0
-                            .iter()
-                            .map(|(k, v)| format!("{k}: <{} bytes>", v.len())),
-                    )
                     .finish()
             }
         }
