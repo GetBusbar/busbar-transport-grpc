@@ -93,7 +93,7 @@ fn settings_read_as_declared_and_refuse_what_is_not() {
         Some(std::time::Duration::from_secs(300))
     );
     assert_eq!(p.keep_alive_timeout, std::time::Duration::from_secs(10));
-    assert!(p.adaptive_window);
+    assert_eq!(p.windows, super::H2_WINDOWS);
     let p = read_settings(
         br#"{"limits.upstream_request_timeout_secs":5,"limits.request_body_max_bytes":1024}"#,
     )
