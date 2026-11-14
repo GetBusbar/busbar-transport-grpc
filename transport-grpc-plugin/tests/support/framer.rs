@@ -630,6 +630,7 @@ fn exercise(p: &Plugin<Transport>, d: &busbar_plugin_loader::dispatch::Dispatche
             let y = pump(p, 0, Op::Begin(SIDE_DIAL, &target), &mut tight);
             (y.line(), y.framing)
         };
+        eprintln!("DIAG {label}: answer={} want={want}", value.0);
         assert_eq!(count(p) - before, pinned, "{label} crossings");
         let (answer, result) = value;
         assert_eq!(answer, want, "{label}");
