@@ -612,7 +612,7 @@ impl Head {
 pub fn read_head(buf: &[u8], max: usize) -> Result<Option<(Head, usize)>, String> {
     let (lines, took) = if buf.starts_with(b"\r\n") {
         (&buf[..0], 2)
-    } else if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+    } else if let Some(p) = memchr::memmem::find(buf, b"\r\n\r\n") {
         if p > max {
             return Err("the head block is over the ceiling".into());
         }
