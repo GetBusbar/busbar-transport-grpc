@@ -960,3 +960,29 @@ fn a_head_block_renders_byte_for_byte_as_before() {
         }
     }
 }
+
+/// A large message arriving in many tiny shared pieces keeps few parts: each piece costs a slot and
+/// pins its slice of the shared read buffer, which the byte budget does not count, so small pieces
+/// are coalesced and the parts stay far fewer than the pieces.
+#[test]
+fn a_large_message_arriving_in_tiny_pieces_holds_few_parts() {
+    let payload = vec![9u8; 1 << 20];
+    let wire = frame(&payload);
+    let mut m = Messages::new(2 << 20);
+    let mut out = Vec::new();
+    for piece in wire.chunks(64) {
+        m.push_bytes_into(Bytes::copy_from_slice(piece), |msg| out.push(msg))
+            .unwrap();
+    }
+    assert_eq!(out.len(), 1);
+    assert_eq!(&out[0][..], wire.as_slice());
+
+    let mut m = Messages::new(2 << 20);
+    let mut most = 0;
+    for piece in wire[..wire.len() - 1].chunks(64) {
+        m.push_bytes_into(Bytes::copy_from_slice(piece), |_| {})
+            .unwrap();
+        most = most.max(m.parts.len());
+    }
+    assert!(most <= wire.len() / (4 * 1024) + 2, "{most} parts held");
+}
