@@ -3,6 +3,7 @@
 
 //! Request timeout defaults use the host clock before authentication signs the head.
 
+#[path = "common/both_doors.rs"]
 mod common;
 
 use std::cell::Cell;

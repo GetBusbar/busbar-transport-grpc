@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
+#[path = "common/both_doors.rs"]
 mod common;
 
 use std::cell::{Cell, RefCell};
