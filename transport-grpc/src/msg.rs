@@ -492,7 +492,7 @@ pub fn encode_status_message(text: &[u8]) -> String {
 }
 
 /// A trailer block ended as a block: its last line closed, then the blank line.
-pub fn terminate_block(bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn terminate_block(bytes: &[u8]) -> Vec<u8> {
     let mut block = bytes.to_vec();
     if !block.ends_with(b"\r\n\r\n") {
         if !block.is_empty() && !block.ends_with(b"\r\n") {
