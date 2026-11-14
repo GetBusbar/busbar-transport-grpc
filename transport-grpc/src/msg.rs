@@ -981,42 +981,17 @@ pub fn head_len<'f>(
         if name.eq_ignore_ascii_case("content-length") {
             continue;
         }
-        len += name.len() + b": ".len() + value.len() + b"\r\n".len();
+        // Through the SDK's one wiping growth path (LINT-RULES LR-117).
+        busbar_contract::secure::append(&mut out, name.as_bytes());
+        busbar_contract::secure::append(&mut out, b": ");
+        busbar_contract::secure::append(&mut out, value);
+        busbar_contract::secure::append(&mut out, b"\r\n");
     }
     if let Some(n) = content_length {
-        let mut digits = [0_u8; 20];
-        len += CONTENT_LENGTH_LINE.len() + decimal(n as u64, &mut digits) + b"\r\n".len();
+        busbar_contract::secure::append(&mut out, format!("content-length: {n}\r\n").as_bytes());
     }
-    Ok(len)
-}
-
-/// The field line naming a head block's message length, before its digits.
-const CONTENT_LENGTH_LINE: &[u8] = b"content-length: ";
-
-/// Write the head block [`render_head`] renders for `fields` (judged by [`head_len`] first) to
-/// `out`, a piece at a time, so it can be written straight into a host's buffer.
-pub fn write_head<'f>(
-    fields: impl Iterator<Item = (&'f str, &'f [u8])>,
-    content_length: Option<usize>,
-    mut out: impl FnMut(&[u8]),
-) {
-    for (name, value) in fields {
-        if name.eq_ignore_ascii_case("content-length") {
-            continue;
-        }
-        out(name.as_bytes());
-        out(b": ");
-        out(value);
-        out(b"\r\n");
-    }
-    if let Some(n) = content_length {
-        let mut digits = [0_u8; 20];
-        let taken = decimal(n as u64, &mut digits);
-        out(CONTENT_LENGTH_LINE);
-        out(&digits[digits.len() - taken..]);
-        out(b"\r\n");
-    }
-    out(b"\r\n");
+    busbar_contract::secure::append(&mut out, b"\r\n");
+    Ok(std::mem::take(&mut *out))
 }
 
 #[cfg(test)]
