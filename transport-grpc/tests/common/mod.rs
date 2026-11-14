@@ -66,8 +66,7 @@ pub fn runtime() -> tokio::runtime::Runtime {
 }
 
 pub fn linked() -> &'static Ops {
-    // SAFETY: `door()` answers the `'static` door of this crate.
-    let d = unsafe { busbar_transport_grpc::door() };
+    let d = busbar_transport_grpc::door();
     // SAFETY: the door's `'static` table.
     unsafe { &*(*d).ops().cast::<Ops>() }
 }

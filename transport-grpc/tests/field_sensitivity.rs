@@ -36,8 +36,7 @@ fn blob(value: &[u8]) -> Blob {
     }
 }
 fn ops() -> &'static Ops {
-    // SAFETY: this crate's linked door takes no argument and returns its static table.
-    let door = unsafe { busbar_transport_grpc::door() };
+    let door = busbar_transport_grpc::door();
     // SAFETY: the linked door owns its static transport table.
     unsafe { &*(*door).ops().cast::<Ops>() }
 }
