@@ -3,6 +3,7 @@
 
 //! THE `grpc` DOOR AGAINST REAL tonic PEERS, on real sockets.
 
+#[path = "common/peers.rs"]
 mod common;
 
 use std::sync::Arc;
