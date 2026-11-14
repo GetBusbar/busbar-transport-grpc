@@ -936,8 +936,8 @@ impl Room {
     }
 
     /// `got` was handed up.
-    fn took(&mut self, got: &[Bytes]) {
-        self.held += got.iter().map(|m| m.len() + PIECE_COST).sum::<usize>();
+    fn took(&mut self, got: &Bytes) {
+        self.held += got.len() + PIECE_COST;
     }
 }
 
@@ -1304,12 +1304,12 @@ fn advance(
                             ));
                         }
                         room.partial = room.partial.saturating_sub(msgs.buffered());
-                        let got = msgs
-                            .push_bytes(d)
-                            .map_err(|e| (dial_bad_text(&e), e.status(), false))?;
+                        msgs.push_each(d, |m| {
+                            room.took(&m);
+                            out.push_back(Piece::data(id, m));
+                        })
+                        .map_err(|e| (dial_bad_text(&e), e.status(), false))?;
                         room.partial += msgs.buffered();
-                        room.took(&got);
-                        out.extend(got.into_iter().map(|m| Piece::data(id, m)));
                     }
                     Err(other) => {
                         if let Ok(t) = other.into_trailers() {
@@ -2140,11 +2140,13 @@ impl Accept {
                                 break;
                             }
                             room.partial = room.partial.saturating_sub(msgs.buffered());
-                            match msgs.push_bytes(d) {
-                                Ok(got) => {
+                            let pushed = msgs.push_each(d, |m| {
+                                room.took(&m);
+                                out.push_back(Piece::data(*id, m));
+                            });
+                            match pushed {
+                                Ok(()) => {
                                     room.partial += msgs.buffered();
-                                    room.took(&got);
-                                    out.extend(got.into_iter().map(|m| Piece::data(*id, m)));
                                 }
                                 Err(e) => {
                                     let (why, code) = (msg::words(format_args!("{e}")), e.status());
