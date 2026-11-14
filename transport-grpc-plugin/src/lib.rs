@@ -25,10 +25,6 @@ pub use busbar_transport_grpc::{door, linked, MACRO_DOOR};
         clippy::allow_attributes_without_reason
     )
 )]
-#[expect(
-    unsafe_code,
-    reason = "the macro's #[no_mangle] symbol is the one exemption"
-)]
 mod exported {
     busbar_contract::export_door!(busbar_transport_grpc::door);
 }

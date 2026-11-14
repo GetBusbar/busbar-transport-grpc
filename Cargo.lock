@@ -298,6 +298,7 @@ dependencies = [
  "busbar-contract",
  "busbar-plugin-loader",
  "bytes",
+ "foldhash",
  "futures",
  "h2",
  "http",

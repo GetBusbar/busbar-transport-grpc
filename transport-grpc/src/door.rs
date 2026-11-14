@@ -4,8 +4,6 @@
 //! THE `grpc` DOOR: this transport as a FRAMER on the transport kind's table
 //! (`busbar_contract::abi::transport`), compiled in or dropped in through the one door.
 
-use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -89,33 +87,15 @@ pub struct Instance {
     framings: Mutex<Tokens<Arc<Mutex<Conn>>>>,
     /// The one-stream framings (`SIDE_ACCEPT_STREAM`), by the same token space.
     calls: Mutex<Tokens<Arc<Mutex<StreamCall>>>>,
+    /// `cancel`'s snapshot of the framings, reused: taken under the table's lock, visited with
+    /// the table unlocked, and emptied before `cancel` answers so no framing outlives its close.
+    cancel_scratch: Mutex<Vec<Arc<Mutex<Conn>>>>,
     next: AtomicU64,
 }
 
-/// Framings by their token. The tokens are this instance's own counter ([`Instance::next`]), never
-/// a far end's choice, so they need no flood-resistant hash: [`TokenHasher`] mixes the one word.
-type Tokens<V> = HashMap<u64, V, BuildHasherDefault<TokenHasher>>;
-
-/// A hash of one `u64` token: a multiply by an odd constant, then a rotate, so both the low bits
-/// (the bucket) and the top bits (the table's tag byte) depend on every bit of a counter.
-#[derive(Default)]
-struct TokenHasher(u64);
-
-impl Hasher for TokenHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_u64(u64::from(b));
-        }
-    }
-    fn write_u64(&mut self, n: u64) {
-        self.0 = (self.0 ^ n)
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            .rotate_left(26);
-    }
-}
+/// Framings by their token: the fleet's foldhash map (the tokens are this instance's own counter,
+/// [`Instance::next`], never a far end's choice).
+type Tokens<V> = foldhash::HashMap<u64, V>;
 
 /// HTTP/2 keep-alive on a dialled connection: a PING this often (fixed here, not an operator
 /// setting), so a far end gone silent is found while a call waits on it. No more often than gRPC
@@ -217,6 +197,7 @@ impl Life for Instance {
             posture: Mutex::new(read_settings(settings)?),
             framings: Mutex::new(Tokens::default()),
             calls: Mutex::new(Tokens::default()),
+            cancel_scratch: Mutex::new(Vec::new()),
             next: AtomicU64::new(1),
         })
     }
@@ -358,7 +339,7 @@ slot!(
         // Zero capacity is a short buffer too: every host receives the complete defaults
         // before authentication signs the request.
         d.extend(DEFAULT_LINES.as_bytes());
-        if let Some(remaining) = timeout_line {
+        if let Some(remaining) = timeout {
             let mut text = [0_u8; msg::TIMEOUT_TEXT_MAX];
             d.extend(b"grpc-timeout: ");
             d.extend(msg::timeout_text(remaining, &mut text));
@@ -972,8 +953,8 @@ fn retained_report(bytes: u64) -> Vec<u8> {
     static ENVELOPE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     let envelope =
         ENVELOPE.get_or_init(|| busbar_contract::abi::sdk::transport::receive::encode(0));
-    let mut report = Vec::with_capacity(envelope.len());
-    report.extend_from_slice(envelope);
+    let mut report = vec![0_u8; envelope.len()];
+    report.copy_from_slice(envelope);
     let at = report.len() - 8;
     report[at..].copy_from_slice(&bytes.to_le_bytes());
     report

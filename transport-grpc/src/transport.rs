@@ -24,7 +24,7 @@ use busbar_contract::abi::transport::guest_policy::Policy;
 use busbar_contract::abi::transport::sensitive_fields::SensitiveFields;
 use busbar_contract::abi::transport::FramerOut;
 use busbar_contract::abi::transport::FAULT_CALLER;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode};
 use http_body::{Body, Frame};
 use hyper::body::Incoming;
@@ -988,12 +988,6 @@ struct Origin {
     authority: http::uri::Authority,
 }
 
-/// The scheme and authority every call on a dialled connection is made to.
-struct Origin {
-    scheme: http::uri::Scheme,
-    authority: http::uri::Authority,
-}
-
 struct Dial {
     handshake: Option<BoxFut<hyper::Result<client::SendRequest<ChanBody>>>>,
     sender: Option<client::SendRequest<ChanBody>>,
@@ -1100,7 +1094,7 @@ impl DialStream {
     }
 
     /// Take `bytes` the host emitted on this stream.
-    fn take(&mut self, base: &str, bytes: &[u8], end: bool, max: usize) -> Result<(), String> {
+    fn take(&mut self, origin: &Origin, bytes: &[u8], end: bool, max: usize) -> Result<(), String> {
         let body: Bytes = match &mut self.stage {
             DStage::Head(buf) => {
                 // A head block whole in one emit is read where it lies (as on the accepting
@@ -1121,7 +1115,7 @@ impl DialStream {
                     *buf = held;
                     return Ok(());
                 };
-                let req = request(&self.sensitive, &self.chan, base, &head)?;
+                let req = request(&self.sensitive, &self.chan, origin, &head)?;
                 self.left = head.content_length;
                 let rest = Bytes::copy_from_slice(&block[took..]);
                 self.stage = DStage::Queued(req);
@@ -1161,7 +1155,7 @@ impl DialStream {
 fn request(
     sensitive: &SensitiveFields,
     chan: &Chan,
-    base: &str,
+    origin: &Origin,
     head: &HeadView<'_>,
 ) -> Result<Request<ChanBody>, String> {
     if sensitive.contains(b":path") {
@@ -1171,10 +1165,14 @@ fn request(
     if !path.starts_with(b"/") {
         return Err("the head's path is not absolute".into());
     }
-    let path = String::from_utf8_lossy(path);
-    let mut uri = String::with_capacity(base.len() + path.len());
-    uri.push_str(base);
-    uri.push_str(&path);
+    // The connection's scheme and authority, and the head's path: parts the URI holds, never a
+    // text built to be parsed again.
+    let uri = http::Uri::builder()
+        .scheme(origin.scheme.clone())
+        .authority(origin.authority.clone())
+        .path_and_query(path)
+        .build()
+        .map_err(|e| msg::words(format_args!("request: {e}")))?;
     let mut content_type = match head.get("content-type") {
         Some(ct) if msg::is_grpc_content_type(ct) => {
             HeaderValue::from_bytes(ct).map_err(|_| "content-type is not a field value")?
@@ -1194,13 +1192,15 @@ fn request(
         if RESERVED_ON_REQUEST.contains(&name.as_ref()) || hop_by_hop(name, []) {
             continue;
         }
-        let n = header_name(name).map_err(|_| format!("`{name}` is not a field name"))?;
-        let mut v =
-            header_value(value).map_err(|_| format!("`{name}`'s value is not a field value"))?;
+        let n = header_name(name)
+            .map_err(|_| msg::words(format_args!("`{name}` is not a field name")))?;
+        let mut v = header_value(value)
+            .map_err(|_| msg::words(format_args!("`{name}`'s value is not a field value")))?;
         v.set_sensitive(sensitive.contains(name.as_bytes()));
         b = b.header(n, v);
     }
-    b.body(chan.body()).map_err(|e| format!("request: {e}"))
+    b.body(chan.body())
+        .map_err(|e| msg::words(format_args!("request: {e}")))
 }
 
 /// The field name `name` (lower case already), as `http` holds it: gRPC's own names are taken as
@@ -1753,9 +1753,10 @@ fn answer_fields<'h, 'v: 'h>(
             if not_the_hosts(name) {
                 continue;
             }
-            let n = header_name(name).map_err(|_| format!("`{name}` is not a field name"))?;
+            let n = header_name(name)
+                .map_err(|_| msg::words(format_args!("`{name}` is not a field name")))?;
             let v = header_value(value)
-                .map_err(|_| format!("`{name}`'s value is not a field value"))?;
+                .map_err(|_| msg::words(format_args!("`{name}`'s value is not a field value")))?;
             map.append(n, v);
         }
     }
@@ -2030,10 +2031,10 @@ impl Accept {
             .map_or("", http::uri::Authority::as_str);
         // The target and authority share one buffer; the method is gRPC's one word (POST: every
         // other method was answered before admission), copied only were it ever another.
-        let mut both = Vec::with_capacity(target.len() + authority.len());
+        let mut both = BytesMut::with_capacity(target.len() + authority.len());
         both.extend_from_slice(target.as_bytes());
         both.extend_from_slice(authority.as_bytes());
-        let mut authority = Bytes::from(both);
+        let mut authority = both.freeze();
         let target = authority.split_to(target.len());
         let method = if req.method() == http::Method::POST {
             Bytes::from_static(b"POST")

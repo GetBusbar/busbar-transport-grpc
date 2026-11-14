@@ -42,18 +42,10 @@ pub(crate) fn words(args: std::fmt::Arguments<'_>) -> String {
 /// The most digits a `u64` has in decimal.
 pub(crate) const DECIMAL_MAX: usize = 20;
 
-/// `n` in decimal, written at the end of `buf`; the digits are the returned tail.
-pub(crate) fn decimal(buf: &mut [u8; DECIMAL_MAX], mut n: u64) -> &[u8] {
-    let mut at = DECIMAL_MAX;
-    loop {
-        at -= 1;
-        buf[at] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    &buf[at..]
+/// `n` in decimal, written at the end of `buf` ([`decimal`]); the digits are the returned tail.
+pub(crate) fn decimal_text(n: u64, buf: &mut [u8; DECIMAL_MAX]) -> &[u8] {
+    let taken = decimal(n, buf);
+    &buf[DECIMAL_MAX - taken..]
 }
 
 /// The one content type every gRPC answer and request carries (its `+proto`/`+json` forms extend
@@ -623,7 +615,6 @@ pub fn decode_message(v: &[u8]) -> Vec<u8> {
 #[must_use]
 pub fn message_text(v: &[u8]) -> Vec<u8> {
     let decoded = decode_message(v);
-    // busbar:expect(bp::fresh_buffer, reason = "error: the far end's grpc-message is read once, on the failure that carries it")
     let mut out = String::with_capacity(decoded.len().min(MESSAGE_TEXT_MAX));
     for c in String::from_utf8_lossy(&decoded).chars() {
         let before = out.len();
@@ -674,8 +665,22 @@ pub fn encode_status_message(text: &[u8]) -> String {
     String::from_utf8(out).expect("percent-encoding writes ASCII only")
 }
 
-/// A trailer block ended as a block: its last line closed, then the blank line.
-pub(crate) fn terminate_block(bytes: &[u8]) -> Vec<u8> {
+/// The length of [`encode_status_message`]'s value for `text`.
+fn encoded_len(text: &[u8]) -> usize {
+    percent_encode(text, STATUS_MESSAGE_SET).map(str::len).sum()
+}
+
+/// [`encode_status_message`], appended to `out`.
+fn encode_status_message_into(text: &[u8], out: &mut Vec<u8>) {
+    for piece in percent_encode(text, STATUS_MESSAGE_SET) {
+        out.extend_from_slice(piece.as_bytes());
+    }
+}
+
+/// A trailer block ended as a block: its last line closed, then the blank line. (The reading
+/// [`refusal_view`] does in place, kept as the tests' oracle for it.)
+#[cfg(test)]
+pub fn terminate_block(bytes: &[u8]) -> Vec<u8> {
     let mut block = bytes.to_vec();
     if !block.ends_with(b"\r\n\r\n") {
         if !block.is_empty() && !block.ends_with(b"\r\n") {
@@ -762,34 +767,49 @@ pub fn status_lines_into(
     if !details.iter().all(|b| (0x20..=0x7e).contains(b)) {
         return Err("the status details are not one field value");
     }
-    let mut digits = [0_u8; 10];
-    let taken = decimal(u64::from(code), &mut digits);
-    let code = &digits[digits.len() - taken..];
-    // One allocation, sized exactly for every line: the status, its message and its details.
-    let line = |name: &str, len: usize| name.len() + 2 + len + 2;
-    let mut capacity = line(GRPC_STATUS, code.len());
-    if !message.is_empty() {
-        capacity += line(GRPC_MESSAGE, encoded_len(message));
-    }
-    if !details.is_empty() {
-        capacity += line("grpc-status-details-bin", details.len());
-    }
-    let mut out = Vec::with_capacity(capacity);
+    let mut digits = [0_u8; DECIMAL_MAX];
+    let code = decimal_text(u64::from(code), &mut digits);
+    // One growth at most, sized exactly for every line: the status, its message and its details.
+    out.reserve(status_lines_len(code.len(), message, details));
     out.extend_from_slice(GRPC_STATUS.as_bytes());
     out.extend_from_slice(b": ");
     out.extend_from_slice(code);
     out.extend_from_slice(b"\r\n");
     if !message.is_empty() {
         out.extend_from_slice(b"grpc-message: ");
-        encode_status_message_into(message, &mut out);
+        encode_status_message_into(message, out);
         out.extend_from_slice(b"\r\n");
     }
     if !details.is_empty() {
-        out.extend(b"grpc-status-details-bin: ");
-        out.extend(details);
-        out.extend(b"\r\n");
+        out.extend_from_slice(b"grpc-status-details-bin: ");
+        out.extend_from_slice(details);
+        out.extend_from_slice(b"\r\n");
     }
     Ok(())
+}
+
+/// The bytes [`status_lines_into`] writes for a status of `code_len` digits, `message` and
+/// `details`.
+fn status_lines_len(code_len: usize, message: &[u8], details: &[u8]) -> usize {
+    let line = |name: &str, len: usize| name.len() + 2 + len + 2;
+    let mut len = line(GRPC_STATUS, code_len);
+    if !message.is_empty() {
+        len += line(GRPC_MESSAGE, encoded_len(message));
+    }
+    if !details.is_empty() {
+        len += line("grpc-status-details-bin", details.len());
+    }
+    len
+}
+
+/// [`status_lines_into`], as a block of its own, in one exact allocation.
+#[cfg(test)]
+pub fn status_lines(code: u32, message: &[u8], details: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let mut digits = [0_u8; DECIMAL_MAX];
+    let code_len = decimal_text(u64::from(code), &mut digits).len();
+    let mut out = Vec::with_capacity(status_lines_len(code_len, message, details));
+    status_lines_into(&mut out, code, message, details)?;
+    Ok(out)
 }
 
 /// The most bytes [`refusal_message_bytes`] writes.
@@ -799,7 +819,7 @@ pub(crate) const REFUSAL_MESSAGE_MAX: usize = 32;
 pub(crate) fn refusal_message_bytes(status: u32, buf: &mut [u8; REFUSAL_MESSAGE_MAX]) -> &[u8] {
     const LEAD: &[u8] = b"busbar answered HTTP ";
     let mut digits = [0_u8; DECIMAL_MAX];
-    let digits = decimal(&mut digits, u64::from(status));
+    let digits = decimal_text(u64::from(status), &mut digits);
     let len = LEAD.len() + digits.len();
     buf[..LEAD.len()].copy_from_slice(LEAD);
     buf[LEAD.len()..len].copy_from_slice(digits);
@@ -1030,6 +1050,7 @@ fn parse_lines(lines: &[u8]) -> Result<HeadView<'_>, String> {
 }
 
 /// Render a head block: `fields`, then `content-length` when given, then the blank line.
+#[cfg(test)]
 pub fn render_head(
     fields: &[(&str, &[u8])],
     content_length: Option<usize>,
