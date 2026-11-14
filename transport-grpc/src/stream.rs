@@ -64,8 +64,8 @@ pub struct StreamCall {
     /// `UNIMPLEMENTED`, `Compressed` (a message flagged compressed, none agreed) and `Truncated`
     /// (the body ended inside a message) `INTERNAL`.
     refused: Option<msg::Bad>,
-    /// The reply was cut ([`StreamCall::cut_reply`]), for these words.
-    cut: Option<String>,
+    /// The reply was cut ([`StreamCall::cut_reply`]), for this.
+    cut: Option<Cut>,
     /// An `emit` was answered `YIELD_STREAM_FULL`, and no writable piece has followed yet.
     announced: bool,
     deadline_ns: Option<u64>,
@@ -198,7 +198,7 @@ impl StreamCall {
             return Ok(());
         }
         if self.queued().saturating_add(bytes.len()) > stream_bound(self.max) {
-            return Err(self.cut_reply(OVER_BOUND.into()));
+            return Err(self.cut_reply(Cut::OverBound));
         }
         if !ends {
             self.writing.extend_from_slice(bytes);
@@ -206,9 +206,7 @@ impl StreamCall {
         }
         let len = self.writing.len().saturating_add(bytes.len());
         let Some(prefix) = msg::prefix(len) else {
-            return Err(self.cut_reply(msg::words(format_args!(
-                "the reply message is {len} bytes, longer than a gRPC length prefix states"
-            ))));
+            return Err(self.cut_reply(Cut::TooLong(len)));
         };
         self.wire.extend(prefix);
         self.wire.extend(std::mem::take(&mut self.writing));
@@ -238,11 +236,10 @@ impl StreamCall {
     /// Cut the reply for `why`: the message being written is dropped, no reply byte more is taken,
     /// and the call closes `RESOURCE_EXHAUSTED` in these words, whatever close the host states (the
     /// far end never takes a reply missing a message for a whole one).
-    fn cut_reply(&mut self, why: String) -> Failure {
+    fn cut_reply(&mut self, cut: Cut) -> Failure {
         self.writing = Vec::new();
-        // busbar:expect(bp::clone_alloc, reason = "error: a cut reply keeps its words for the close and reports them to the host once")
-        self.cut = Some(why.clone());
-        Failure(why)
+        self.cut = Some(cut);
+        cut.failure()
     }
 
     /// Close the call refused: the block `bytes` state when they state a `grpc-status`, else the
@@ -299,8 +296,8 @@ impl StreamCall {
                 Some(e) => e.close_lines_into(&mut self.wire),
                 None => Ok(()),
             },
-            Close::Cut => match &self.cut {
-                Some(why) => cut_lines(&mut self.wire, why),
+            Close::Cut => match self.cut {
+                Some(cut) => cut_lines(&mut self.wire, cut),
                 None => Ok(()),
             },
             Close::Block(h) => {
@@ -349,8 +346,8 @@ impl StreamCall {
             deadline_lines(&mut self.wire)
         } else if let Some(e) = &self.refused {
             e.close_lines_into(&mut self.wire)
-        } else if let Some(why) = &self.cut {
-            cut_lines(&mut self.wire, why)
+        } else if let Some(cut) = self.cut {
+            cut_lines(&mut self.wire, cut)
         } else {
             msg::status_lines_into(&mut self.wire, status, message, details)
         };
@@ -387,12 +384,59 @@ fn deadline_lines(wire: &mut Vec<u8>) -> Result<(), &'static str> {
     )
 }
 
-/// The closing lines of a call whose reply was cut for `why`.
-fn cut_lines(wire: &mut Vec<u8>, why: &str) -> Result<(), &'static str> {
+/// Why a reply was cut ([`StreamCall::cut_reply`]): the close states it, and the failure handed
+/// to the host, in the same words.
+#[derive(Clone, Copy, Debug)]
+enum Cut {
+    /// Its queue went past its bound ([`OVER_BOUND`]).
+    OverBound,
+    /// Its message is this many bytes, longer than a gRPC length prefix states.
+    TooLong(usize),
+}
+
+/// [`Cut::TooLong`]'s words, before its count.
+const TOO_LONG_LEAD: &str = "the reply message is ";
+/// [`Cut::TooLong`]'s words, after its count.
+const TOO_LONG_TAIL: &str = " bytes, longer than a gRPC length prefix states";
+/// The most bytes [`Cut::words`] writes.
+const CUT_WORDS_MAX: usize = TOO_LONG_LEAD.len() + msg::DECIMAL_MAX + TOO_LONG_TAIL.len();
+
+impl Cut {
+    /// The cut's words, written at the front of `buf`.
+    fn words(self, buf: &mut [u8; CUT_WORDS_MAX]) -> &[u8] {
+        match self {
+            Self::OverBound => OVER_BOUND.as_bytes(),
+            Self::TooLong(len) => {
+                let mut digits = [0_u8; msg::DECIMAL_MAX];
+                let digits = msg::decimal(&mut digits, len as u64);
+                let mut at = 0;
+                for piece in [TOO_LONG_LEAD.as_bytes(), digits, TOO_LONG_TAIL.as_bytes()] {
+                    buf[at..at + piece.len()].copy_from_slice(piece);
+                    at += piece.len();
+                }
+                &buf[..at]
+            }
+        }
+    }
+
+    /// The failure the cut is reported to the host as, in [`Cut::words`].
+    fn failure(self) -> Failure {
+        match self {
+            Self::OverBound => Failure(OVER_BOUND.into()),
+            Self::TooLong(len) => {
+                Failure::words(format_args!("{TOO_LONG_LEAD}{len}{TOO_LONG_TAIL}"))
+            }
+        }
+    }
+}
+
+/// The closing lines of a call whose reply was cut, for `cut`.
+fn cut_lines(wire: &mut Vec<u8>, cut: Cut) -> Result<(), &'static str> {
+    let mut words = [0_u8; CUT_WORDS_MAX];
     msg::status_lines_into(
         wire,
         u32::from(msg::RESOURCE_EXHAUSTED),
-        why.as_bytes(),
+        cut.words(&mut words),
         &[],
     )
 }

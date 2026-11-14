@@ -34,12 +34,9 @@ pub const PREFIX: usize = 5;
 /// The words of a failure, from `args`: the one place a failure's or refusal's text is built, on
 /// the error path that reports it.
 pub(crate) fn words(args: std::fmt::Arguments<'_>) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a failure's text names the cause it reports, built once where it is reported"
-    )]
-    let text = std::fmt::format(args);
-    text
+    // TODO(cold): move to the central `cold` module once it is on dev; until then this module is
+    // not marked request-path.
+    std::fmt::format(args)
 }
 
 /// The most digits a `u64` has in decimal.
@@ -126,12 +123,13 @@ impl Bad {
             out.extend(ACCEPT_ENCODING.as_bytes());
             out.extend(b"\r\n");
         }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the close of a call whose message stream is not one states why, in the failure's words"
-        )]
-        let why = self.to_string();
-        status_lines_into(out, u32::from(self.status()), why.as_bytes(), &[])
+        // TODO(cold): the failure's words, built on the close that states them.
+        status_lines_into(
+            out,
+            u32::from(self.status()),
+            self.to_string().as_bytes(),
+            &[],
+        )
     }
 
     /// [`Bad::close_lines_into`], as a block of its own.
@@ -140,6 +138,13 @@ impl Bad {
         let mut out = Vec::new();
         self.close_lines_into(&mut out)?;
         Ok(out)
+    }
+
+    /// The failure's words as a `grpc-message` value ([`encode_status_message`]).
+    #[must_use]
+    pub fn encoded_message(&self) -> String {
+        // TODO(cold): the failure's words, built on the refusal that states them.
+        encode_status_message(self.to_string().as_bytes())
     }
 }
 
@@ -150,12 +155,8 @@ pub fn unsupported_encoding(v: &[u8]) -> Option<Bad> {
     if v == ACCEPT_ENCODING.as_bytes() {
         return None;
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a refused call names the encoding it asked for, as text"
-    )]
-    let name = v.escape_ascii().to_string();
-    Some(Bad::Encoding(name))
+    // TODO(cold): a refused call names the encoding it asked for, as text.
+    Some(Bad::Encoding(v.escape_ascii().to_string()))
 }
 
 impl std::fmt::Display for Bad {
@@ -513,10 +514,8 @@ pub const MESSAGE_TEXT_MAX: usize = 4096;
 /// `grpc-message`, percent-decoded (a malformed escape stays as it was sent).
 #[must_use]
 pub fn decode_message(v: &[u8]) -> Vec<u8> {
-    // busbar:expect(bp::fresh_buffer, reason = "error: the far end's grpc-message is read once, on the failure that carries it")
-    let mut out = Vec::with_capacity(v.len());
-    out.extend(percent_decode(v));
-    out
+    // TODO(cold): the far end's grpc-message, read once on the failure that carries it.
+    percent_decode(v).collect()
 }
 
 /// A far end's `grpc-message` value as the text the host is handed for the call's failure:
@@ -527,7 +526,6 @@ pub fn decode_message(v: &[u8]) -> Vec<u8> {
 #[must_use]
 pub fn message_text(v: &[u8]) -> Vec<u8> {
     let decoded = decode_message(v);
-    // busbar:expect(bp::fresh_buffer, reason = "error: the far end's grpc-message is read once, on the failure that carries it")
     let mut out = String::with_capacity(decoded.len().min(MESSAGE_TEXT_MAX));
     for c in String::from_utf8_lossy(&decoded).chars() {
         let before = out.len();
@@ -573,20 +571,13 @@ const STATUS_MESSAGE_SET: &AsciiSet = &CONTROLS
 /// side.
 #[must_use]
 pub fn encode_status_message(text: &[u8]) -> String {
-    // busbar:expect(bp::fresh_buffer, reason = "error: a message rides a head only on a failed close")
-    let mut out = String::with_capacity(text.len());
-    for piece in percent_encode(text, STATUS_MESSAGE_SET) {
-        out.push_str(piece);
-    }
-    out
+    // TODO(cold): a message rides a head only on a failed close.
+    percent_encode(text, STATUS_MESSAGE_SET).to_string()
 }
 
 /// A trailer block ended as a block: its last line closed, then the blank line.
 pub fn terminate_block(bytes: &[u8]) -> Vec<u8> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a refusal's bytes are read as a trailer block once, on the close that carries them"
-    )]
+    // TODO(cold): a refusal's bytes, read as a trailer block once on the close that carries them.
     let mut block = bytes.to_vec();
     if !block.ends_with(b"\r\n\r\n") {
         if !block.is_empty() && !block.ends_with(b"\r\n") {

@@ -88,6 +88,9 @@ pub struct Instance {
     framings: Mutex<HashMap<u64, Arc<Mutex<Conn>>>>,
     /// The one-stream framings (`SIDE_ACCEPT_STREAM`), by the same token space.
     calls: Mutex<HashMap<u64, Arc<Mutex<StreamCall>>>>,
+    /// `cancel`'s snapshot of the framings, reused: taken under the table's lock, visited with
+    /// the table unlocked, and emptied before `cancel` answers so no framing outlives its close.
+    cancel_scratch: Mutex<Vec<Arc<Mutex<Conn>>>>,
     next: AtomicU64,
 }
 
@@ -189,6 +192,7 @@ impl Life for Instance {
             posture: Mutex::new(read_settings(settings)?),
             framings: Mutex::new(HashMap::new()),
             calls: Mutex::new(HashMap::new()),
+            cancel_scratch: Mutex::new(Vec::new()),
             next: AtomicU64::new(1),
         })
     }
@@ -208,19 +212,20 @@ slot!(
         let mut partial = false;
         let mut busy = false;
         if let Some(inst) = mine(&p) {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: only cancel visits every framing, the host aborting a parked op; it snapshots the table so no framing is locked while the table is"
-            )]
-            let framings: Vec<_> = inst.framings.lock().unwrap_or_else(PoisonError::into_inner)
-                .values().cloned().collect();
-            for framing in framings {
+            // Only cancel visits every framing: it snapshots the table into its reused buffer so no
+            // framing is locked while the table is.
+            let mut framings = inst.cancel_scratch.lock().unwrap_or_else(PoisonError::into_inner);
+            framings.clear();
+            framings.extend(inst.framings.lock().unwrap_or_else(PoisonError::into_inner)
+                .values().cloned());
+            for framing in framings.iter() {
                 match framing.try_lock() {
                     Ok(mut conn) => partial |= conn.cancel_policy(i.ticket),
                     Err(std::sync::TryLockError::Poisoned(error)) => partial |= error.into_inner().cancel_policy(i.ticket),
                     Err(std::sync::TryLockError::WouldBlock) => busy = true,
                 }
             }
+            framings.clear();
         }
         if busy && !partial {
             return o.fail(Refusal::failed("cancel: framing busy"));

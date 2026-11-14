@@ -549,10 +549,6 @@ impl Conn {
             .iter()
             .position(|request| request.id == stream)
         {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: only cancel takes a parked request out of the middle of the queue, the host aborting an op"
-            )]
             let request = accept.waiting.remove(at).expect("position above");
             request
                 .reply
@@ -1415,13 +1411,14 @@ fn trailers(id: u64, fields: &HeaderMap, status: &HeaderMap) -> [Piece; 2] {
         .get(msg::GRPC_MESSAGE)
         .map(|v| msg::message_text(v.as_bytes()))
         .filter(|t| !t.is_empty())
+        .map(Bytes::from)
         .unwrap_or_else(|| {
             if let Some(sent) = status.get(msg::GRPC_STATUS) {
                 // A value that is not a canonical code reads as UNKNOWN: the text says what the
                 // far end sent, not a code it did not.
                 let canonical = msg::canonical_status(sent.as_bytes()).is_some();
                 if canonical {
-                    msg::words(format_args!("grpc-status {code}")).into_bytes()
+                    Bytes::from(msg::words(format_args!("grpc-status {code}")))
                 } else {
                     {
                         let mut text = msg::words(format_args!(
@@ -1429,23 +1426,18 @@ fn trailers(id: u64, fields: &HeaderMap, status: &HeaderMap) -> [Piece; 2] {
                             sent.as_bytes().escape_ascii()
                         ));
                         text.truncate(msg::MESSAGE_TEXT_MAX);
-                        text.into_bytes()
+                        Bytes::from(text)
                     }
                 }
             } else {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: a failed call's text, built once on the failure that needs it"
-                )]
-                let none = b"the answer's trailers carry no grpc-status".to_vec();
-                none
+                Bytes::from_static(b"the answer's trailers carry no grpc-status")
             }
         });
     [
         block,
         Piece {
             failed: true,
-            ..Piece::data(id, Bytes::from(text))
+            ..Piece::data(id, text)
         },
     ]
 }
@@ -1619,22 +1611,28 @@ impl AStream {
         Ok(())
     }
 
+    /// End the call failed with `code` and `why`: [`AStream::finish`]'s close, its two status
+    /// fields written straight into the field map (trailers, or trailers-only before any head).
     fn fail_reply(&mut self, code: u16, why: &[u8]) {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: a failed call's closing fields are built once, on the failure"
-        )]
-        let done = self.finish(&Head {
-            fields: vec![
-                (msg::GRPC_STATUS.into(), code.to_string().into_bytes()),
-                (
-                    msg::GRPC_MESSAGE.into(),
-                    msg::encode_status_message(why).into_bytes(),
-                ),
-            ],
-            content_length: None,
-        });
-        debug_assert!(done.is_ok(), "{done:?}");
+        let mut fields = HeaderMap::new();
+        if !self.head_sent {
+            fields.insert(http::header::CONTENT_TYPE, self.content_type.clone());
+        }
+        fields.append(msg::GRPC_STATUS, HeaderValue::from(code));
+        fields.append(
+            msg::GRPC_MESSAGE,
+            HeaderValue::from_str(&msg::encode_status_message(why)).expect("encoded message"),
+        );
+        if self.head_sent {
+            self.reply.chan.push(Frame::trailers(fields));
+        } else {
+            self.head_sent = true;
+            self.reply.head(StatusCode::OK, fields);
+        }
+        self.reply.chan.end();
+        self.reply_over = true;
+
+        self.body = None;
     }
 }
 
@@ -1779,10 +1777,6 @@ impl Accept {
         let request = &mut self.waiting[at];
         if request.reply.chan.gone() {
             policy.loans.cancel(request.ticket.unwrap_or(ticket));
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: a request whose far end cancelled it leaves the middle of the queue"
-            )]
             let mut request = self.waiting.remove(at).expect("position above");
             let mut cx = Context::from_waker(std::task::Waker::noop());
             let (code, why) = cancelled_request(Some(request.request.body_mut()), &mut cx);
@@ -1799,10 +1793,6 @@ impl Accept {
             Ok(None) => return Ok(AdmissionProgress::Requested),
             Err(error) => {
                 policy.loans.cancel(ticket);
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: a request the host's policy open failed leaves the middle of the queue"
-                )]
                 let request = self.waiting.remove(at).expect("position above");
                 request
                     .reply
@@ -2033,13 +2023,7 @@ impl Accept {
                     HeaderValue::from_static(msg::ACCEPT_ENCODING),
                 );
                 fields.insert(msg::GRPC_STATUS, HeaderValue::from(bad.status()));
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: the refusal of an encoding this door does not take names it, once"
-                )]
-                let why = bad.to_string();
-                if let Ok(text) = HeaderValue::from_str(&msg::encode_status_message(why.as_bytes()))
-                {
+                if let Ok(text) = HeaderValue::from_str(&bad.encoded_message()) {
                     fields.insert(msg::GRPC_MESSAGE, text);
                 }
                 reply.head(StatusCode::OK, fields);
