@@ -11,7 +11,6 @@ fn the_linked_entry_states_the_framers_key_layers_and_session() {
     assert_eq!(linked::KEY, "grpc");
     assert!(linked::COMPOSES_OVER.is_empty());
     // SAFETY: `door()` answers the `'static` door of this crate.
-    #[allow(unused_unsafe)]
     let d = unsafe { (linked::door)() };
     assert!(!d.ops().is_null());
     assert!(std::ptr::eq(d, door()), "one door");
