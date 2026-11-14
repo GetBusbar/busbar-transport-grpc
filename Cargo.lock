@@ -296,6 +296,7 @@ name = "busbar-transport-grpc"
 version = "1.6.0"
 dependencies = [
  "busbar-contract",
+ "busbar-plugin-loader",
  "bytes",
  "futures",
  "h2",
@@ -304,7 +305,6 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jsonschema",
- "libloading",
  "memchr",
  "percent-encoding",
  "rcgen",
