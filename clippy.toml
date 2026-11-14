@@ -3,26 +3,37 @@
 # the 1.98.0 toolchain; the MSRV clippy judges against is each crate's own `rust-version`.
 too-many-arguments-threshold = 7
 
-# --- Fleet bad-pattern rules (one source: example-private/busbar-release template/clippy.toml; core's clippy.toml
-# is a byte-identical copy of this block). A known-bad pattern must not pass CI.
+# --- Fleet bad-pattern rules. One list: example-private/busbar-release LINT-RULES.md (every row, its reason
+# and its scope); this block and core's root clippy.toml carry its clippy rows, and busbar-release's
+# crates/busbar-release-plugin/tests/lint_rules.rs fails when either drifts from it or a row has no
+# red-proof fixture that clippy flags. A known-bad pattern must not pass CI.
 # Inert unless a module tree carries the request-path marker: [workspace.lints.clippy] sets the three
 # disallowed_* lints to "allow" and the marker raises them to deny:
 #   #[cfg_attr(not(test), deny(clippy::disallowed_macros, clippy::disallowed_methods, clippy::disallowed_types, clippy::redundant_clone, clippy::format_push_string, clippy::needless_collect, clippy::or_fun_call, clippy::needless_pass_by_value, clippy::allow_attributes, clippy::allow_attributes_without_reason))]
 #   mod door;
-# busbar-bad-patterns (busbar-release tools/bad-patterns, run by CI beside clippy) checks what this list
-# cannot express (allocating clone/From/Into, fresh per-call buffers, scans over state, repeated clock
-# reads) and the shape of every escape: one #[expect(<lint>, reason = "error|boot|config: ..")] on a
-# single cold statement, never on a module, fn or impl.
+#   mod cold;
+# Scope is module-level. Cold code the request path needs (refusal text, rare off-path sweeps of
+# state) lives in the ONE sanctioned cold module, `cold`, a sibling of the marked module and outside
+# the marker; the request path calls into it. Every fn in `cold` is #[cold] or #[inline(never)], and
+# it holds no while/loop and no loop or iterator sweep over request data (busbar-bad-patterns BP17).
+# Escapes are forbidden (coordinator ruling 308): no #[allow], #[expect] or cfg_attr(.., allow/expect)
+# of these lints anywhere, reasoned or not. Fix the site; a ban that is wrong for a case is narrowed
+# here and in LINT-RULES.md together, with a written justification. busbar-bad-patterns
+# (busbar-release tools/bad-patterns, run by CI beside clippy) refuses every escape (BP06) and checks
+# what this list cannot express (allocating clone/From/Into, fresh per-call buffers, scans over state,
+# repeated clock reads). Crate-wide rows (a plugin's plugins.yaml `disallowed_methods`) are not here:
+# they render into clippy-crate-wide/clippy.toml, which CI runs as a second clippy pass with the
+# disallowed lints raised on the command line, so they bind every crate and target.
 disallowed-macros = [
   { path = "serde_json::json", reason = "builds a Value tree per call; serialize a borrowed #[derive(Serialize)] struct into the op's reused buffer", allow-invalid = true },
   { path = "anyhow::anyhow", reason = "formats and boxes an error per call; return a typed error or a &'static str refusal", allow-invalid = true },
   { path = "anyhow::bail", reason = "formats and boxes an error per call; return a typed error or a &'static str refusal", allow-invalid = true },
   { path = "anyhow::format_err", reason = "formats and boxes an error per call; return a typed error or a &'static str refusal", allow-invalid = true },
   { path = "anyhow::ensure", reason = "formats and boxes an error per call; return a typed error or a &'static str refusal", allow-invalid = true },
+  { path = "alloc::format", reason = "format! allocates a String per call; write! into the op's reused buffer, or use a &'static str" },
 ]
 disallowed-methods = [
-  # Text and bytes allocated per call. format! and std::fmt::format(format_args!(..)) both land here.
-  { path = "alloc::fmt::format", reason = "format!/fmt::format allocate a String per call; write! into the op's reused buffer, or use a &'static str" },
+  { path = "alloc::fmt::format", reason = "fmt::format allocates a String per call; write! into the op's reused buffer, or use a &'static str" },
   { path = "alloc::string::ToString::to_string", reason = "allocates a String per call; borrow the &str, use a &'static str, or write! into the op's reused buffer" },
   { path = "alloc::borrow::ToOwned::to_owned", reason = "allocates an owned copy per call; borrow it (&str, &[u8], Cow::Borrowed)" },
   { path = "slice::to_vec", reason = "allocates a Vec copy per call; borrow the slice, or extend the op's reused buffer" },
@@ -45,18 +56,16 @@ disallowed-methods = [
   { path = "core::iter::Iterator::collect", reason = "allocates a collection per call; iterate lazily, or extend the op's reused buffer (clear + extend)" },
   { path = "core::iter::FromIterator::from_iter", reason = "allocates a collection per call; iterate lazily, or extend the op's reused buffer" },
   { path = "anyhow::Error::msg", reason = "boxes an error per call; return a typed error or a &'static str refusal", allow-invalid = true },
-  # JSON DOM and fresh serializer output.
   { path = "serde_json::to_value", reason = "builds a Value tree per call; serialize the borrowed struct directly", allow-invalid = true },
   { path = "serde_json::from_value", reason = "walks a Value tree; deserialize the bytes straight into the target type", allow-invalid = true },
   { path = "serde_json::to_vec", reason = "allocates a fresh Vec per call; serde_json::to_writer into the op's reused buffer", allow-invalid = true },
   { path = "serde_json::to_string", reason = "allocates a fresh String per call; serde_json::to_writer into the op's reused buffer", allow-invalid = true },
   { path = "serde_json::to_vec_pretty", reason = "allocates a fresh Vec per call; to_writer into the op's reused buffer", allow-invalid = true },
   { path = "serde_json::to_string_pretty", reason = "allocates a fresh String per call; to_writer into the op's reused buffer", allow-invalid = true },
-  # Stable sorts allocate scratch; O(n) sweeps over state.
-  { path = "slice::sort", reason = "stable sort allocates a scratch buffer; sort_unstable" },
-  { path = "slice::sort_by", reason = "stable sort allocates a scratch buffer; sort_unstable_by" },
-  { path = "slice::sort_by_key", reason = "stable sort allocates a scratch buffer; sort_unstable_by_key" },
-  { path = "slice::sort_by_cached_key", reason = "allocates a key buffer per call; sort_unstable_by_key" },
+  { path = "slice::sort", reason = "no sorting on the request path (a sort per call; stable: also a scratch buffer): data arrives ordered, or lives in an ordered container chosen for a real reason; plain sort only off the request path" },
+  { path = "slice::sort_by", reason = "no sorting on the request path (a sort per call; stable: also a scratch buffer): data arrives ordered, or lives in an ordered container chosen for a real reason; plain sort only off the request path" },
+  { path = "slice::sort_by_key", reason = "no sorting on the request path (a sort per call; stable: also a scratch buffer): data arrives ordered, or lives in an ordered container chosen for a real reason; plain sort only off the request path" },
+  { path = "slice::sort_by_cached_key", reason = "no sorting on the request path (a sort plus a key buffer per call): data arrives ordered, or lives in an ordered container chosen for a real reason; plain sort only off the request path" },
   { path = "alloc::vec::Vec::retain", reason = "O(n) sweep in a request-path op; index by key, or expire in the tick" },
   { path = "alloc::vec::Vec::retain_mut", reason = "O(n) sweep in a request-path op; index by key, or expire in the tick" },
   { path = "alloc::vec::Vec::remove", reason = "O(n) shift per call; swap_remove, VecDeque::pop_front, or a map keyed by id" },
@@ -67,8 +76,6 @@ disallowed-methods = [
   { path = "std::collections::HashSet::retain", reason = "O(n) sweep in a request-path op; remove by key, or expire in the tick" },
   { path = "alloc::collections::BTreeMap::retain", reason = "O(n) sweep in a request-path op; remove by key or range, or expire in the tick" },
   { path = "alloc::collections::BTreeSet::retain", reason = "O(n) sweep in a request-path op; remove by key or range, or expire in the tick" },
-  # Raw OS clock reads. Read the shared clock once at the op's entry and pass the value down
-  # (busbar-bad-patterns BP05 then allows one shared-clock read per fn, none inside a loop).
   { path = "std::time::Instant::now", reason = "OS clock read on the request path; take the op's one shared-clock reading passed down" },
   { path = "std::time::Instant::elapsed", reason = "reads the OS clock; subtract from the op's one shared-clock reading" },
   { path = "std::time::SystemTime::now", reason = "OS clock read on the request path; take the op's one shared-clock reading passed down" },
@@ -78,21 +85,27 @@ disallowed-methods = [
   { path = "chrono::Utc::now", reason = "OS clock read on the request path; take the op's one shared-clock reading", allow-invalid = true },
   { path = "chrono::Local::now", reason = "OS clock read and a time-zone lookup per call; take the op's one shared-clock reading", allow-invalid = true },
   { path = "time::OffsetDateTime::now_utc", reason = "OS clock read on the request path; take the op's one shared-clock reading", allow-invalid = true },
-  # Kernel entropy per call.
   { path = "getrandom::fill", reason = "a getrandom syscall per call; draw from a per-thread userspace CSPRNG seeded once", allow-invalid = true },
   { path = "getrandom::getrandom", reason = "a getrandom syscall per call; draw from a per-thread userspace CSPRNG seeded once", allow-invalid = true },
   { path = "getrandom::u32", reason = "a getrandom syscall per call; draw from a per-thread userspace CSPRNG seeded once", allow-invalid = true },
   { path = "getrandom::u64", reason = "a getrandom syscall per call; draw from a per-thread userspace CSPRNG seeded once", allow-invalid = true },
+  { path = "zeroize::Zeroize::zeroize", reason = "wipes the whole capacity byte by byte per call; use busbar_contract::secure (wipe, wipe_string, Secure* types)", allow-invalid = true },
+  { path = "digest::Digest::digest", reason = "software SHA-256 on the request path; go through busbar_contract::crypto (crypto::sha256 / crypto::Sha256)", allow-invalid = true },
+  # Decision 8 (R24): no per-call metrics or diagnostics from request-path plugin code.
+  { path = "busbar_contract::abi::sdk::out::Out::metric", reason = "no per-call metrics on the request path (decision 8)", allow-invalid = true },
+  { path = "busbar_contract::abi::sdk::out::Out::diag", reason = "no per-call diagnostics on the request path (decision 8)", allow-invalid = true },
+  { path = "busbar_contract::abi::sdk::auth_door::VerifyOp::diag", reason = "no per-call diagnostics on the request path (decision 8)", allow-invalid = true },
+  { path = "busbar_contract::abi::sdk::auth_outbound::FieldsWriter::diag", reason = "no per-call diagnostics on the request path (decision 8)", allow-invalid = true },
+  { path = "busbar_contract::abi::mechanism::observe::Observations::metric", reason = "no per-call metrics on the request path (decision 8)", allow-invalid = true },
+  { path = "busbar_contract::abi::mechanism::observe::Observations::diagnostic", reason = "no per-call diagnostics on the request path (decision 8)", allow-invalid = true },
 ]
 disallowed-types = [
-  # SipHash by default, in every spelling (new, default, from, collect, with_capacity): naming the std
-  # type is what is banned. foldhash::HashMap/HashSet are the shared aliases (per-process seeded).
   { path = "std::collections::HashMap", reason = "default SipHash hasher; use foldhash::HashMap (HashMapExt::new / ::default)" },
   { path = "std::collections::HashSet", reason = "default SipHash hasher; use foldhash::HashSet (HashSetExt::new / ::default)" },
   { path = "std::hash::RandomState", reason = "SipHash; use foldhash::fast::RandomState" },
   { path = "std::hash::DefaultHasher", reason = "SipHash; use foldhash::fast::FoldHasher" },
   { path = "serde_json::Value", reason = "a JSON DOM per call; deserialize into a borrowed struct, or RawValue for pass-through", allow-invalid = true },
   { path = "serde_json::Map", reason = "a JSON DOM per call; serialize a borrowed struct", allow-invalid = true },
-  { path = "rand::rngs::OsRng", reason = "a getrandom syscall per draw; a per-thread userspace CSPRNG seeded once", allow-invalid = true },
   { path = "rand_core::OsRng", reason = "a getrandom syscall per draw; a per-thread userspace CSPRNG seeded once", allow-invalid = true },
+  { path = "sha2::Sha256", reason = "software SHA-256 on the request path; go through busbar_contract::crypto (crypto::sha256 / crypto::Sha256)", allow-invalid = true },
 ]
