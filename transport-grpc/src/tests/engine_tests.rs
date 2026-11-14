@@ -28,7 +28,7 @@ fn credential_flags_reach_the_final_grpc_header_values_after_partial_head_repars
     );
     let fields =
         super::SensitiveFields::new(vec!["x-api-key".into(), "content-type".into()]).unwrap();
-    c.emit_sensitive(1, &bytes[..7], false, 0, 0, fields)
+    c.emit_sensitive(1, &bytes[..7], false, 0, 0, &fields)
         .unwrap();
     c.emit(
         3,
@@ -1071,7 +1071,7 @@ fn queued_answer(c: &Conn, stream: u64) -> usize {
 fn an_answer_the_far_end_never_reads_is_bounded_and_fails_resource_exhausted() {
     let mut a = half_closed();
     a.emit(1, b"\r\n", false, 0, 5 * SEC).expect("answer head");
-    let m = msg::frame(&[7u8; 60_000]);
+    let m = msg::frame(&vec![7u8; 60_000]);
     let (mut most, mut got) = (0, Vec::new());
     for _ in 0..200 {
         let _ = a.emit(1, &m, false, 0, 5 * SEC);
@@ -1096,7 +1096,7 @@ fn an_answer_the_far_end_never_reads_is_bounded_and_fails_resource_exhausted() {
 fn a_full_answer_is_announced_and_its_drain_hands_one_writable_piece() {
     let mut a = half_closed();
     a.emit(1, b"\r\n", false, 0, 5 * SEC).expect("answer head");
-    let m = msg::frame(&[7u8; 60_000]);
+    let m = msg::frame(&vec![7u8; 60_000]);
     let mut got = Vec::new();
     let mut full = false;
     for _ in 0..40 {
@@ -1177,7 +1177,7 @@ fn an_upload_the_far_end_never_reads_is_bounded_and_fails_resource_exhausted() {
     wire.extend(h2(4, 1, 0, &[]));
     d.ingest(&wire, false);
     turn(&mut d, &mut got);
-    let m = msg::frame(&[7u8; 60_000]);
+    let m = msg::frame(&vec![7u8; 60_000]);
     for _ in 0..200 {
         let _ = d.emit(1, &m, false, 0, now);
         turn(&mut d, &mut got);
@@ -1875,7 +1875,7 @@ fn held_for_host(c: &Conn) -> usize {
 /// backpressure lets it, while the `reader`'s host takes NOTHING it is handed; the most bytes the
 /// reader held for its host.
 fn stream_into_a_host_not_reading(p: &mut Pair, dial_sends: bool, turns: usize) -> usize {
-    let m = msg::frame(&[7u8; 60_000]);
+    let m = msg::frame(&vec![7u8; 60_000]);
     let mut most = 0;
     for _ in 0..turns {
         let (s, r) = if dial_sends {
@@ -2229,7 +2229,7 @@ fn a_connection_failing_while_it_holds_a_body_back_still_says_so() {
     let mut p = open_call(true, b"");
     stream_into_a_host_not_reading(&mut p, false, 400);
 
-    let m = msg::frame(&[7u8; 60_000]);
+    let m = msg::frame(&vec![7u8; 60_000]);
     for _ in 0..40 {
         if !p.a.announce_full(1) {
             let _ = p.a.emit(1, &m, false, 0, p.now);
@@ -2280,7 +2280,7 @@ fn a_connection_failing_while_it_holds_a_body_back_still_says_so() {
 #[test]
 fn one_busy_stream_does_not_starve_another_while_the_host_is_slow() {
     let mut p = Pair::new();
-    let m = msg::frame(&[7u8; 60_000]);
+    let m = msg::frame(&vec![7u8; 60_000]);
     for id in [1, 3] {
         let mut c = msg::render_head(&[("path", b"/pkg.Svc/Upload")], None).expect("head");
         c.extend_from_slice(&m);
@@ -2737,7 +2737,7 @@ fn sensitive_query_targets_fail_before_request_construction() {
         true,
         0,
         0,
-        sensitive,
+        &sensitive,
     );
     result.unwrap();
     let failed = c

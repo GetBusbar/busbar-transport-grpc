@@ -26,7 +26,7 @@ use busbar_contract::abi::sdk::transport::settings_reading;
 use busbar_contract::abi::sdk::transport::DEFAULT_BODY_MAX;
 use busbar_contract::abi::sdk::{self as sdk, Lent, Out, Safe, SafeSlot};
 use busbar_contract::abi::transport::guest_policy::Policy;
-use busbar_contract::abi::transport::route::RouteView;
+use busbar_contract::abi::transport::route;
 use busbar_contract::abi::transport::sensitive_fields::SensitiveFields;
 use busbar_contract::abi::transport::{
     AcceptIn, AcceptOut, AdoptIn, ArrivalIn, ArrivalOut, BeginIn, ConnIn, ConnOut, DialIn, EmitIn,
@@ -88,7 +88,10 @@ pub struct Instance {
     posture: Mutex<Posture>,
     framings: Mutex<Tokens<Arc<Mutex<Conn>>>>,
     /// The one-stream framings (`SIDE_ACCEPT_STREAM`), by the same token space.
-    calls: Mutex<Tokens<Arc<Mutex<StreamCall>>>>,
+    calls: Mutex<HashMap<u64, Arc<Mutex<StreamCall>>>>,
+    /// `cancel`'s snapshot of the framings, reused: taken under the table's lock, visited with
+    /// the table unlocked, and emptied before `cancel` answers so no framing outlives its close.
+    cancel_scratch: Mutex<Vec<Arc<Mutex<Conn>>>>,
     next: AtomicU64,
 }
 
@@ -140,10 +143,12 @@ pub(crate) const H2_WINDOWS: H2Windows = H2Windows {
 fn read_settings(bytes: &[u8]) -> Result<Posture, Refusal> {
     let v = settings_reading(bytes, &SETTING_ROWS).map_err(|refusal| {
         for (row, unit) in SETTING_ROWS.iter().zip(["seconds", "bytes"]) {
-            if refusal.text()
-                == Some(format!("settings: {} must be a count above 0", row.path).as_str())
-            {
-                return Refusal::failed(format!(
+            if refusal.text().is_some_and(|text| {
+                text.strip_prefix("settings: ")
+                    .and_then(|rest| rest.strip_prefix(row.path))
+                    == Some(" must be a count above 0")
+            }) {
+                return refuse(format_args!(
                     "settings: {} must be a count of {unit} above 0",
                     row.path
                 ));
@@ -155,7 +160,9 @@ fn read_settings(bytes: &[u8]) -> Result<Posture, Refusal> {
     let count = |k: &'static str, unit: &str, declared: &str| match v.get(k) {
         None => Ok(decimal(declared)),
         Some(x) => x.as_u64().filter(|n| *n > 0).ok_or_else(|| {
-            Refusal::failed(format!("settings: {k} must be a count of {unit} above 0"))
+            refuse(format_args!(
+                "settings: {k} must be a count of {unit} above 0"
+            ))
         }),
     };
     let secs = count(setting::REQUEST_TIMEOUT_SECS, "seconds", DEFAULT_TIMEOUT)?;
@@ -193,8 +200,12 @@ macro_rules! slot {
             fn call(
                 $inst: sdk::Instance<'_, State, busbar_contract::plugin::markers::TransportKind>,
                 $input: Lent<'_, $in>,
-                $o: Out<'_, $out>,
-            ) -> Outcome $body
+                mut $o: Out<'_, $out>,
+            ) -> Outcome {
+                // Most slots only answer through `o`; this keeps it `mut` for the ones that fill it.
+                let _ = &mut $o;
+                $body
+            }
         }
     };
 }
@@ -211,8 +222,9 @@ impl Life for Instance {
     fn open(settings: &[u8], _: &[&[u8]], _: u64) -> Result<Self, Refusal> {
         Ok(Self {
             posture: Mutex::new(read_settings(settings)?),
-            framings: Mutex::new(Tokens::default()),
-            calls: Mutex::new(Tokens::default()),
+            framings: Mutex::new(HashMap::new()),
+            calls: Mutex::new(HashMap::new()),
+            cancel_scratch: Mutex::new(Vec::new()),
             next: AtomicU64::new(1),
         })
     }
@@ -232,15 +244,20 @@ slot!(
         let mut partial = false;
         let mut busy = false;
         if let Some(inst) = mine(&p) {
-            let framings: Vec<_> = inst.framings.lock().unwrap_or_else(PoisonError::into_inner)
-                .values().cloned().collect();
-            for framing in framings {
+            // Only cancel visits every framing: it snapshots the table into its reused buffer so no
+            // framing is locked while the table is.
+            let mut framings = inst.cancel_scratch.lock().unwrap_or_else(PoisonError::into_inner);
+            framings.clear();
+            framings.extend(inst.framings.lock().unwrap_or_else(PoisonError::into_inner)
+                .values().cloned());
+            for framing in framings.iter() {
                 match framing.try_lock() {
                     Ok(mut conn) => partial |= conn.cancel_policy(i.ticket),
                     Err(std::sync::TryLockError::Poisoned(error)) => partial |= error.into_inner().cancel_policy(i.ticket),
                     Err(std::sync::TryLockError::WouldBlock) => busy = true,
                 }
             }
+            framings.clear();
         }
         if busy && !partial {
             return o.fail(Refusal::failed("cancel: framing busy"));
@@ -310,7 +327,7 @@ slot!(
         // The host translates this request deadline to the exact CLOCK_NOW provider epoch.
         // Declare the remaining budget before auth; Emit must never rewrite a signed field.
         let deadline = i.field(|x| &x.head).deadline_ns;
-        let timeout_line = if deadline == 0 {
+        let timeout = if deadline == 0 {
             None
         } else {
             let Some(host) = p.get().and_then(Held::host) else {
@@ -324,7 +341,7 @@ slot!(
                     return Outcome::Failed;
                 }
             };
-            Some(deadline.saturating_sub(reading.mono_ns))
+            Some(msg::timeout_parts(deadline.saturating_sub(reading.mono_ns)))
         };
         let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
         let host = host.trim_start_matches('[').trim_end_matches(']');
@@ -334,26 +351,25 @@ slot!(
         o.set(|x| &x.has_name, 1);
         let (mut a, mut n, mut l) = (i.authority_buf(), i.name_buf(), i.alpn_buf());
         let mut d = i.defaults_buf();
-        // The authority, `host:port` (an IPv6 host in brackets), written straight into the
-        // host's buffer a piece at a time: the buffer counts every piece as one text.
-        let v6 = host.contains(':');
-        let mut digits = [0_u8; 5];
-        if v6 {
+        let mut digits = [0_u8; msg::DECIMAL_MAX];
+        if host.contains(':') {
             a.extend(b"[");
+            a.extend(host.as_bytes());
+            a.extend(b"]:");
+        } else {
+            a.extend(host.as_bytes());
+            a.extend(b":");
         }
-        a.extend(host.as_bytes());
-        a.extend(if v6 { &b"]:"[..] } else { b":" });
-        a.extend(crate::transport::decimal_u16(port, &mut digits));
+        a.extend(msg::decimal(&mut digits, u64::from(port)));
         n.extend(host.as_bytes());
         l.extend(offer);
         // Zero capacity is a short buffer too: every host receives the complete defaults
         // before authentication signs the request.
         d.extend(DEFAULT_LINES.as_bytes());
-        if let Some(remaining) = timeout_line {
-            let mut text = [0_u8; msg::TIMEOUT_TEXT_MAX];
+        if let Some((count, unit)) = timeout {
             d.extend(b"grpc-timeout: ");
-            d.extend(msg::timeout_text(remaining, &mut text));
-            d.extend(b"\r\n");
+            d.extend(msg::decimal(&mut digits, count));
+            d.extend(&[unit, b'\r', b'\n']);
         }
         // One short answer for every buffer, each at its full size. The framer's own lines are
         // owed to every call, so a lent defaults buffer too small for them is a short answer too.
@@ -401,7 +417,7 @@ slot!(
         let loans = if matches!(i.side(), SIDE_ACCEPT | SIDE_ACCEPT_STREAM) {
             match Loans::from_initial(i.field(|x| &x.head.extensions).bytes()) {
                 Ok(loans) => loans,
-                Err(error) => return o.fail(Refusal::failed(format!("begin: {error}"))),
+                Err(error) => return o.fail(refuse(format_args!("begin: {error}"))),
             }
         } else { None };
         if i.side() == SIDE_ACCEPT_STREAM {
@@ -490,7 +506,7 @@ slot!(
             let end = i.end() != 0;
             return on_stream("ingest", &call, i.sink(), &mut o, |c| c.ingest(bytes, end));
         }
-        with(Crossing { op: "ingest", head: i.field(|x| &x.head) }, &p, i.framing(), i.sink(), &mut o, |c| {
+        with(&Crossing { op: "ingest", head: i.field(|x| &x.head) }, &p, i.framing(), i.sink(), &mut o, |c| {
             c.ingest(bytes, i.end() != 0);
             Ok(())
         })
@@ -509,7 +525,7 @@ slot!(
         let (now, deadline, end) = (i.sink().now_monotonic_ns(), i.deadline_ns(), i.end_of_frame() != 0);
         let sensitive = match SensitiveFields::from_extensions(i.field(|x| &x.head.extensions).bytes()) {
             Ok(sensitive) => sensitive,
-            Err(error) => return o.fail(Refusal::failed(format!("emit: {error}"))),
+            Err(error) => return o.fail(refuse(format_args!("emit: {error}"))),
         };
         // A STREAM'S OWN BACKPRESSURE, on one stream as on a connection's: an emit that leaves its
         // stream's queue at the high-water mark is answered `YIELD_STREAM_FULL` (after the fill, as
@@ -523,13 +539,13 @@ slot!(
         }
         let stream = i.stream();
         with_then(
-            Crossing { op: "emit", head: i.field(|x| &x.head) },
+            &Crossing { op: "emit", head: i.field(|x| &x.head) },
             &p,
             i.framing(),
             i.sink(),
             &mut o,
             |c| {
-                if let Some(sensitive) = sensitive {
+                if let Some(sensitive) = &sensitive {
                     c.emit_sensitive(stream, bytes, end, deadline, now, sensitive)
                 } else { c.emit(stream, bytes, end, deadline, now) }
             },
@@ -558,7 +574,7 @@ slot!(
                 c.refuse(bytes, status, head_sent)
             });
         }
-        with(Crossing { op: "refuse", head: i.field(|x| &x.head) }, &p, i.framing(), i.sink(), &mut o, |c| {
+        with(&Crossing { op: "refuse", head: i.field(|x| &x.head) }, &p, i.framing(), i.sink(), &mut o, |c| {
             c.end_call(i.stream(), bytes, i.status())
         })
     }
@@ -571,7 +587,7 @@ slot!(
             // on_stream applies the host clock before filling the deadline failure.
             return on_stream("timer", &call, i.sink(), &mut o, |_| Ok(()));
         }
-        with(Crossing { op: "timer", head: i.field(|x| &x.head) }, &p, i.framing(), i.sink(), &mut o, |_| Ok(()))
+        with(&Crossing { op: "timer", head: i.field(|x| &x.head) }, &p, i.framing(), i.sink(), &mut o, |_| Ok(()))
     }
 );
 
@@ -737,9 +753,15 @@ fn on_stream(
     Outcome::Ready
 }
 
+/// A FAILED refusal worded from `args`: the one place a refusal's text is built, on the error path
+/// that needs it.
+fn refuse(args: std::fmt::Arguments<'_>) -> Refusal {
+    Refusal::failed(msg::words(args))
+}
+
 /// `op`'s refusal for the framing's failure `e`: `<op>: <reason>`.
 fn op_failed(op: &str, e: &transport::Failure) -> Refusal {
-    Refusal::failed(format!("{op}: {}", e.0))
+    refuse(format_args!("{op}: {}", e.0))
 }
 
 struct Crossing<'a> {
@@ -807,21 +829,17 @@ impl Admission for HostAdmission<'_> {
         };
         let mut method_miss = None;
         let matched = policy.lines.iter().find(|line| {
-            let route = RouteView {
-                methods: line.methods,
-                path_form: line.path_form,
-                path: &line.path,
-                fields: line
+            if !route::path_matches(line.path_form, &line.path, head.target)
+                || !line
                     .fields
                     .iter()
-                    .map(|(op, name, value)| (*op, name.as_str(), value.as_slice()))
-                    .collect(),
-                rung: line.rung,
-            };
-            if !route.path_and_fields_match(head.target, head.fields) {
+                    .all(|(op, name, value)| route::field_holds(*op, name, value, head.fields))
+            {
                 return false;
             }
-            if route.admits(head.method) {
+            if line.methods == route::METHOD_ANY
+                || line.methods & route::method_bit(head.method) != 0
+            {
                 return true;
             }
             method_miss.get_or_insert(line.line);
@@ -843,7 +861,9 @@ impl Admission for HostAdmission<'_> {
                     stream,
                     head,
                 )
-                .map_err(|error| transport::Failure(format!("unit.hand_in: {error:?}")))?;
+                .map_err(|error| {
+                    transport::Failure::words(format_args!("unit.hand_in: {error:?}"))
+                })?;
             if flow == FLOW_CONTINUE {
                 if unit.is_none() {
                     return Err(transport::Failure(
@@ -861,13 +881,13 @@ impl Admission for HostAdmission<'_> {
         services
             .unit_refuse(next(), unit, cause, line, self.conn, stream, head)
             .map(Err)
-            .map_err(|error| transport::Failure(format!("unit.refuse: {error:?}")))
+            .map_err(|error| transport::Failure::words(format_args!("unit.refuse: {error:?}")))
     }
 }
 
 /// Run `f` on framing `token`, then drive it and fill the sink, as `op`.
 fn with(
-    crossing: Crossing<'_>,
+    crossing: &Crossing<'_>,
     p: &sdk::Instance<'_, State, busbar_contract::plugin::markers::TransportKind>,
     token: u64,
     sink: Lent<'_, FramerSink>,
@@ -879,7 +899,7 @@ fn with(
 
 /// [`with`], then `then` on the framing and the answer, where the op answered READY.
 fn with_then(
-    crossing: Crossing<'_>,
+    crossing: &Crossing<'_>,
     p: &sdk::Instance<'_, State, busbar_contract::plugin::markers::TransportKind>,
     token: u64,
     sink: Lent<'_, FramerSink>,
@@ -889,7 +909,7 @@ fn with_then(
 ) -> Outcome {
     let op = crossing.op;
     let Some(inst) = mine(p) else {
-        return o.fail(Refusal::failed(format!("{op}: no open instance")));
+        return o.fail(refuse(format_args!("{op}: no open instance")));
     };
     let held = inst
         .framings
@@ -898,7 +918,7 @@ fn with_then(
         .get(&token)
         .cloned();
     let Some(held) = held else {
-        return o.fail(Refusal::failed(format!("{op}: no such framing")));
+        return o.fail(refuse(format_args!("{op}: no such framing")));
     };
     let mut h = held.lock().unwrap_or_else(PoisonError::into_inner);
     let mut host = host_admission(p, crossing.head, token);
