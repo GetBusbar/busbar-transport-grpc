@@ -30,8 +30,19 @@ fn abi_bytes(b: &(impl AsRef<[u8]> + ?Sized)) -> AbiStr {
         len: b.as_ref().len(),
     }
 }
+// A transport op whose answer lends a receipt (a framing's retained-input report) now has that
+// receipt RELEASEd by the host inside the same call (core PR-05, d421060b9b), so the raw total
+// reads op + RELEASE and the caller sees no lease. These are the in-call RELEASEs seen so far per
+// instance; `count` is the raw total without them: one crossing per op, as every pin below states.
+// `LENT` says whether the last call's answer lent a receipt (handed back, or released in-call).
+std::thread_local! {
+    static RELEASES: std::cell::RefCell<std::collections::HashMap<u64, u64>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    static LENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 fn count(p: &Plugin<Transport>) -> u64 {
-    p.test_invocations().0 - p.test_invocations().1
+    let (crossings, resumes) = p.test_invocations();
+    let releases = RELEASES.with(|r| r.borrow().get(&p.instance().0).copied().unwrap_or(0));
+    crossings - resumes - releases
 }
 use busbar_contract::abi::mechanism::call::{Field, OutHead, Outcome};
 use busbar_contract::abi::transport::{
@@ -192,7 +203,8 @@ struct Yielded {
 impl Yielded {
     fn take(&mut self, c: &Called, o: &FramerOut, sink: &Sink) {
         let text = c.error.as_deref().map(lossy).unwrap_or_default();
-        self.last = format!("{:?} lease={} err={text:?}", c.outcome, c.lease != 0);
+        let lent = c.lease != 0 || LENT.with(std::cell::Cell::get);
+        self.last = format!("{:?} lease={lent} err={text:?}", c.outcome);
         self.outcome = Some(c.outcome);
         self.flags = o.yielded.flags;
         if o.framing != 0 {
@@ -278,7 +290,16 @@ impl Op<'_> {
 
 fn go<I: InFrame, O: OutFrame>(p: &Plugin<Transport>, s: u32, i: I) -> (Called, O) {
     let mut f = Frame::new(i, output::<O>());
+    let before = p.test_invocations().0;
     let c = p.call(s, &mut f);
+    let crossed = p.test_invocations().0 - before;
+    assert!(
+        (0..=2).contains(&crossed),
+        "slot {s} made {crossed} crossings, not (refused before crossing, or) the op plus at most its one in-call receipt RELEASE: {c:?}"
+    );
+    RELEASES
+        .with(|r| *r.borrow_mut().entry(p.instance().0).or_default() += crossed.saturating_sub(1));
+    LENT.with(|l| l.set(crossed == 2));
     (c, f.out)
 }
 

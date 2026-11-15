@@ -42,6 +42,9 @@ foldhash = { workspace = true }
 # The head block's blank line and field separators, found a word at a time (already linked: the
 # contract and futures take it).
 memchr = { workspace = true }
+# A head's field lines, laid out for the auth view in place: sixteen inline, as the contract's own
+# view does (already linked: the contract and hyper take it).
+smallvec = { workspace = true }
 
 [dev-dependencies]
 # The settings-schema tests read the published schema and settings as JSON.
