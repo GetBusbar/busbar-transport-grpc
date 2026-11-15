@@ -2237,7 +2237,11 @@ fn a_connection_failing_while_it_holds_a_body_back_still_says_so() {
         p.a.drive(p.now);
         p.d.drive(p.now);
         let to_d = p.a.take_wire(usize::MAX);
+        // The dialled side's WINDOW_UPDATEs go back too: the static 1 MiB stream window is the
+        // host's mark, so without them the far end stalls before the host's queue reaches it.
+        let to_a = p.d.take_wire(usize::MAX);
         p.d.ingest(&to_d, false);
+        p.a.ingest(&to_a, false);
     }
     p.d.drive(p.now);
     p.d.ingest(&[], true);

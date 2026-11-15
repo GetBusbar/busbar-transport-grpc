@@ -1934,11 +1934,13 @@ impl Accept {
         };
         let request = self.waiting.remove(&id).expect("found above");
         let req = &request.request;
-        let fields: Vec<_> = req
-            .headers()
-            .iter()
-            .map(|(n, v)| (n.as_str(), v.as_bytes()))
-            .collect();
+        // Laid out in place (sixteen lines inline, as the contract's own view does), not collected.
+        let mut fields: smallvec::SmallVec<[(&str, &[u8]); 16]> = smallvec::SmallVec::new();
+        fields.extend(
+            req.headers()
+                .iter()
+                .map(|(n, v)| (n.as_str(), v.as_bytes())),
+        );
         let view = HeadViewArgs {
             method: req.method().as_str(),
             target: req.uri().path(),

@@ -274,7 +274,7 @@ checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 [[package]]
 name = "busbar-contract"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=2d9b116a0ba4233ae7c44d5f2a49d7160189e5ca#2d9b116a0ba4233ae7c44d5f2a49d7160189e5ca"
+source = "git+https://github.com/GetBusbar/busbar?rev=436e0bcb43ac96e9330cc59bbbeadd9f1aff4ad2#436e0bcb43ac96e9330cc59bbbeadd9f1aff4ad2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -308,7 +308,7 @@ dependencies = [
 [[package]]
 name = "busbar-crypto"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=2d9b116a0ba4233ae7c44d5f2a49d7160189e5ca#2d9b116a0ba4233ae7c44d5f2a49d7160189e5ca"
+source = "git+https://github.com/GetBusbar/busbar?rev=436e0bcb43ac96e9330cc59bbbeadd9f1aff4ad2#436e0bcb43ac96e9330cc59bbbeadd9f1aff4ad2"
 dependencies = [
  "busbar-crypto-backend",
  "dimpl",
@@ -321,7 +321,7 @@ dependencies = [
 [[package]]
 name = "busbar-crypto-backend"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?branch=dev#2d9b116a0ba4233ae7c44d5f2a49d7160189e5ca"
+source = "git+https://github.com/GetBusbar/busbar?branch=dev#436e0bcb43ac96e9330cc59bbbeadd9f1aff4ad2"
 dependencies = [
  "aws-lc-rs",
  "aws-lc-sys",
@@ -336,7 +336,7 @@ dependencies = [
 [[package]]
 name = "busbar-plugin-loader"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=2d9b116a0ba4233ae7c44d5f2a49d7160189e5ca#2d9b116a0ba4233ae7c44d5f2a49d7160189e5ca"
+source = "git+https://github.com/GetBusbar/busbar?rev=436e0bcb43ac96e9330cc59bbbeadd9f1aff4ad2#436e0bcb43ac96e9330cc59bbbeadd9f1aff4ad2"
 dependencies = [
  "arc-swap",
  "busbar-contract",
@@ -377,6 +377,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "serde_json",
+ "smallvec",
  "tokio",
  "tokio-rustls",
  "tonic",
@@ -811,7 +812,7 @@ dependencies = [
 [[package]]
 name = "granit-parser"
 version = "2.1.0"
-source = "git+https://github.com/MattJackson/granit-parser?rev=8c5ec50275a0056501615a039ca1a8e6be103da3#8c5ec50275a0056501615a039ca1a8e6be103da3"
+source = "git+https://github.com/MattJackson/granit-parser?rev=d31e9292a0be49de7d3a85ee07555bb9d0afce20#d31e9292a0be49de7d3a85ee07555bb9d0afce20"
 dependencies = [
  "arraydeque",
  "smallvec",
@@ -1644,10 +1645,10 @@ dependencies = [
 [[package]]
 name = "serde-saphyr"
 version = "2.1.1"
-source = "git+https://github.com/MattJackson/serde-saphyr?rev=61b12ca45482dbecb3b8461ead62ae05d3777493#61b12ca45482dbecb3b8461ead62ae05d3777493"
+source = "git+https://github.com/MattJackson/serde-saphyr?rev=a94d2da01a448d348b5d14945e29192e511b8452#a94d2da01a448d348b5d14945e29192e511b8452"
 dependencies = [
  "annotate-snippets",
- "base64 0.23.1",
+ "base64 0.22.1",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",
