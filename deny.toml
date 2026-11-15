@@ -238,9 +238,16 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = ["https://github.com/GetBusbar/busbar",
-    # MattJackson/h2@d6146a5c42: busbar's root [patch.crates-io] at 767e236d8b builds h2 from this fork at the same revision
+    "https://github.com/MattJackson/aws-lc-sys",
+    "https://github.com/MattJackson/jobserver-rs",
+    "https://github.com/MattJackson/dunce",
+    "https://github.com/MattJackson/fs_extra",
+    # MattJackson/h2@d6146a5c42: busbar's root [patch.crates-io] at 1ef1d27e6a builds h2 from this fork at the same revision
     "https://github.com/MattJackson/h2",
-    # MattJackson/serde-saphyr@61b12ca454 and MattJackson/granit-parser@8c5ec50275: busbar's root [patch.crates-io] at a425d51fae builds busbar_contract::yaml against these forks
+    # MattJackson/serde-saphyr and MattJackson/granit-parser: busbar's root [patch.crates-io] at 1ef1d27e6a builds busbar_contract::yaml against these forks
     "https://github.com/MattJackson/serde-saphyr",
     "https://github.com/MattJackson/granit-parser",
+    # MattJackson/olpc-cjson: canonical JSON with serde_json optional, per busbar's root [patch.crates-io] at 1ef1d27e6a
+    "https://github.com/MattJackson/sonic-rs",
+    "https://github.com/MattJackson/olpc-cjson",
 ]
