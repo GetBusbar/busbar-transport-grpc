@@ -360,6 +360,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "busbar-plugin-test"
+version = "1.6.0"
+source = "git+https://github.com/GetBusbar/busbar?rev=4c826bf2343d632a06085da43ad9ad81b8f9d499#4c826bf2343d632a06085da43ad9ad81b8f9d499"
+dependencies = [
+ "busbar-contract",
+ "busbar-plugin-loader",
+]
+
+[[package]]
 name = "busbar-transport-grpc"
 version = "1.6.0"
 dependencies = [
@@ -393,6 +402,7 @@ version = "1.6.0"
 dependencies = [
  "busbar-contract",
  "busbar-plugin-loader",
+ "busbar-plugin-test",
  "busbar-transport-grpc",
  "serde_json",
 ]

@@ -28,3 +28,5 @@ serde_json = { workspace = true }
 # dev-only, never in the shipped artifact. Same pinned rev, so one busbar source resolves.
 busbar-plugin-loader = { workspace = true , features = ["test-support"] }
 busbar-contract = { workspace = true, features = ["test-seal"] }
+# The plugin test facade (SDK-SAFE-TEST-HOST): R131 over this repository (`tests/abi_scan.rs`).
+busbar-plugin-test = { workspace = true }
