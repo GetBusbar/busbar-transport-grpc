@@ -630,11 +630,6 @@ fn exercise(p: &Plugin<Transport>, d: &busbar_plugin_loader::dispatch::Dispatche
             let y = pump(p, 0, Op::Begin(SIDE_DIAL, &target), &mut tight);
             (y.line(), y.framing)
         };
-        eprintln!(
-            "DIAG {label}: crossings={} answer={} want={want}",
-            count(p) - before,
-            value.0
-        );
         assert_eq!(count(p) - before, pinned, "{label} crossings");
         let (answer, result) = value;
         assert_eq!(answer, want, "{label}");
@@ -649,7 +644,6 @@ fn exercise(p: &Plugin<Transport>, d: &busbar_plugin_loader::dispatch::Dispatche
 
         let before = count(p);
         let value = pump(p, token, Op::Emit(&emit, true), &mut tight).line();
-        eprintln!("DIAG emit: answer={value} want={want}");
         assert_eq!(
             count(p) - before,
             sinkfuls(wire.len(), TIGHT_WIRE),
@@ -671,7 +665,6 @@ fn exercise(p: &Plugin<Transport>, d: &busbar_plugin_loader::dispatch::Dispatche
 
         let before = count(p);
         let value = pump(p, token, Op::Ingest(&ingest, false), &mut tight).line();
-        eprintln!("DIAG ingest: answer={value} want={want}");
         assert_eq!(count(p) - before, ingest_calls, "{label} crossings");
         let answer = value;
         assert_eq!(answer, want, "{label}");
@@ -774,11 +767,6 @@ fn exercise(p: &Plugin<Transport>, d: &busbar_plugin_loader::dispatch::Dispatche
                 let y = pump(p, 0, Op::Begin(SIDE_ACCEPT, b""), &mut tight);
                 (y.line(), y.framing)
             };
-            eprintln!(
-                "DIAG begin accept: crossings={} answer={} want={want}",
-                count(p) - before,
-                value.0
-            );
             assert_eq!(count(p) - before, pinned, "{label} crossings");
             let (answer, result) = value;
             assert_eq!(answer, want, "{label}");
