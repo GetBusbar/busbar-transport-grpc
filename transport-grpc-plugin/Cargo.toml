@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "busbar-transport-grpc-plugin"
+version = "1.6.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "First-party signed kind:transport plugin cdylib: the grpc transport, packaged as a droppable busbar plugin. Drop the signed tarball into plugins/."
+
+[lib]
+# cdylib: the DROPPED-IN image (a signed tarball in `plugins/`), exporting `busbar_plugin`.
+# rlib: what `cargo test` links.
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# THE DROPPED-IN EXPORT: `export!` emits the one C symbol `busbar_plugin`, and ONLY the dropped-in cdylib may
+# export it (compiled in = dropped in, one table: a busbar build that links this crate as a row, alone or
+# beside others, must carry no symbol, or two in one binary multiply define it under `lto = "fat"`). OFF by
+# default; CI's release cdylib step turns it on for the shipped artifact.
+dropped-in = []
+
+[lints]
+workspace = true
+
+[dependencies]
+# THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
+busbar-transport-grpc = { path = "../transport-grpc" }
+busbar-plugin-abi = { workspace = true }
+
+[dev-dependencies]
+# The one busbar dev-dependency (rule 1b): the safe test host, FakeNeeds, the kind suites, and R131's scan
+# (`tests/abi_scan.rs`).
+busbar-plugin-test = { workspace = true }
+
+[package.metadata.busbar.test-artifacts]
+cdylib = ["BUSBAR_PLUGIN_CDYLIB"]
