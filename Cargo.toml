@@ -57,8 +57,8 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar.git", rev = "3b7ba13d96767682f5c1ec696dc04e03ae1c799b" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar.git", rev = "3b7ba13d96767682f5c1ec696dc04e03ae1c799b" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar.git", rev = "8cd8ba2e213a7a67eb9af77ca893271d2dce91d6" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar.git", rev = "8cd8ba2e213a7a67eb9af77ca893271d2dce91d6" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -179,3 +179,7 @@ sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "10b80cdcbfb
 # Canonical JSON: olpc-cjson 0.1.4 with serde_json optional and a sonic-rs Formatter, offered upstream
 # (awslabs/tough). Default features keep today's serde_json formatter until release_trust moves over.
 olpc-cjson = { git = "https://github.com/MattJackson/olpc-cjson", rev = "0a96a65b1122a2bbb93fd36cae3b36dd2b045c7e" }
+
+# The one crypto backend: busbar-crypto names it by the GitHub URL; point it at the pinned core's tree.
+[patch.'https://github.com/GetBusbar/busbar']
+busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "8cd8ba2e213a7a67eb9af77ca893271d2dce91d6" }
