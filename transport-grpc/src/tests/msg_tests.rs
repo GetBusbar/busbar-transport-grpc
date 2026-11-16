@@ -193,6 +193,38 @@ fn an_encoded_message_decodes_back_to_the_original() {
 }
 
 #[test]
+fn a_frame_failure_message_encodes_its_diagnostic_text() {
+    for (bad, text) in [
+        (
+            Bad::Compressed,
+            "a message is compressed and no compression was agreed",
+        ),
+        (Bad::InvalidFlag(255), "invalid gRPC compression flag: 255"),
+        (
+            Bad::Encoding("bad %\r\né".to_owned()),
+            "the message encoding `bad %\r\né` is not supported: this server takes identity",
+        ),
+        (
+            Bad::TooLarge(256, 16),
+            "the message is 256 bytes, over the limit of 16 bytes (limits.request_body_max_bytes)",
+        ),
+        (Bad::Truncated, "the stream ended inside a message"),
+    ] {
+        let encoded = bad.encoded_message();
+        assert!(encoded.is_ascii());
+        assert!(!encoded.bytes().any(|byte| byte.is_ascii_control()));
+        assert_eq!(decode_message(encoded.as_bytes()), text.as_bytes());
+    }
+}
+
+#[test]
+fn a_refusal_message_preserves_the_neutral_http_status() {
+    assert_eq!(refusal_message(413), "busbar answered HTTP 413");
+    assert_eq!(refusal_message(429), "busbar answered HTTP 429");
+    assert_eq!(refusal_message(503), "busbar answered HTTP 503");
+}
+
+#[test]
 fn a_grpc_content_type_is_recognised_with_or_without_a_suffix() {
     assert!(is_grpc_content_type(b"application/grpc"));
     assert!(is_grpc_content_type(b"application/grpc+proto"));
@@ -208,6 +240,7 @@ fn a_look_alike_content_type_is_not_grpc() {
     assert!(!is_grpc_content_type(b""));
 }
 
+#[test]
 fn message_text_cuts_on_a_characters_edge() {
     let with = |n: usize, tail: &[u8]| {
         let mut v = vec![b'a'; n];
@@ -231,7 +264,6 @@ fn message_text_cuts_on_a_characters_edge() {
     assert!(out.ends_with("é".as_bytes()));
 }
 
-#[test]
 #[test]
 fn diagnostic_messages_escape_bidi_and_unicode_line_separators() {
     for text in ["\u{202e}", "\u{2028}", "\u{2029}", "\u{2066}"] {
