@@ -5,7 +5,7 @@
 #
 # One repo per plugin, every repo a twin: this workspace is exactly two crates, the logic (the rlib a
 # busbar build links) and the thin cdylib that packages it as a droppable `kind: transport` plugin
-# (crate `busbar-transport-grpc-plugin`). Its runtime busbar dependency is busbar-contract; busbar-plugin-loader
+# (crate `busbar-transport-grpc-plugin`). Its runtime busbar dependency is busbar-plugin-abi; busbar-plugin-test
 # is dev-only for ordinary linked and dropped-in tests. All Git dependencies on
 # GetBusbar/busbar at the pin in `.busbar-ref`; no sibling-checkout path dependency ships in any manifest.
 #
@@ -23,6 +23,11 @@ members = [
     "transport-grpc",
     "transport-grpc-plugin",
 ]
+
+# Member features that only a test build may enable (ci/plugin-checks check 4): none. The test-only
+# busbar edge is a dev-dependency (busbar-plugin-test); the plugin crate's `dropped-in` feature is the shipped export.
+[workspace.metadata.busbar]
+test-only-features = []
 
 [workspace.package]
 edition = "2021"
@@ -52,8 +57,8 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "dee8d92de9979c35756184bf5b430ebf5d9c3c16" }
-busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "dee8d92de9979c35756184bf5b430ebf5d9c3c16" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar.git", rev = "cd493ba1bf99c9bbad9bd7975f79e1fd946d55e3" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar.git", rev = "cd493ba1bf99c9bbad9bd7975f79e1fd946d55e3" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"

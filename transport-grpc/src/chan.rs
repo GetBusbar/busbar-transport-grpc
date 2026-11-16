@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The channel between the framer's synchronous calls and `hyper`'s tasks: the frames core emits for
+//! one stream wait here until `hyper`'s connection takes them, and the stream's backpressure is read
+//! off how many payload bytes are waiting.
+
+use std::collections::VecDeque;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll, Waker};
+
+use bytes::Bytes;
+use http::{HeaderMap, StatusCode};
+use http_body::{Body, Frame};
+
+/// A STREAM'S OWN BACKPRESSURE (IF §8.7 STREAM_FULL): the payload bytes one stream may queue for the
+/// far end, framer-side, before the `emit` that reaches it is answered STREAM_FULL. An h2 stream whose
+/// flow window is exhausted stops `hyper` taking its frames, so its queue climbs to this mark.
+pub(crate) const STREAM_HIGH_WATER: usize = 1 << 20;
+
+/// A stream answered full that has drained to this many queued bytes is writable again
+/// (STREAM_WRITABLE).
+pub(crate) const STREAM_LOW_WATER: usize = 256 * 1024;
+
+#[derive(Default)]
+struct State {
+    frames: VecDeque<Frame<Bytes>>,
+    ended: bool,
+    /// The connection let go of the body before its end: the far end reset the stream. Nothing is
+    /// queued for it again.
+    gone: bool,
+    /// The stream was failed: the connection resets it rather than end it, so a far end never takes
+    /// a cut-short body for a whole one.
+    reset: bool,
+    /// The payload bytes queued and not yet taken by the connection.
+    queued: usize,
+    /// An `emit` was answered STREAM_FULL for this stream, and no STREAM_WRITABLE has followed yet.
+    announced: bool,
+    waker: Option<Waker>,
+    /// An accepted call's answer head, once core states it, and the service future waiting on it.
+    head: Option<(StatusCode, HeaderMap)>,
+    head_waker: Option<Waker>,
+}
+
+/// The feeding end of a [`ChanBody`] (and, on an accepted call, the slot its answer head waits in).
+#[derive(Clone, Default)]
+pub(crate) struct Chan(Arc<Mutex<State>>);
+
+impl Chan {
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Queue `frame` for the connection (dropped once the body ended or was let go of).
+    pub(crate) fn push(&self, frame: Frame<Bytes>) {
+        let mut s = self.state();
+        if s.ended || s.gone {
+            return;
+        }
+        if let Some(data) = frame.data_ref() {
+            s.queued += data.len();
+        }
+        s.frames.push_back(frame);
+        if let Some(waker) = s.waker.take() {
+            waker.wake();
+        }
+    }
+
+    /// The payload bytes queued and not yet taken.
+    pub(crate) fn queued(&self) -> usize {
+        self.state().queued
+    }
+
+    /// Drop every frame queued and not yet taken.
+    pub(crate) fn drop_queued(&self) {
+        let mut s = self.state();
+        s.frames.clear();
+        s.queued = 0;
+    }
+
+    /// Fail the stream: drop what is queued, and have the connection reset it.
+    pub(crate) fn reset(&self) {
+        let mut s = self.state();
+        s.reset = true;
+        s.frames.clear();
+        s.queued = 0;
+        if let Some(waker) = s.waker.take() {
+            waker.wake();
+        }
+    }
+
+    /// Whether `held` more bytes beside the queue stand at the high-water mark; if so, core is being
+    /// told (the stream is answered full) and hears when the queue drains
+    /// ([`Chan::take_writable`]).
+    pub(crate) fn announce_full(&self, held: usize) -> bool {
+        let mut s = self.state();
+        let full = s.queued.saturating_add(held) >= STREAM_HIGH_WATER;
+        s.announced |= full;
+        full
+    }
+
+    /// Whether a stream answered full has drained to its low-water mark: once per announcement.
+    pub(crate) fn take_writable(&self) -> bool {
+        let mut s = self.state();
+        let writable = s.announced && s.queued <= STREAM_LOW_WATER;
+        if writable {
+            s.announced = false;
+        }
+        writable
+    }
+
+    /// The body ends after the frames queued.
+    pub(crate) fn end(&self) {
+        let mut s = self.state();
+        s.ended = true;
+        if let Some(waker) = s.waker.take() {
+            waker.wake();
+        }
+    }
+
+    /// Whether the body was ended (it may still hold frames).
+    pub(crate) fn ended(&self) -> bool {
+        self.state().ended
+    }
+
+    /// The body was let go of before its end (see [`State::gone`]).
+    pub(crate) fn gone(&self) -> bool {
+        self.state().gone
+    }
+
+    /// Nobody will read this body again: drop what is queued and take no more.
+    pub(crate) fn let_go(&self) {
+        let mut s = self.state();
+        if !(s.ended && s.frames.is_empty()) {
+            s.gone = true;
+            s.frames.clear();
+            s.queued = 0;
+        }
+    }
+
+    pub(crate) fn body(&self) -> ChanBody {
+        ChanBody(self.clone())
+    }
+
+    /// State an accepted call's answer head.
+    pub(crate) fn head(&self, status: StatusCode, fields: HeaderMap) {
+        let mut s = self.state();
+        s.head = Some((status, fields));
+        if let Some(waker) = s.head_waker.take() {
+            waker.wake();
+        }
+    }
+}
+
+/// A body whose frames core hands in: data, then (on an answer) the trailers.
+pub(crate) struct ChanBody(Chan);
+
+impl Body for ChanBody {
+    type Data = Bytes;
+    // `hyper` reads a reset's reason from an `h2::Error` in the error's source chain, which an
+    // `io::Error` hides.
+    type Error = h2::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, h2::Error>>> {
+        let mut s = self.0.state();
+        if s.reset {
+            return Poll::Ready(Some(Err(h2::Error::from(h2::Reason::CANCEL))));
+        }
+        if let Some(frame) = s.frames.pop_front() {
+            if let Some(data) = frame.data_ref() {
+                s.queued -= data.len();
+            }
+            return Poll::Ready(Some(Ok(frame)));
+        }
+        if s.ended {
+            return Poll::Ready(None);
+        }
+        s.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+
+    fn is_end_stream(&self) -> bool {
+        let s = self.0.state();
+        s.ended && s.frames.is_empty()
+    }
+}
+
+impl Drop for ChanBody {
+    /// The connection drops a body it read to its end, or one whose stream the far end reset; the
+    /// second is the one core has to hear about.
+    fn drop(&mut self) {
+        self.0.let_go();
+    }
+}
+
+/// The service's answer: ready once core has stated the head.
+pub(crate) struct ReplyFut {
+    pub(crate) chan: Chan,
+    /// The head went out, and the body with it: from here the body says when it is let go of.
+    pub(crate) answered: bool,
+}
+
+impl std::future::Future for ReplyFut {
+    type Output = Result<http::Response<ChanBody>, std::convert::Infallible>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut s = self.chan.state();
+        let Some((status, fields)) = s.head.take() else {
+            s.head_waker = Some(cx.waker().clone());
+            return Poll::Pending;
+        };
+        drop(s);
+        let mut response = http::Response::new(self.chan.body());
+        *response.status_mut() = status;
+        *response.headers_mut() = fields;
+        self.answered = true;
+        Poll::Ready(Ok(response))
+    }
+}
+
+impl Drop for ReplyFut {
+    /// Dropped before the head went out: the far end reset the call while core was still working on
+    /// it.
+    fn drop(&mut self) {
+        if !self.answered {
+            self.chan.let_go();
+        }
+    }
+}
