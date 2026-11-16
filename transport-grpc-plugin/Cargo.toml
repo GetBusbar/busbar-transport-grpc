@@ -24,7 +24,9 @@ busbar-contract = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
-# The conformance test loads the linked door and dlopens the built cdylib over the REAL loader:
-# dev-only, never in the shipped artifact. Same pinned rev, so one busbar source resolves.
-busbar-plugin-loader = { workspace = true , features = ["test-support"] }
+# The plugin test facade (SDK-SAFE-TEST-HOST): the conformance and negative cases admit the linked
+# door and the built cdylib through the loader's real admission, and R131 runs over this repository
+# (`tests/abi_scan.rs`), with no `unsafe`. Dev-only, never in the shipped artifact.
+busbar-plugin-test = { workspace = true }
+# The facade's host binds callers through the contract's test caller binding (dev-only `test-seal`).
 busbar-contract = { workspace = true, features = ["test-seal"] }

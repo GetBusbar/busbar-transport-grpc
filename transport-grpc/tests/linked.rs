@@ -3,7 +3,8 @@
 
 //! The `linked` entry the composition root folds, tied to the Statement the door states.
 
-use busbar_contract::abi::transport::TransportTail;
+use busbar_contract::abi::mechanism::rendering;
+use busbar_plugin_test::rendering_of;
 use busbar_transport_grpc::{door, linked};
 
 #[test]
@@ -15,22 +16,15 @@ fn the_linked_entry_states_the_framers_key_layers_and_session() {
     assert!(std::ptr::eq(d, door()), "one door");
 }
 
+/// The Statement, as the loader renders it from the door (`rendering_of`, safe), states the one
+/// claim the linked entry names. (Its transport tail's claim rows, whose `session` the entry's
+/// `SESSION` restates, and its `composes_over` count are rendered as tail facts no safe reader
+/// reads back: left out, handoff sth-p-d.)
 #[test]
 fn the_linked_entry_equals_the_statement() {
-    // SAFETY: the door's Statement is this crate's `'static` one, and its kind tail a `'static`
-    // `TransportTail` whose claim rows are `'static`.
-    let (statement, tail) = unsafe {
-        let st = &*(*door()).statement();
-        (st, &*st.kind_tail().cast::<TransportTail>())
-    };
-    assert_eq!(tail.composes_over_len(), linked::COMPOSES_OVER.len());
-    // SAFETY: the tail's claim rows, `claim_rows_len` of them.
-    let rows = unsafe { std::slice::from_raw_parts(tail.claim_rows, tail.claim_rows_len) };
-    assert_eq!(statement.claims_len, 1);
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].session, 1);
-    assert_eq!(rows[0].session != 0, linked::SESSION);
-    // SAFETY: the Statement's claim names, `claims_len` of them, `'static`.
-    let name = unsafe { (*statement.claims).bytes() };
+    let statement = rendering::read(&rendering_of(door).expect("the door states itself"))
+        .expect("a readable Statement");
+    assert_eq!(statement.claims.len(), 1);
+    let name = statement.claims[0].as_bytes();
     assert_eq!(name, linked::KEY.as_bytes());
 }
