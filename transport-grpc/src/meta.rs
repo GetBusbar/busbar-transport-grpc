@@ -8,11 +8,12 @@
 //! instance (IF §8.7), so `open`'s migration (IF §7.2, round 31) is one marker read that always says
 //! "current": a key this parser does not know is an unknown setting, never a newer one to convert.
 
+use std::fmt;
 use std::time::Duration;
 
 use busbar_plugin_abi::fail::{refused::R_CONFIG, Fail};
+use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
-use sonic_rs::RawNumber;
 
 use crate::engine::{H2Windows, Posture};
 use crate::msg;
@@ -65,13 +66,13 @@ struct Bag {
         rename = "limits.upstream_request_timeout_secs",
         deserialize_with = "present"
     )]
-    request_timeout: Option<RawNumber>,
+    request_timeout: Option<Count>,
     #[serde(
         default,
         rename = "limits.request_body_max_bytes",
         deserialize_with = "present"
     )]
-    body_max: Option<RawNumber>,
+    body_max: Option<Count>,
 }
 
 /// `Some` for any value the field's type accepts, so that `null` is the type's refusal and not
@@ -88,20 +89,115 @@ fn refuse(text: String) -> Fail {
     Fail::refused_because(R_CONFIG, text)
 }
 
+/// A setting's value as written: `Some(n)` when it is a JSON number whose token is an unsigned
+/// integer that fits a `u64`, `None` for anything else (a string, even one of digits; `true`;
+/// `null`; an array or object; a sign, fraction or exponent; a value past `u64::MAX`).
+///
+/// Read through `deserialize_any`, not `sonic_rs::RawNumber`: `RawNumber` also takes a string of
+/// digits (`"1"`) and hands it over unquoted, so a quoted count would pass the lifecycle while the
+/// schema refuses it. With `arbitrary_precision`, `deserialize_any` hands a number as a one-entry
+/// map from sonic-rs's own number token to the number's text, so the text is read exactly and a
+/// string never passes for one.
+struct Count(Option<u64>);
+
+impl<'de> Deserialize<'de> for Count {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(CountVisitor)
+    }
+}
+
+struct CountVisitor;
+
+impl<'de> Visitor<'de> for CountVisitor {
+    type Value = Count;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a count")
+    }
+
+    fn visit_u64<E: de::Error>(self, n: u64) -> Result<Count, E> {
+        Ok(Count(Some(n)))
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Count, E> {
+        Ok(Count(None))
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Count, E> {
+        Ok(Count(None))
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Count, E> {
+        Ok(Count(None))
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Count, E> {
+        Ok(Count(None))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Count, E> {
+        Ok(Count(None))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Count, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(Count(None))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Count, A::Error> {
+        let mut entries = 0_usize;
+        let mut count = None;
+        while let Some(is_number) = map.next_key_seed(NumberKey)? {
+            entries += 1;
+            if is_number && entries == 1 {
+                let text: &'de str = map.next_value()?;
+                count = text.parse::<u64>().ok();
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(Count(if entries == 1 { count } else { None }))
+    }
+}
+
+/// A map key: `true` only for sonic-rs's own number token, told by its address
+/// (`sonic_rs::is_number_token`), never by its spelling, so a document's key spelled the same is
+/// an ordinary key.
+struct NumberKey;
+
+impl<'de> DeserializeSeed<'de> for NumberKey {
+    type Value = bool;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
+        d.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for NumberKey {
+    type Value = bool;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a key")
+    }
+
+    fn visit_borrowed_str<E: de::Error>(self, key: &'de str) -> Result<bool, E> {
+        Ok(sonic_rs::is_number_token(key))
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<bool, E> {
+        Ok(false)
+    }
+}
+
 /// A count above zero, as an unsigned integer token, in the words that name its key.
-fn count(key: &str, unit: &str, raw: Option<RawNumber>, default: u64) -> Result<u64, Fail> {
+fn count(key: &str, unit: &str, raw: Option<Count>, default: u64) -> Result<u64, Fail> {
     match raw {
         None => Ok(default),
-        Some(raw) => raw
-            .as_str()
-            .parse::<u64>()
-            .ok()
-            .filter(|n| *n > 0)
-            .ok_or_else(|| {
-                refuse(msg::words(format_args!(
-                    "settings: {key} must be a count of {unit} above 0"
-                )))
-            }),
+        Some(Count(n)) => n.filter(|n| *n > 0).ok_or_else(|| {
+            refuse(msg::words(format_args!(
+                "settings: {key} must be a count of {unit} above 0"
+            )))
+        }),
     }
 }
 
