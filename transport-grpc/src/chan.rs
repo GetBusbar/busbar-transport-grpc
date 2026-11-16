@@ -35,12 +35,24 @@ struct State {
     reset: bool,
     /// The payload bytes queued and not yet taken by the connection.
     queued: usize,
+    /// The payload bytes of the last data frame the connection took, until it asks for the next one.
+    /// `hyper` takes a frame before it holds the flow window to send it and asks again only once it
+    /// has handed that frame to h2, so these bytes are still waiting framer-side, and the stream's
+    /// backpressure counts them with the queue.
+    in_hand: usize,
     /// An `emit` was answered STREAM_FULL for this stream, and no STREAM_WRITABLE has followed yet.
     announced: bool,
     waker: Option<Waker>,
     /// An accepted call's answer head, once core states it, and the service future waiting on it.
     head: Option<(StatusCode, HeaderMap)>,
     head_waker: Option<Waker>,
+}
+
+impl State {
+    /// The payload bytes waiting framer-side: queued, and the frame the connection holds.
+    fn waiting(&self) -> usize {
+        self.queued.saturating_add(self.in_hand)
+    }
 }
 
 /// The feeding end of a [`ChanBody`] (and, on an accepted call, the slot its answer head waits in).
@@ -67,9 +79,10 @@ impl Chan {
         }
     }
 
-    /// The payload bytes queued and not yet taken.
+    /// The payload bytes waiting framer-side: queued and not yet taken, and the frame the connection
+    /// took but has not yet handed on (`State::in_hand`).
     pub(crate) fn queued(&self) -> usize {
-        self.state().queued
+        self.state().waiting()
     }
 
     /// Drop every frame queued and not yet taken.
@@ -85,17 +98,18 @@ impl Chan {
         s.reset = true;
         s.frames.clear();
         s.queued = 0;
+        s.in_hand = 0;
         if let Some(waker) = s.waker.take() {
             waker.wake();
         }
     }
 
-    /// Whether `held` more bytes beside the queue stand at the high-water mark; if so, core is being
-    /// told (the stream is answered full) and hears when the queue drains
+    /// Whether `held` more bytes beside what is waiting stand at the high-water mark; if so, core is
+    /// being told (the stream is answered full) and hears when the queue drains
     /// ([`Chan::take_writable`]).
     pub(crate) fn announce_full(&self, held: usize) -> bool {
         let mut s = self.state();
-        let full = s.queued.saturating_add(held) >= STREAM_HIGH_WATER;
+        let full = s.waiting().saturating_add(held) >= STREAM_HIGH_WATER;
         s.announced |= full;
         full
     }
@@ -103,7 +117,7 @@ impl Chan {
     /// Whether a stream answered full has drained to its low-water mark: once per announcement.
     pub(crate) fn take_writable(&self) -> bool {
         let mut s = self.state();
-        let writable = s.announced && s.queued <= STREAM_LOW_WATER;
+        let writable = s.announced && s.waiting() <= STREAM_LOW_WATER;
         if writable {
             s.announced = false;
         }
@@ -132,6 +146,8 @@ impl Chan {
     /// Nobody will read this body again: drop what is queued and take no more.
     pub(crate) fn let_go(&self) {
         let mut s = self.state();
+        // The connection dropped the body, and with it any frame it held.
+        s.in_hand = 0;
         if !(s.ended && s.frames.is_empty()) {
             s.gone = true;
             s.frames.clear();
@@ -167,12 +183,15 @@ impl Body for ChanBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, h2::Error>>> {
         let mut s = self.0.state();
+        // Asked again: the frame it took last went on to h2.
+        s.in_hand = 0;
         if s.reset {
             return Poll::Ready(Some(Err(h2::Error::from(h2::Reason::CANCEL))));
         }
         if let Some(frame) = s.frames.pop_front() {
             if let Some(data) = frame.data_ref() {
                 s.queued -= data.len();
+                s.in_hand = data.len();
             }
             return Poll::Ready(Some(Ok(frame)));
         }
