@@ -11,60 +11,51 @@ First-party signed kind:transport plugin cdylib: the grpc transport, packaged as
 
 ## What it is for
 
-`busbar-transport-grpc` is a `kind: transport` busbar plugin.
+`busbar-transport-grpc` is the `grpc` framer of the MIN-3 transport kind (ABI-MIN3-INTERFACE §8.7). Busbar's
+core owns listeners, sockets, TLS, ALPN, accept and dial, and decides every route, authentication and refusal;
+this plugin turns the bytes of an accepted conn into gRPC calls (one stream each) and the streams core opens on
+a dialled conn into bytes. It drives `hyper`'s HTTP/2 server and client over the SDK's in-plugin `MemIo`, and
+opens no socket of its own.
+
+* `offer`: ALPN `h2` on both sides, and on a dial the framer's default head lines `content-type:
+  application/grpc` and `te: trailers` (core adds each one the call's head lacks before authentication signs).
+* A stream carries gRPC's length-prefixed frames as a byte stream (`STREAM_BODY`, flags 0). Every frame is
+  checked as it passes, in constant memory: a compressed or invalid flag, or a message over
+  `limits.request_body_max_bytes`, fails the call (`INTERNAL`, `RESOURCE_EXHAUSTED`); a stream that ends inside a
+  message fails it `INTERNAL`.
+* `emit(E_HEAD)` on a dial: `grpc-timeout` is written from core's `H_BUDGET_NS` (finest unit within gRPC's
+  eight digits, never above the budget); no budget, no line. A call with no answer by its deadline ends
+  `DEADLINE_EXCEEDED`.
+* `emit(E_REFUSE)`: a trailers-only `grpc-status` mapped from the HTTP-style status, `grpc-message` = core's
+  text (after a head is out, trailers).
+* `emit(E_TRAILERS)` before any message is one trailers-only frame; `emit(E_CLOSE)` is an h2 GOAWAY.
+* STREAM_FULL / STREAM_WRITABLE follow each stream's flow window; past core's stall limit
+  (`E_RESET(RESET_STALLED)`) a call whose head is unsent ends `RESOURCE_EXHAUSTED`.
+* A valid `grpc-timeout` on an accepted call bounds it on the host monotonic clock; expiry ends it
+  `DEADLINE_EXCEEDED` and resets its stream for core.
 
 ## Config
 
-Configured under the `grpc` module name.
-
-Settings (`transport-grpc/settings.schema.json`; unknown keys and `null` are refused):
+Configured under the `grpc` module name (the former name of the plugin). The settings keep their 1.5.5 paths
+(`transport-grpc/settings.schema.json`; unknown keys and `null` are refused):
 
 | key | meaning | default |
 |---|---|---|
-| `limits.upstream_request_timeout_secs` | a dialled call's deadline when the host states none, in seconds (above 0) | `300` |
-| `limits.request_body_max_bytes` | the largest message payload read from a far end, in bytes (above 0) | `33554432` |
+| `limits.upstream_request_timeout_secs` | a dialled call's deadline when core states none, in seconds (above 0) | `300` |
+| `limits.request_body_max_bytes` | the largest message payload, in bytes (above 0) | `33554432` |
 
-## Limits and failure handling
-
-Message payloads read from a far end obey `limits.request_body_max_bytes`. Across a connection,
-partial incoming messages share a budget of that limit plus 1 MiB and 64 KiB;
-a stream exceeding the budget fails with `RESOURCE_EXHAUSTED`. Requests awaiting
-host admission and newly arrived requests each have a 200-request queue limit;
-overflow receives HTTP 503, and peer resets release pending admission state.
-Far-side bytes a connection has been handed and not yet read (its HTTP/2 machine stops reading
-while a far end leaves what it is owed untaken) are reported as `framer.retained_input` on each
-READY connection answer that completes its drive (not on a policy-open request, which is recalled
-at once), so the host's receive backpressure counts them. A dialled connection pings an idle far
-end every 5 minutes, no more often than gRPC servers permit by default.
-
-A valid inbound `grpc-timeout` bounds each accepted call on the host monotonic
-clock, including time awaiting admission. Expiry yields a stream failure and
-closes with `DEADLINE_EXCEEDED`. The body-only adapter exposes the same timer
-contract; its host must drive timers and cancel admitted work on stream failure.
-When the host supplies a request deadline to `locate` in its CLOCK_NOW provider's
-epoch, the framer declares a `grpc-timeout` default from the remaining budget before
-authentication. An unavailable host clock fails preparation. The host retains an
-explicit timeout field in preference to this default; the authenticated head is
-preserved on emit, and the local attempt deadline remains independent.
-
-Malformed message flags and invalid host refusals fail explicitly. Premature
-status fields are removed from initial response headers so they cannot override
-the final gRPC status.
-Credential-bearing head buffers are wiped when released. A request whose host
-marks `:path` sensitive is refused because this HTTP/2 client cannot mark its
-request target as sensitive for header compression.
+The plugin has no data and no older settings shape (no 1.5.5 config can hold a transport instance), so `open`'s
+own migration is a single read of the current shape and writes nothing back.
 
 ## Build
 
-```bash
-cargo build --release -p busbar-transport-grpc-plugin
-```
+CI builds the release image with the `dropped-in` feature of `busbar-transport-grpc-plugin`.
 
 ## Tests
 
-```bash
-cargo test --workspace --locked
-```
+The plugin's tests drive it through the SDK's safe test host (`busbar-plugin-test`): the transport and migrate
+suites, plus unit tests of the settings and of the engine against a real HTTP/2 peer (`hyper`'s own client and
+server over a `MemIo` each).
 
 ## License
 

@@ -1,0 +1,1918 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The engine: gRPC over `hyper`'s HTTP/2, both sides, run over the SDK's `MemIo` (IF §9). Core owns the
+//! socket, TLS, routing and admission; this is the framer. Bytes arrive through `ingest`, tasks run inside
+//! `pump` with the time the host states, and everything the tasks produced leaves as records: WRITE bytes
+//! and one WAKE_AT (from `MemIo::flush`), and the streams' events (STREAM_HEAD, STREAM_BODY,
+//! STREAM_TRAILERS, STREAM_END, STREAM_RESET) from the shared event queue.
+//!
+//! The engine is generic over the records `Writer`, so the plugin's `Out` and a test's `Reply` drive the
+//! same code; it names no host and takes the monotonic time as an argument.
+
+use std::collections::VecDeque;
+use std::future::{poll_fn, Future};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+
+use busbar_plugin_abi::fail::{failed, refused, Fail};
+use busbar_plugin_abi::memio::{MemExec, MemIo, MemTimer, Ran};
+use busbar_plugin_abi::records::{
+    tag as generic, Full, Nested, Pod, Records, Reply, U32Rec, U64Rec, Writer,
+};
+use busbar_plugin_abi::transport::{
+    self as t, tag, CloseRec, StreamBody, StreamFlow, StreamHead, StreamReset, CLOSE_GRACEFUL,
+    E_BODY, E_CLOSE, E_END, E_HEAD, E_REFUSE, E_RESET, E_TRAILERS, RESET_STALLED, SH_END_STREAM,
+};
+use bytes::{Buf, Bytes};
+use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode};
+use http_body::{Body, Frame};
+use hyper::body::Incoming;
+use hyper::client::conn::http2 as client;
+use hyper::rt::{Executor, Sleep, Timer};
+use hyper::server::conn::http2 as server;
+
+use crate::chan::{Chan, ChanBody, ReplyFut, STREAM_HIGH_WATER};
+use crate::msg::{self, FrameCheck};
+
+/// HTTP/2 flow-control windows a connection declares, in bytes: `SETTINGS_INITIAL_WINDOW_SIZE` per
+/// stream, and the connection window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct H2Windows {
+    /// The per-stream window (`SETTINGS_INITIAL_WINDOW_SIZE`).
+    pub stream: u32,
+    /// The connection window (raised from 65 535 by one `WINDOW_UPDATE` on stream 0).
+    pub conn: u32,
+}
+
+/// The connection posture every session carries, from the instance's settings.
+#[derive(Debug, Clone, Copy)]
+pub struct Posture {
+    /// HTTP/2 keep-alive ping interval on a dialled connection (`None` = no pings).
+    pub keep_alive_interval: Option<Duration>,
+    /// How long a keep-alive ping may go unanswered.
+    pub keep_alive_timeout: Duration,
+    /// HTTP/2 static flow-control windows, both sides (no adaptive BDP window).
+    pub windows: H2Windows,
+    /// A dialled call's deadline when core states none (`H_BUDGET_NS` absent).
+    pub timeout: Duration,
+    /// The largest message payload, read from a far end or emitted by core.
+    pub max_message_bytes: usize,
+}
+
+/// The `polls` one `pump` may spend on tasks before it asks to be called again.
+const BUDGET: u32 = 256;
+
+/// The payload bytes one STREAM_BODY record carries at most: a message is delivered in pieces, so one
+/// answer's size never depends on a message's.
+const CHUNK: usize = 32 * 1024;
+
+/// THE CORE'S OWN BACKPRESSURE, the other way: what a session holds for core (events not yet written
+/// into an answer), past which no stream's body is read until core's answers take them.
+const INBOUND_HIGH_WATER: usize = STREAM_HIGH_WATER;
+
+/// What one event held for core counts beside its bytes ([`INBOUND_HIGH_WATER`]).
+const EVENT_COST: usize = 64;
+
+/// The room a head block may take beside one whole message in a stream's outbound bound.
+const HEAD_ALLOWANCE: usize = 64 * 1024;
+
+/// HTTP/2's CANCEL, the code a reset core is told of carries when the framer ended the call itself.
+const H2_CANCEL: u32 = 8;
+
+/// HTTP/2's INTERNAL_ERROR.
+const H2_INTERNAL: u32 = 2;
+
+/// HTTP/2's ENHANCE_YOUR_CALM.
+const H2_CALM: u32 = 11;
+
+/// A stream's bound: the payload bytes it may queue for the far end before a core that keeps emitting
+/// has it failed (the high-water mark, and one whole message with its head more).
+fn stream_bound(max_message_bytes: usize) -> usize {
+    STREAM_HIGH_WATER
+        .saturating_add(max_message_bytes)
+        .saturating_add(HEAD_ALLOWANCE)
+}
+
+/// One thing a task has to tell core, queued until an answer carries it.
+enum Ev {
+    /// A request head (accepted) or a response head (dialled): the stream and its nested head records.
+    Head { stream: u64, tail: Vec<u8> },
+    /// Body bytes of a stream, from the far end.
+    Body { stream: u64, data: Bytes },
+    /// The far end's trailers: nested PAIR records.
+    Trailers { stream: u64, tail: Vec<u8> },
+    /// The far end's last byte on a stream.
+    End { stream: u64 },
+    /// The stream is over without an orderly end: the HTTP/2 error code.
+    Reset { stream: u64, code: u32 },
+}
+
+impl Ev {
+    fn cost(&self) -> usize {
+        EVENT_COST
+            + match self {
+                Ev::Body { data, .. } => data.len(),
+                Ev::Head { tail, .. } | Ev::Trailers { tail, .. } => tail.len(),
+                Ev::End { .. } | Ev::Reset { .. } => 0,
+            }
+    }
+}
+
+/// Why a connection ended.
+enum Finish {
+    Clean,
+    Failed(String),
+}
+
+/// An accepted call: its reply's channel and what core has stated of it.
+struct Srv {
+    chan: Chan,
+    content_type: HeaderValue,
+    /// The head core stated, held until the first body, trailers or end so that a call that fails
+    /// before any message goes out as one trailers-only frame.
+    staged: Option<(StatusCode, HeaderMap)>,
+    /// The head went to `hyper`.
+    committed: bool,
+    /// The reply is over: ended, failed or cut.
+    over: bool,
+    /// The request side is over: its end, a failure or a reset was delivered to core.
+    req_done: bool,
+    /// Core's reply bytes, judged as they pass.
+    frames: FrameCheck,
+    /// The task watching this call's deadline, woken when the call is gone.
+    watch: Option<Waker>,
+}
+
+impl Srv {
+    /// Give `hyper` the head: the one core stated, else a plain 200.
+    fn commit(&mut self) {
+        if self.committed {
+            return;
+        }
+        let (status, mut fields) = self
+            .staged
+            .take()
+            .unwrap_or_else(|| (StatusCode::OK, HeaderMap::new()));
+        fields.insert(http::header::CONTENT_TYPE, self.content_type.clone());
+        self.chan.head(status, fields);
+        self.committed = true;
+    }
+
+    /// End the reply with `trailers`: HTTP/2 trailers after a sent head, else one trailers-only frame
+    /// (the staged head kept when `keep_head`, else a bare 200).
+    fn close(&mut self, trailers: HeaderMap, keep_head: bool) {
+        if self.committed {
+            self.chan.push(Frame::trailers(trailers));
+        } else {
+            let staged = self.staged.take().filter(|_| keep_head);
+            let (status, mut fields) = staged.unwrap_or_else(|| (StatusCode::OK, HeaderMap::new()));
+            fields.extend(trailers);
+            fields.insert(http::header::CONTENT_TYPE, self.content_type.clone());
+            self.chan.head(status, fields);
+            self.committed = true;
+        }
+        self.chan.end();
+        self.over = true;
+    }
+}
+
+/// A dialled call: its request body's channel.
+struct Cli {
+    chan: Chan,
+    /// Core's request bytes, judged as they pass.
+    frames: FrameCheck,
+    /// Request bytes still owed when core stated the body's length (`H_BODY_LEN`).
+    left: Option<u64>,
+}
+
+#[derive(Default)]
+struct Inner {
+    events: VecDeque<Ev>,
+    /// What `events` holds, as [`Ev::cost`] counts it.
+    held: usize,
+    /// Tasks parked until core's answers take the events ([`INBOUND_HIGH_WATER`]).
+    gate: Vec<Waker>,
+    servers: foldhash::HashMap<u64, Srv>,
+    clients: foldhash::HashMap<u64, Cli>,
+    /// The last stream id handed out.
+    last: u64,
+    /// The dialled connection's request handle, once its handshake is done.
+    sender: Option<client::SendRequest<ChanBody>>,
+    /// Calls waiting on the handshake.
+    sender_gate: Vec<Waker>,
+    /// Core ended the dialled connection: no call starts.
+    closing: bool,
+    finished: Option<Finish>,
+}
+
+impl Inner {
+    fn queue(&mut self, ev: Ev) {
+        self.held += ev.cost();
+        self.events.push_back(ev);
+    }
+
+    fn alloc(&mut self) -> u64 {
+        self.last += 1;
+        self.last
+    }
+
+    /// The call `id` is retired: nothing more is expected of it.
+    fn retire(&mut self, id: u64) {
+        if let Some(call) = self.servers.remove(&id) {
+            if let Some(waker) = call.watch {
+                waker.wake();
+            }
+        }
+    }
+
+    /// Retire the call once both of its sides are over.
+    fn reap(&mut self, id: u64) {
+        if self
+            .servers
+            .get(&id)
+            .is_some_and(|call| call.over && call.req_done)
+        {
+            self.retire(id);
+        }
+    }
+
+    /// End accepted call `id` failed: gRPC `code` and `why` to the far end (trailers-only before any
+    /// head), HTTP/2 error `reset` to core.
+    fn fail_call(&mut self, id: u64, code: u16, why: &str, reset: u32) {
+        let Some(call) = self.servers.get_mut(&id) else {
+            return;
+        };
+        if call.over && call.req_done {
+            return;
+        }
+        if !call.over {
+            call.chan.drop_queued();
+            call.close(status_trailers(code, why), false);
+        }
+        call.req_done = true;
+        self.queue(Ev::Reset {
+            stream: id,
+            code: reset,
+        });
+        self.retire(id);
+    }
+
+    /// The far end ended accepted call `id` (a reset, or its connection went): core hears the code, the
+    /// reply is dropped.
+    fn lose_call(&mut self, id: u64, reset: u32) {
+        let Some(call) = self.servers.get(&id) else {
+            return;
+        };
+        call.chan.let_go();
+        let was_open = !(call.over && call.req_done);
+        if was_open {
+            self.queue(Ev::Reset {
+                stream: id,
+                code: reset,
+            });
+        }
+        self.retire(id);
+    }
+
+    /// End dialled call `id` failed, as a trailers-only answer carrying gRPC `code` and `why`: its head
+    /// first when none was delivered. The request body is reset.
+    fn fail_dialled(&mut self, id: u64, head_sent: bool, code: u16, why: &str) {
+        let Some(call) = self.clients.remove(&id) else {
+            return;
+        };
+        call.chan.reset();
+        if !head_sent {
+            if let Ok(tail) = status_head(StatusCode::OK, None) {
+                self.queue(Ev::Head { stream: id, tail });
+            }
+        }
+        if let Ok(tail) = pairs_of(&status_trailers(code, why)) {
+            self.queue(Ev::Trailers { stream: id, tail });
+        }
+        self.queue(Ev::End { stream: id });
+    }
+}
+
+/// What the tasks and the synchronous calls share.
+pub(crate) struct Shared {
+    inner: Mutex<Inner>,
+}
+
+impl Shared {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(Inner::default()),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Ready once core's answers have taken enough of the events held for it.
+    fn gate(&self, cx: &mut Context<'_>) -> Poll<()> {
+        let mut g = self.lock();
+        if g.held < INBOUND_HIGH_WATER {
+            return Poll::Ready(());
+        }
+        g.gate.push(cx.waker().clone());
+        Poll::Pending
+    }
+
+    /// The dialled connection's handle once its handshake is done.
+    fn sender(&self, cx: &mut Context<'_>) -> Poll<Result<client::SendRequest<ChanBody>, String>> {
+        let mut g = self.lock();
+        if g.closing {
+            return Poll::Ready(Err("the connection is closing".into()));
+        }
+        if let Some(sender) = &g.sender {
+            return Poll::Ready(Ok(sender.clone()));
+        }
+        match &g.finished {
+            Some(Finish::Failed(why)) => Poll::Ready(Err(why.clone())),
+            Some(Finish::Clean) => Poll::Ready(Err("the connection ended before the call".into())),
+            None => {
+                g.sender_gate.push(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+
+    /// The connection driver ended.
+    fn finish(&self, result: hyper::Result<()>) {
+        let wakers = {
+            let mut g = self.lock();
+            g.finished = Some(match result {
+                Ok(()) => Finish::Clean,
+                Err(e) => Finish::Failed(msg::words(format_args!(
+                    "the connection to the far end was lost: {e}"
+                ))),
+            });
+            g.sender = None;
+            let mut wakers = std::mem::take(&mut g.sender_gate);
+            wakers.append(&mut g.gate);
+            wakers
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
+    /// Queue events for dialled call `id`, if it is still live; `false` when core let it go.
+    fn dialled(&self, id: u64, events: impl IntoIterator<Item = Ev>) -> bool {
+        let mut g = self.lock();
+        if !g.clients.contains_key(&id) {
+            return false;
+        }
+        for ev in events {
+            g.queue(ev);
+        }
+        true
+    }
+
+    /// Dialled call `id` ended in order: it takes no more of core's bytes.
+    fn dialled_done(&self, id: u64) {
+        self.lock().clients.remove(&id);
+    }
+}
+
+/// A future that yields once: it wakes itself, then completes on its next poll.
+#[derive(Default)]
+struct Yield(bool);
+
+impl Future for Yield {
+    type Output = ();
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.0 {
+            return Poll::Ready(());
+        }
+        self.0 = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
+/// `fut`, unless `sleep` passes first (`None`).
+async fn within<T>(sleep: &mut Pin<Box<dyn Sleep>>, fut: impl Future<Output = T>) -> Option<T> {
+    let mut fut = std::pin::pin!(fut);
+    poll_fn(|cx| {
+        if let Poll::Ready(v) = fut.as_mut().poll(cx) {
+            return Poll::Ready(Some(v));
+        }
+        if sleep.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// `Writer` over `W` that drops WAKE_AT: the answer to E_CLOSE is WRITE* then CLOSE and nothing else.
+struct NoWake<'a, W>(&'a mut W);
+
+impl<W: Writer> Writer for NoWake<'_, W> {
+    fn put(&mut self, tag: u16, body: &[u8]) -> Result<(), Full> {
+        if tag == t::tag::WAKE_AT {
+            return Ok(());
+        }
+        self.0.put(tag, body)
+    }
+    fn put_pod<T: Pod>(&mut self, tag: u16, v: &T) -> Result<(), Full> {
+        self.0.put_pod(tag, v)
+    }
+    fn put_pod_tail<T: Pod>(&mut self, tag: u16, v: &T, tail: &[u8]) -> Result<(), Full> {
+        self.0.put_pod_tail(tag, v, tail)
+    }
+    fn put_text(&mut self, tag: u16, s: &str) -> Result<(), Full> {
+        self.0.put_text(tag, s)
+    }
+    fn put_pair(&mut self, tag: u16, name: &str, value: &[u8]) -> Result<(), Full> {
+        self.0.put_pair(tag, name, value)
+    }
+    fn put_fact(&mut self, key: u32, value: u64) -> Result<(), Full> {
+        self.0.put_fact(key, value)
+    }
+    fn put_fact_text(&mut self, key: u32, value: &str) -> Result<(), Full> {
+        self.0.put_fact_text(key, value)
+    }
+    fn put_metric(&mut self, id: u32, op: u32, value: f64, labels: &[&str]) -> Result<(), Full> {
+        self.0.put_metric(id, op, value, labels)
+    }
+    fn put_nested(
+        &mut self,
+        tag: u16,
+        f: impl FnOnce(&mut Nested<'_>) -> Result<(), Full>,
+    ) -> Result<(), Full> {
+        self.0.put_nested(tag, f)
+    }
+}
+
+/// How a call to the engine may answer (IF §8.7: which records each method's answer admits).
+#[derive(Clone, Copy)]
+enum Flow {
+    /// `ingest`, `timer`: the streams' events, STREAM_WRITABLE.
+    Events,
+    /// `emit` on a stream: STREAM_FULL for that stream only; events wait for a later call.
+    Emit(u64),
+    /// `emit(E_CLOSE)`: WRITE* then CLOSE.
+    Close,
+}
+
+/// Which side of the wire this session is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// Core accepted the connection: gRPC calls arrive.
+    Server,
+    /// Core dialled the connection: gRPC calls leave.
+    Client,
+}
+
+/// What a dialled call's head states about the connection when core's own head does not.
+#[derive(Clone)]
+pub struct Origin {
+    /// `http` or `https`.
+    pub scheme: &'static str,
+    /// The peer, `host:port`.
+    pub authority: String,
+}
+
+/// The control the connection driver reads: core's E_CLOSE on an accepted connection.
+struct Ctl {
+    shutdown: AtomicBool,
+    waker: Mutex<Option<Waker>>,
+}
+
+impl Ctl {
+    fn ask(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        let waker = self
+            .waker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+/// An accepted connection's driver, and the graceful shutdown core's E_CLOSE asks for.
+struct Serving<C> {
+    conn: Pin<Box<C>>,
+    ctl: Arc<Ctl>,
+    asked: bool,
+    graceful: fn(Pin<&mut C>),
+}
+
+impl<C> Serving<C> {
+    fn new(conn: C, ctl: Arc<Ctl>, graceful: fn(Pin<&mut C>)) -> Self {
+        Self {
+            conn: Box::pin(conn),
+            ctl,
+            asked: false,
+            graceful,
+        }
+    }
+}
+
+impl<C: Future<Output = hyper::Result<()>>> Future for Serving<C> {
+    type Output = hyper::Result<()>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = &mut *self;
+        *this
+            .ctl
+            .waker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(cx.waker().clone());
+        if this.ctl.shutdown.load(Ordering::Acquire) && !this.asked {
+            this.asked = true;
+            (this.graceful)(this.conn.as_mut());
+        }
+        this.conn.as_mut().poll(cx)
+    }
+}
+
+/// One connection's gRPC machine.
+pub struct Session {
+    io: MemIo,
+    shared: Arc<Shared>,
+    role: Role,
+    posture: Posture,
+    origin: Origin,
+    ctl: Arc<Ctl>,
+    exec: MemExec,
+    timer: MemTimer,
+    /// CLOSE was written.
+    closed: bool,
+}
+
+impl Session {
+    /// An accepted connection.
+    #[must_use]
+    pub fn accept(posture: Posture, origin: Origin) -> Self {
+        let mut io = MemIo::new();
+        let shared = Arc::new(Shared::new());
+        let ctl = Arc::new(Ctl {
+            shutdown: AtomicBool::new(false),
+            waker: Mutex::new(None),
+        });
+        let (exec, timer) = (io.executor(), io.timer());
+        let ctx = Ctx {
+            shared: shared.clone(),
+            exec: exec.clone(),
+            timer: timer.clone(),
+            max: posture.max_message_bytes,
+        };
+        let svc = hyper::service::service_fn(move |req: Request<Incoming>| ctx.accept_call(req));
+        let mut b = server::Builder::new(exec.clone());
+        // `adaptive_window(false)` first: `adaptive_window(true)` after the sizes would reset both to
+        // 65 535.
+        b.timer(timer.clone())
+            .adaptive_window(false)
+            .initial_stream_window_size(posture.windows.stream)
+            .initial_connection_window_size(posture.windows.conn);
+        let conn = b.serve_connection(io.io(), svc);
+        let serving = Serving::new(conn, ctl.clone(), |c| c.graceful_shutdown());
+        let watch = shared.clone();
+        io.spawn(async move {
+            let result = serving.await;
+            watch.finish(result);
+        });
+        Self {
+            io,
+            shared,
+            role: Role::Server,
+            posture,
+            origin,
+            ctl,
+            exec,
+            timer,
+            closed: false,
+        }
+    }
+
+    /// A dialled connection.
+    #[must_use]
+    pub fn dial(posture: Posture, origin: Origin) -> Self {
+        let mut io = MemIo::new();
+        let shared = Arc::new(Shared::new());
+        let (exec, timer) = (io.executor(), io.timer());
+        let mut b = client::Builder::new(exec.clone());
+        b.timer(timer.clone())
+            .adaptive_window(false)
+            .initial_stream_window_size(posture.windows.stream)
+            .initial_connection_window_size(posture.windows.conn);
+        if let Some(every) = posture.keep_alive_interval {
+            b.keep_alive_interval(every)
+                .keep_alive_timeout(posture.keep_alive_timeout);
+        }
+        let stream = io.io();
+        let handle = shared.clone();
+        io.spawn(async move {
+            match b.handshake::<_, ChanBody>(stream).await {
+                Ok((sender, conn)) => {
+                    let wakers = {
+                        let mut g = handle.lock();
+                        g.sender = Some(sender);
+                        std::mem::take(&mut g.sender_gate)
+                    };
+                    for waker in wakers {
+                        waker.wake();
+                    }
+                    handle.finish(conn.await);
+                }
+                Err(e) => handle.finish(Err(e)),
+            }
+        });
+        Self {
+            io,
+            shared,
+            role: Role::Client,
+            posture,
+            origin,
+            ctl: Arc::new(Ctl {
+                shutdown: AtomicBool::new(false),
+                waker: Mutex::new(None),
+            }),
+            exec,
+            timer,
+            closed: false,
+        }
+    }
+
+    /// The session's first answer: the connection preface.
+    ///
+    /// # Errors
+    ///
+    /// The answer does not fit the output buffer.
+    pub fn open<W: Writer>(&mut self, bytes: &[u8], now: u64, out: &mut W) -> Result<(), Fail> {
+        if !bytes.is_empty() {
+            self.io.feed(bytes);
+        }
+        self.pump(now, out, Flow::Events)
+    }
+
+    /// Bytes read from the connection (empty = EOF).
+    ///
+    /// # Errors
+    ///
+    /// The answer does not fit the output buffer.
+    pub fn ingest<W: Writer>(&mut self, bytes: &[u8], now: u64, out: &mut W) -> Result<(), Fail> {
+        self.io.feed(bytes);
+        self.pump(now, out, Flow::Events)
+    }
+
+    /// The WAKE_AT time passed.
+    ///
+    /// # Errors
+    ///
+    /// The answer does not fit the output buffer.
+    pub fn timer<W: Writer>(&mut self, now: u64, out: &mut W) -> Result<(), Fail> {
+        self.pump(now, out, Flow::Events)
+    }
+
+    /// Core sends `piece` on `stream` (IF §8.7 `emit`).
+    ///
+    /// # Errors
+    ///
+    /// A piece or head core's records may not state here, or an answer that does not fit.
+    pub fn emit<W: Writer>(
+        &mut self,
+        stream: u64,
+        piece: u32,
+        arg: u32,
+        bytes: &[u8],
+        now: u64,
+        out: &mut W,
+    ) -> Result<(), Fail> {
+        if piece == E_CLOSE {
+            return self.close(now, out);
+        }
+        let stream = match (self.role, piece, stream) {
+            (Role::Client, E_HEAD, 0) => {
+                let id = self.open_call(arg, bytes)?;
+                out.put_pod(tag::STREAM_OPENED, &StreamFlow { stream: id })?;
+                id
+            }
+            (Role::Server, _, 0) | (Role::Client, _, 0) => {
+                return Err(Fail::refused_because(
+                    refused::R_INVALID,
+                    msg::words(format_args!("emit: piece {piece} names no stream")),
+                ));
+            }
+            (Role::Server, ..) => {
+                self.answer(stream, piece, arg, bytes)?;
+                stream
+            }
+            (Role::Client, ..) => {
+                self.request(stream, piece, arg, bytes)?;
+                stream
+            }
+        };
+        self.pump(now, out, Flow::Emit(stream))
+    }
+
+    /// Core is closing the connection by its own decision (E_CLOSE): the goodbye on the wire is an h2
+    /// GOAWAY, written as WRITE*, then CLOSE.
+    fn close<W: Writer>(&mut self, now: u64, out: &mut W) -> Result<(), Fail> {
+        match self.role {
+            Role::Server => self.ctl.ask(),
+            Role::Client => {
+                let mut g = self.shared.lock();
+                g.closing = true;
+                g.sender = None;
+            }
+        }
+        self.pump(now, out, Flow::Close)
+    }
+
+    /// The accepted call `stream`'s reply, as core states it.
+    fn answer(&mut self, stream: u64, piece: u32, arg: u32, bytes: &[u8]) -> Result<(), Fail> {
+        let max = self.posture.max_message_bytes;
+        let mut g = self.shared.lock();
+        let Some(call) = g.servers.get_mut(&stream) else {
+            return late(stream, g.last);
+        };
+        if call.over && piece != E_RESET && piece != E_REFUSE {
+            return Ok(());
+        }
+        match piece {
+            E_HEAD => {
+                let head = parse_head(bytes)?;
+                let status = head.status.unwrap_or(200);
+                let status = u16::try_from(status)
+                    .ok()
+                    .and_then(|s| StatusCode::from_u16(s).ok())
+                    .ok_or_else(|| {
+                        Fail::refused_because(
+                            refused::R_INVALID,
+                            "emit: the head's status is not an HTTP status",
+                        )
+                    })?;
+                let mut fields = HeaderMap::new();
+                for (name, value) in &head.pairs {
+                    if not_the_cores(name) {
+                        continue;
+                    }
+                    let (n, v) = field(name, value)?;
+                    fields.append(n, v);
+                }
+                call.staged = Some((status, fields));
+                if arg & SH_END_STREAM != 0 {
+                    // A head that ends the stream states no status: an empty reply, closed as an
+                    // answer with no message.
+                    Self::finish(call, None);
+                }
+                Ok(())
+            }
+            E_BODY => {
+                if arg != 0 {
+                    return Err(Fail::refused_because(
+                        refused::R_INVALID,
+                        "emit: a gRPC stream is a byte stream, so a body piece states no flags",
+                    ));
+                }
+                let held = call.chan.queued();
+                if held.saturating_add(bytes.len()) > stream_bound(max) {
+                    call.chan.drop_queued();
+                    call.close(status_trailers(msg::RESOURCE_EXHAUSTED, OVER_BOUND), false);
+                    g.queue(Ev::Reset {
+                        stream,
+                        code: H2_CALM,
+                    });
+                    g.reap(stream);
+                    return Ok(());
+                }
+                if let Err(bad) = call.frames.push(bytes) {
+                    call.chan.drop_queued();
+                    call.close(status_trailers(bad.status(), &bad.to_string()), false);
+                    g.queue(Ev::Reset {
+                        stream,
+                        code: H2_INTERNAL,
+                    });
+                    g.reap(stream);
+                    return Ok(());
+                }
+                call.commit();
+                if !bytes.is_empty() {
+                    call.chan.push(Frame::data(Bytes::copy_from_slice(bytes)));
+                }
+                Ok(())
+            }
+            E_TRAILERS => {
+                let trailers = parse_trailers(bytes)?;
+                Self::finish(call, Some(trailers));
+                g.reap(stream);
+                Ok(())
+            }
+            E_END => {
+                Self::finish(call, None);
+                g.reap(stream);
+                Ok(())
+            }
+            E_RESET => {
+                if arg == RESET_STALLED && !call.committed {
+                    call.chan.drop_queued();
+                    call.close(status_trailers(msg::RESOURCE_EXHAUSTED, STALLED), false);
+                } else {
+                    call.chan.reset();
+                    call.over = true;
+                }
+                call.req_done = true;
+                g.retire(stream);
+                Ok(())
+            }
+            E_REFUSE => {
+                let status = arg & 0xFFFF;
+                if !(400..=599).contains(&status) {
+                    return Err(Fail::refused_because(
+                        refused::R_INVALID,
+                        "emit: a refusal's status is outside 400..=599",
+                    ));
+                }
+                let code = msg::status_of_refusal(status);
+                let text = core_text(bytes);
+                // Before any head is out this is a trailers-only frame, after it trailers: whatever
+                // core believes (`E_REFUSE_HEAD_SENT`), the wire is judged by what went out.
+                if !call.over {
+                    call.chan.drop_queued();
+                    call.close(status_trailers(code, &text), false);
+                }
+                call.req_done = true;
+                g.retire(stream);
+                Ok(())
+            }
+            other => Err(Fail::refused_because(
+                refused::R_INVALID,
+                msg::words(format_args!(
+                    "emit: piece {other} is not one a gRPC reply takes"
+                )),
+            )),
+        }
+    }
+
+    /// End accepted call `call`'s reply: with `trailers` core stated, else the status its message
+    /// bytes say.
+    fn finish(call: &mut Srv, trailers: Option<HeaderMap>) {
+        if call.frames.end().is_err() {
+            // The reply ended inside a message: the half message is dropped and the call closes
+            // INTERNAL in the transport's words, whatever status core stated.
+            call.close(status_trailers(msg::INTERNAL, REPLY_TRUNCATED), false);
+            return;
+        }
+        if let Some(trailers) = trailers {
+            call.close(trailers, true);
+            return;
+        }
+        // No trailers: a gRPC answer without a status is one the far end cannot read, so an orderly
+        // end states OK; a head that states another HTTP status is no gRPC answer and is left as it
+        // is.
+        let plain = call
+            .staged
+            .as_ref()
+            .is_some_and(|(status, _)| *status != StatusCode::OK);
+        if plain {
+            call.commit();
+            call.chan.end();
+            call.over = true;
+            return;
+        }
+        call.close(status_trailers(msg::OK, ""), true);
+    }
+
+    /// Open a dialled call from core's E_HEAD: the request, its body channel, its deadline, and the
+    /// task that carries it. Answers the new stream's id.
+    fn open_call(&mut self, arg: u32, bytes: &[u8]) -> Result<u64, Fail> {
+        let head = parse_head(bytes)?;
+        let chan = Chan::default();
+        let id = {
+            let mut g = self.shared.lock();
+            let id = g.alloc();
+            g.clients.insert(
+                id,
+                Cli {
+                    chan: chan.clone(),
+                    frames: FrameCheck::new(usize::MAX),
+                    left: head.body_len,
+                },
+            );
+            id
+        };
+        let budget = head
+            .budget_ns
+            .map_or(self.posture.timeout, Duration::from_nanos);
+        let sleep = self.timer.sleep(budget);
+        let request = dialled_request(&head, &chan, &self.origin);
+        let shared = self.shared.clone();
+        let max = self.posture.max_message_bytes;
+        match request {
+            Ok(request) => {
+                self.exec
+                    .execute(Box::pin(run_call(shared, id, request, sleep, max)));
+            }
+            Err(why) => {
+                // Nothing was sent: the call was unbuildable, not the far end's fault.
+                self.shared
+                    .lock()
+                    .fail_dialled(id, false, msg::INTERNAL, &why);
+            }
+        }
+        if arg & SH_END_STREAM != 0 {
+            chan.end();
+        }
+        Ok(id)
+    }
+
+    /// A dialled call's request, as core states it.
+    fn request(&mut self, stream: u64, piece: u32, arg: u32, bytes: &[u8]) -> Result<(), Fail> {
+        let max = self.posture.max_message_bytes;
+        let mut g = self.shared.lock();
+        let Some(call) = g.clients.get_mut(&stream) else {
+            return late(stream, g.last);
+        };
+        match piece {
+            E_BODY => {
+                if arg != 0 {
+                    return Err(Fail::refused_because(
+                        refused::R_INVALID,
+                        "emit: a gRPC stream is a byte stream, so a body piece states no flags",
+                    ));
+                }
+                if call.chan.queued().saturating_add(bytes.len()) > stream_bound(max) {
+                    g.fail_dialled(stream, false, msg::RESOURCE_EXHAUSTED, OVER_BOUND);
+                    return Ok(());
+                }
+                if let Err(bad) = call.frames.push(bytes) {
+                    g.fail_dialled(stream, false, bad.status(), &bad.to_string());
+                    return Ok(());
+                }
+                if !bytes.is_empty() {
+                    call.chan.push(Frame::data(Bytes::copy_from_slice(bytes)));
+                }
+                if let Some(left) = &mut call.left {
+                    *left = left.saturating_sub(bytes.len() as u64);
+                    if *left == 0 {
+                        call.chan.end();
+                    }
+                }
+                Ok(())
+            }
+            E_TRAILERS => {
+                let trailers = parse_trailers(bytes)?;
+                call.chan.push(Frame::trailers(trailers));
+                call.chan.end();
+                Ok(())
+            }
+            E_END => {
+                if let Err(bad) = call.frames.end() {
+                    g.fail_dialled(stream, false, bad.status(), &bad.to_string());
+                    return Ok(());
+                }
+                call.chan.end();
+                Ok(())
+            }
+            E_RESET | E_REFUSE => {
+                call.chan.reset();
+                g.clients.remove(&stream);
+                Ok(())
+            }
+            other => Err(Fail::refused_because(
+                refused::R_INVALID,
+                msg::words(format_args!(
+                    "emit: piece {other} is not one a gRPC request takes"
+                )),
+            )),
+        }
+    }
+
+    /// Run the tasks, then write what they produced.
+    fn pump<W: Writer>(&mut self, now: u64, out: &mut W, flow: Flow) -> Result<(), Fail> {
+        let ran = self.io.run(now, BUDGET);
+        self.reap(ran);
+        let mut owes = false;
+        match flow {
+            Flow::Events => {
+                owes = self.drain(out)?;
+                self.writable(out)?;
+            }
+            Flow::Emit(stream) => {
+                owes = !self.shared.lock().events.is_empty();
+                if self.full(stream) {
+                    out.put_pod(tag::STREAM_FULL, &StreamFlow { stream })?;
+                }
+            }
+            Flow::Close => {}
+        }
+        if owes {
+            // Answer again at once: a task that yields leaves work queued, which `flush` states as a
+            // WAKE_AT of now.
+            self.io.spawn(Yield::default());
+            self.io.run(now, 1);
+        }
+        match flow {
+            Flow::Close => {
+                self.io.flush(&mut NoWake(&mut *out))?;
+                self.finish_close(out)?;
+            }
+            _ => {
+                self.io.flush(out)?;
+                let done = self.shared.lock().finished.is_some();
+                if (done || ran == Ran::Closed) && !owes {
+                    self.finish_close(out)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Write CLOSE once.
+    fn finish_close<W: Writer>(&mut self, out: &mut W) -> Result<(), Fail> {
+        if self.closed {
+            return Ok(());
+        }
+        self.closed = true;
+        out.put_pod(
+            tag::CLOSE,
+            &CloseRec {
+                how: CLOSE_GRACEFUL,
+                _r: 0,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Notice what the far end and the connection did: calls whose reply `hyper` let go of, and a
+    /// connection that ended with calls still open.
+    fn reap(&mut self, ran: Ran) {
+        let mut g = self.shared.lock();
+        let gone: Vec<u64> = g
+            .servers
+            .iter()
+            .filter(|(_, call)| !(call.over && call.req_done) && call.chan.gone())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in gone {
+            g.lose_call(id, H2_CANCEL);
+        }
+        if g.finished.is_none() || ran == Ran::BudgetLeft {
+            // Tasks still owed a poll may yet end their own calls.
+            return;
+        }
+        let why = match &g.finished {
+            Some(Finish::Failed(why)) => why.clone(),
+            _ => "the connection to the far end ended".to_owned(),
+        };
+        let open: Vec<u64> = g.servers.keys().copied().collect();
+        for id in open {
+            g.lose_call(id, H2_CANCEL);
+        }
+        let dialled: Vec<u64> = g.clients.keys().copied().collect();
+        for id in dialled {
+            // A call whose task already ended it has gone from the table; the rest never got an
+            // answer from a connection that is over.
+            g.fail_dialled(id, false, msg::UNAVAILABLE, &why);
+        }
+    }
+
+    /// Write the queued events into `out`, as many as fit. `true` when some are left.
+    fn drain<W: Writer>(&mut self, out: &mut W) -> Result<bool, Fail> {
+        let mut g = self.shared.lock();
+        let mut wrote = false;
+        let backlog = loop {
+            let Some(ev) = g.events.pop_front() else {
+                break false;
+            };
+            let cost = ev.cost();
+            match write_event(out, ev) {
+                Ok(()) => {
+                    wrote = true;
+                    g.held = g.held.saturating_sub(cost);
+                }
+                Err((rest, wrote_part)) => {
+                    // The first record of an empty answer not fitting is the host's limit, never
+                    // ours to dodge; later ones wait for the next call.
+                    wrote |= wrote_part;
+                    g.held = g.held.saturating_sub(cost.saturating_sub(rest.cost()));
+                    g.events.push_front(rest);
+                    if !wrote {
+                        return Err(Fail::failed_because(
+                            failed::F_LIMIT,
+                            "an event record does not fit the answer buffer",
+                        ));
+                    }
+                    break true;
+                }
+            }
+        };
+        if g.held < INBOUND_HIGH_WATER {
+            for waker in std::mem::take(&mut g.gate) {
+                waker.wake();
+            }
+        }
+        Ok(backlog)
+    }
+
+    /// STREAM_WRITABLE for every stream whose queue drained since it was answered full.
+    fn writable<W: Writer>(&mut self, out: &mut W) -> Result<(), Fail> {
+        let g = self.shared.lock();
+        let mut ids: Vec<u64> = Vec::new();
+        for (id, call) in &g.servers {
+            if !call.over && call.chan.take_writable() {
+                ids.push(*id);
+            }
+        }
+        for (id, call) in &g.clients {
+            if call.chan.take_writable() {
+                ids.push(*id);
+            }
+        }
+        drop(g);
+        for stream in ids {
+            out.put_pod(tag::STREAM_WRITABLE, &StreamFlow { stream })?;
+        }
+        Ok(())
+    }
+
+    /// Whether `stream` now stands at its high-water mark, after the piece just taken.
+    fn full(&self, stream: u64) -> bool {
+        let g = self.shared.lock();
+        if let Some(call) = g.servers.get(&stream) {
+            return !call.over && call.chan.announce_full(0);
+        }
+        g.clients
+            .get(&stream)
+            .is_some_and(|call| call.chan.announce_full(0))
+    }
+}
+
+/// What the service closure needs to take a call in.
+#[derive(Clone)]
+struct Ctx {
+    shared: Arc<Shared>,
+    exec: MemExec,
+    timer: MemTimer,
+    max: usize,
+}
+
+impl Ctx {
+    /// An accepted request: refused here when it is no gRPC call, else handed to core as a stream.
+    fn accept_call(&self, req: Request<Incoming>) -> ReplyFut {
+        let chan = Chan::default();
+        let answer = ReplyFut {
+            chan: chan.clone(),
+            answered: false,
+        };
+        let refuse_with = |status: StatusCode, fields: HeaderMap| {
+            chan.head(status, fields);
+            chan.end();
+        };
+        if req.method() != http::Method::POST {
+            // gRPC calls are POSTs (PROTOCOL-HTTP2.md): answered here, never handed up.
+            let mut fields = HeaderMap::new();
+            fields.insert(http::header::ALLOW, HeaderValue::from_static("POST"));
+            refuse_with(StatusCode::METHOD_NOT_ALLOWED, fields);
+            return answer;
+        }
+        let Some(content_type) = req
+            .headers()
+            .get(http::header::CONTENT_TYPE)
+            .filter(|v| msg::is_grpc_content_type(v.as_bytes()))
+            .cloned()
+        else {
+            refuse_with(StatusCode::UNSUPPORTED_MEDIA_TYPE, HeaderMap::new());
+            return answer;
+        };
+        if let Some(bad) = req
+            .headers()
+            .get(msg::GRPC_ENCODING)
+            .and_then(|v| msg::unsupported_encoding(v.as_bytes()))
+        {
+            let mut fields = status_trailers(bad.status(), &bad.to_string());
+            fields.insert(
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_static(msg::CONTENT_TYPE),
+            );
+            fields.insert(
+                msg::GRPC_ACCEPT_ENCODING,
+                HeaderValue::from_static(msg::ACCEPT_ENCODING),
+            );
+            refuse_with(StatusCode::OK, fields);
+            return answer;
+        }
+        let timeout = match req.headers().get(msg::GRPC_TIMEOUT) {
+            Some(value) => match msg::timeout_ns(value.as_bytes()) {
+                Ok(ns) => Some(ns),
+                Err(why) => {
+                    refuse_with(StatusCode::OK, closed_fields(msg::INVALID_ARGUMENT, why));
+                    return answer;
+                }
+            },
+            None => None,
+        };
+        let tail = match request_head(&req) {
+            Ok(tail) => tail,
+            Err(Full) => {
+                refuse_with(
+                    StatusCode::OK,
+                    closed_fields(msg::RESOURCE_EXHAUSTED, "the request head is too large"),
+                );
+                return answer;
+            }
+        };
+        let id = {
+            let mut g = self.shared.lock();
+            let id = g.alloc();
+            g.servers.insert(
+                id,
+                Srv {
+                    chan,
+                    content_type,
+                    staged: None,
+                    committed: false,
+                    over: false,
+                    req_done: false,
+                    frames: FrameCheck::new(usize::MAX),
+                    watch: None,
+                },
+            );
+            g.queue(Ev::Head { stream: id, tail });
+            id
+        };
+        self.exec.execute(Box::pin(read_request(
+            self.shared.clone(),
+            id,
+            req.into_body(),
+            self.max,
+        )));
+        if let Some(ns) = timeout {
+            let sleep = self.timer.sleep(Duration::from_nanos(ns));
+            self.exec
+                .execute(Box::pin(deadline(self.shared.clone(), id, sleep)));
+        }
+        answer
+    }
+}
+
+/// An accepted call's reply status as the fields a trailers-only answer carries, `content-type` first.
+fn closed_fields(code: u16, why: &str) -> HeaderMap {
+    let mut fields = HeaderMap::new();
+    fields.insert(
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_static(msg::CONTENT_TYPE),
+    );
+    fields.extend(status_trailers(code, why));
+    fields
+}
+
+/// `grpc-status` and `grpc-message` for `code` and `why`, in tonic 0.14's order.
+fn status_trailers(code: u16, why: &str) -> HeaderMap {
+    let mut fields = HeaderMap::new();
+    fields.insert(msg::GRPC_STATUS, HeaderValue::from(code));
+    if !why.is_empty() {
+        if let Ok(text) = HeaderValue::from_str(&msg::encode_status_message(why.as_bytes())) {
+            fields.insert(msg::GRPC_MESSAGE, text);
+        }
+    }
+    fields
+}
+
+const OVER_BOUND: &str = "the stream's queue is past its bound: the far end is not reading";
+const STALLED: &str = "the stream stalled: the far end is not reading";
+const REPLY_TRUNCATED: &str = "the reply ended inside a message";
+
+/// `text` core wrote for a refusal, cut to what a `grpc-message` should carry.
+fn core_text(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut text = text.into_owned();
+    let mut end = text.len().min(msg::MESSAGE_TEXT_MAX);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text
+}
+
+/// A late piece: the call ended already (`last` stream ids have been handed out, so `stream` was one),
+/// which is no fault, or core names a stream this session never opened.
+fn late(stream: u64, last: u64) -> Result<(), Fail> {
+    if stream <= last {
+        Ok(())
+    } else {
+        Err(Fail::refused_because(
+            refused::R_INVALID,
+            msg::words(format_args!("emit: no such stream: {stream}")),
+        ))
+    }
+}
+
+/// A far end's header field `name`: lower case already as `http` holds it.
+fn field(name: &str, value: &[u8]) -> Result<(HeaderName, HeaderValue), Fail> {
+    let n = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+        Fail::refused_because(
+            refused::R_INVALID,
+            msg::words(format_args!("`{name}` is not a field name")),
+        )
+    })?;
+    let v = HeaderValue::from_bytes(value).map_err(|_| {
+        Fail::refused_because(
+            refused::R_INVALID,
+            msg::words(format_args!("`{name}`'s value is not a field value")),
+        )
+    })?;
+    Ok((n, v))
+}
+
+/// Fields the transport owns or HTTP/2 forbids on an answer: `content-type`, `content-length` and the
+/// connection-specific ones (RFC 9113 §8.2.2).
+fn not_the_cores(name: &str) -> bool {
+    name.eq_ignore_ascii_case("content-type")
+        || name.eq_ignore_ascii_case("content-length")
+        || connection_specific(name)
+}
+
+/// The connection-specific field names HTTP/2 forbids in every field block (`te` aside, which may say
+/// `trailers`).
+fn connection_specific(name: &str) -> bool {
+    [
+        "connection",
+        "proxy-connection",
+        "keep-alive",
+        "transfer-encoding",
+        "upgrade",
+        "host",
+    ]
+    .iter()
+    .any(|forbidden| name.eq_ignore_ascii_case(forbidden))
+}
+
+/// A head core wrote (E_HEAD's bytes): nested head records.
+#[derive(Default)]
+struct Head<'a> {
+    status: Option<u32>,
+    path: Option<&'a str>,
+    authority: Option<&'a str>,
+    scheme: Option<&'a str>,
+    pairs: Vec<(&'a str, &'a [u8])>,
+    budget_ns: Option<u64>,
+    body_len: Option<u64>,
+}
+
+fn bad_head(why: &str) -> Fail {
+    Fail::refused_because(refused::R_INVALID, msg::words(format_args!("emit: {why}")))
+}
+
+fn parse_head(bytes: &[u8]) -> Result<Head<'_>, Fail> {
+    let mut head = Head::default();
+    for rec in Records::new(bytes) {
+        let rec = rec.map_err(|_| bad_head("the head is not well-formed records"))?;
+        match rec.tag {
+            generic::H_PATH => {
+                head.path = Some(rec.text().map_err(|_| bad_head("the path is not text"))?)
+            }
+            generic::H_AUTHORITY => {
+                head.authority = Some(
+                    rec.text()
+                        .map_err(|_| bad_head("the authority is not text"))?,
+                );
+            }
+            generic::H_SCHEME => {
+                head.scheme = Some(rec.text().map_err(|_| bad_head("the scheme is not text"))?);
+            }
+            generic::H_STATUS => {
+                head.status = Some(
+                    rec.pod::<U32Rec>()
+                        .map_err(|_| bad_head("the status is not a number"))?
+                        .value,
+                );
+            }
+            generic::H_BUDGET_NS => {
+                head.budget_ns = Some(
+                    rec.pod::<U64Rec>()
+                        .map_err(|_| bad_head("the budget is not a number"))?
+                        .value,
+                );
+            }
+            generic::H_BODY_LEN => {
+                head.body_len = Some(
+                    rec.pod::<U64Rec>()
+                        .map_err(|_| bad_head("the body length is not a number"))?
+                        .value,
+                );
+            }
+            generic::PAIR => {
+                head.pairs
+                    .push(rec.pair().map_err(|_| bad_head("a field is not a pair"))?);
+            }
+            // H_METHOD (a gRPC call is a POST, whatever is stated) and records this transport does not
+            // read.
+            _ => {}
+        }
+    }
+    Ok(head)
+}
+
+/// Trailers core wrote (E_TRAILERS' bytes): PAIR records.
+fn parse_trailers(bytes: &[u8]) -> Result<HeaderMap, Fail> {
+    let mut fields = HeaderMap::new();
+    for rec in Records::new(bytes) {
+        let rec = rec.map_err(|_| bad_head("the trailers are not well-formed records"))?;
+        if rec.tag != generic::PAIR {
+            return Err(bad_head("the trailers hold a record that is no pair"));
+        }
+        let (name, value) = rec
+            .pair()
+            .map_err(|_| bad_head("a trailer is not a pair"))?;
+        if not_the_cores(name) {
+            continue;
+        }
+        let (n, v) = field(name, value)?;
+        fields.append(n, v);
+    }
+    Ok(fields)
+}
+
+/// A dialled call's request from core's head: POST, the connection's scheme and authority unless the
+/// head states its own, `grpc-timeout` from the budget core wrote.
+fn dialled_request(
+    head: &Head<'_>,
+    chan: &Chan,
+    origin: &Origin,
+) -> Result<Request<ChanBody>, String> {
+    let path = head.path.ok_or("the head names no path")?;
+    if !path.starts_with('/') {
+        return Err("the head's path is not absolute".into());
+    }
+    let uri = http::Uri::builder()
+        .scheme(head.scheme.unwrap_or(origin.scheme))
+        .authority(head.authority.unwrap_or(&origin.authority))
+        .path_and_query(path)
+        .build()
+        .map_err(|e| msg::words(format_args!("request: {e}")))?;
+    let mut builder = Request::builder()
+        .method(http::Method::POST)
+        .uri(uri)
+        .version(http::Version::HTTP_2);
+    let mut content_type = false;
+    for (name, value) in &head.pairs {
+        if name.eq_ignore_ascii_case("content-length")
+            || (connection_specific(name))
+            || (name.eq_ignore_ascii_case("te") && !value.eq_ignore_ascii_case(b"trailers"))
+            || (head.budget_ns.is_some() && name.eq_ignore_ascii_case(msg::GRPC_TIMEOUT))
+        {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("content-type") {
+            if !msg::is_grpc_content_type(value) {
+                return Err("content-type is not a gRPC content type".into());
+            }
+            content_type = true;
+        }
+        let n = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| msg::words(format_args!("`{name}` is not a field name")))?;
+        let v = HeaderValue::from_bytes(value)
+            .map_err(|_| msg::words(format_args!("`{name}`'s value is not a field value")))?;
+        builder = builder.header(n, v);
+    }
+    if !content_type {
+        builder = builder.header(http::header::CONTENT_TYPE, msg::CONTENT_TYPE);
+    }
+    if let Some(ns) = head.budget_ns {
+        // The wire's deadline line, from core's fact: added after auth, outside every signed set.
+        builder = builder.header(msg::GRPC_TIMEOUT, msg::timeout_value(ns));
+    }
+    builder
+        .body(chan.body())
+        .map_err(|e| msg::words(format_args!("request: {e}")))
+}
+
+/// The request head of an accepted call as nested head records.
+fn request_head(req: &Request<Incoming>) -> Result<Vec<u8>, Full> {
+    let mut w = Reply::new();
+    w.put_text(generic::H_METHOD, "POST")?;
+    let target = req.uri().path_and_query().map_or("/", |p| p.as_str());
+    w.put_text(generic::H_PATH, target)?;
+    let authority = req.uri().authority().map_or_else(
+        || {
+            req.headers()
+                .get(http::header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+        },
+        http::uri::Authority::as_str,
+    );
+    w.put_text(generic::H_AUTHORITY, authority)?;
+    w.put_text(generic::H_SCHEME, req.uri().scheme_str().unwrap_or("http"))?;
+    for (name, value) in req.headers() {
+        w.put_pair(generic::PAIR, name.as_str(), value.as_bytes())?;
+    }
+    Ok(w.as_bytes().to_vec())
+}
+
+/// A response head's records: H_STATUS and, where `fields` are stated, each as a PAIR.
+fn status_head(status: StatusCode, fields: Option<&HeaderMap>) -> Result<Vec<u8>, Full> {
+    let mut w = Reply::new();
+    w.put_pod(
+        generic::H_STATUS,
+        &U32Rec {
+            value: u32::from(status.as_u16()),
+            _r: 0,
+        },
+    )?;
+    if let Some(fields) = fields {
+        for (name, value) in fields {
+            w.put_pair(generic::PAIR, name.as_str(), value.as_bytes())?;
+        }
+    }
+    Ok(w.as_bytes().to_vec())
+}
+
+/// `fields` as PAIR records.
+fn pairs_of(fields: &HeaderMap) -> Result<Vec<u8>, Full> {
+    let mut w = Reply::new();
+    for (name, value) in fields {
+        w.put_pair(generic::PAIR, name.as_str(), value.as_bytes())?;
+    }
+    Ok(w.as_bytes().to_vec())
+}
+
+/// Write `ev` as its record(s). On a record that does not fit: what is left of the event to try again,
+/// and whether part of it was written.
+fn write_event<W: Writer>(out: &mut W, ev: Ev) -> Result<(), (Ev, bool)> {
+    match ev {
+        Ev::Head { stream, tail } => {
+            let rec = StreamHead {
+                stream,
+                flags: 0,
+                _r: 0,
+            };
+            out.put_pod_tail(tag::STREAM_HEAD, &rec, &tail)
+                .map_err(|Full| (Ev::Head { stream, tail }, false))
+        }
+        Ev::Body { stream, mut data } => {
+            let mut wrote = false;
+            while !data.is_empty() {
+                let n = data.len().min(CHUNK);
+                let rec = StreamBody {
+                    stream,
+                    flags: 0,
+                    _r: 0,
+                };
+                if out
+                    .put_pod_tail(tag::STREAM_BODY, &rec, &data[..n])
+                    .is_err()
+                {
+                    return Err((Ev::Body { stream, data }, wrote));
+                }
+                wrote = true;
+                data.advance(n);
+            }
+            Ok(())
+        }
+        Ev::Trailers { stream, tail } => out
+            .put_pod_tail(tag::STREAM_TRAILERS, &StreamFlow { stream }, &tail)
+            .map_err(|Full| (Ev::Trailers { stream, tail }, false)),
+        Ev::End { stream } => out
+            .put_pod(tag::STREAM_END, &StreamFlow { stream })
+            .map_err(|Full| (Ev::End { stream }, false)),
+        Ev::Reset { stream, code } => out
+            .put_pod(
+                tag::STREAM_RESET,
+                &StreamReset {
+                    stream,
+                    code,
+                    _r: 0,
+                },
+            )
+            .map_err(|Full| (Ev::Reset { stream, code }, false)),
+    }
+}
+
+/// The HTTP/2 error code behind `e`, where it names one; CANCEL else.
+fn reset_code(e: &(dyn std::error::Error + 'static)) -> u32 {
+    let mut at = Some(e);
+    while let Some(err) = at {
+        if let Some(h) = err.downcast_ref::<h2::Error>() {
+            return h.reason().map_or(H2_CANCEL, u32::from);
+        }
+        at = err.source();
+    }
+    H2_CANCEL
+}
+
+/// A STREAM'S FAILURE BELOW gRPC, as the status it stands for and this framer's own text for it.
+fn wire_failure(e: &(dyn std::error::Error + 'static)) -> (u16, String) {
+    let mut at = Some(e);
+    while let Some(err) = at {
+        if let Some(h) = err.downcast_ref::<h2::Error>() {
+            if let Some(reason) = h.reason() {
+                let code = u32::from(reason);
+                let what = if h.is_go_away() {
+                    "the connection went away"
+                } else {
+                    "the stream was reset"
+                };
+                let status = if h.is_go_away() && h.is_remote() && code == 0 {
+                    msg::UNAVAILABLE
+                } else {
+                    msg::status_of_reset(code)
+                };
+                return (
+                    status,
+                    msg::words(format_args!("{what}: {}", msg::reset_name(code))),
+                );
+            }
+            break;
+        }
+        at = err.source();
+    }
+    (
+        msg::UNAVAILABLE,
+        msg::words(format_args!("the connection to the far end was lost: {e}")),
+    )
+}
+
+/// Read an accepted call's request body, handing core its bytes as they pass a frame check.
+async fn read_request(shared: Arc<Shared>, id: u64, mut body: Incoming, max: usize) {
+    let mut frames = FrameCheck::new(max);
+    loop {
+        poll_fn(|cx| shared.gate(cx)).await;
+        let next = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
+        let mut g = shared.lock();
+        if !g.servers.contains_key(&id) {
+            return;
+        }
+        match next {
+            Some(Ok(frame)) => {
+                let Ok(data) = frame.into_data() else {
+                    // Request trailers: a gRPC request has none that mean anything.
+                    continue;
+                };
+                if let Err(bad) = frames.push(&data) {
+                    g.fail_call(id, bad.status(), &bad.to_string(), H2_INTERNAL);
+                    return;
+                }
+                if !data.is_empty() {
+                    g.queue(Ev::Body { stream: id, data });
+                }
+            }
+            Some(Err(e)) => {
+                g.lose_call(id, reset_code(&e));
+                return;
+            }
+            None => {
+                match frames.end() {
+                    Ok(()) => {
+                        g.queue(Ev::End { stream: id });
+                        if let Some(call) = g.servers.get_mut(&id) {
+                            call.req_done = true;
+                        }
+                        g.reap(id);
+                    }
+                    Err(bad) => g.fail_call(id, bad.status(), &bad.to_string(), H2_INTERNAL),
+                }
+                return;
+            }
+        }
+    }
+}
+
+/// Fail an accepted call `DEADLINE_EXCEEDED` when `sleep` passes, unless the call is gone first.
+async fn deadline(shared: Arc<Shared>, id: u64, mut sleep: Pin<Box<dyn Sleep>>) {
+    let expired = poll_fn(|cx| {
+        {
+            let mut g = shared.lock();
+            match g.servers.get_mut(&id) {
+                None => return Poll::Ready(false),
+                Some(call) => call.watch = Some(cx.waker().clone()),
+            }
+        }
+        sleep.as_mut().poll(cx).map(|()| true)
+    })
+    .await;
+    if expired {
+        shared
+            .lock()
+            .fail_call(id, msg::DEADLINE_EXCEEDED, "deadline exceeded", H2_CANCEL);
+    }
+}
+
+/// Carry one dialled call: send its request, then hand core the answer's head, messages and trailers.
+async fn run_call(
+    shared: Arc<Shared>,
+    id: u64,
+    request: Request<ChanBody>,
+    mut sleep: Pin<Box<dyn Sleep>>,
+    max: usize,
+) {
+    let sent = within(&mut sleep, send(&shared, request)).await;
+    let response = match sent {
+        None => return give_up(&shared, id, false),
+        Some(Err((code, why))) => {
+            shared.lock().fail_dialled(id, false, code, &why);
+            return;
+        }
+        Some(Ok(response)) => response,
+    };
+    let (parts, mut body) = response.into_parts();
+    let stated = parts.headers.contains_key(msg::GRPC_STATUS);
+    let head_fields = |strip: bool| {
+        let mut fields = parts.headers.clone();
+        if strip {
+            fields.remove(msg::GRPC_STATUS);
+            fields.remove(msg::GRPC_MESSAGE);
+            fields.remove("grpc-status-details-bin");
+        }
+        fields
+    };
+    if !stated && parts.status != StatusCode::OK {
+        // A far end (or a proxy or auth wall in front of it) answering with an HTTP status and no
+        // `grpc-status`: its head, then the status that HTTP status stands for.
+        let code = parts.status.as_u16();
+        let Ok(tail) = status_head(parts.status, Some(&head_fields(false))) else {
+            shared
+                .lock()
+                .fail_dialled(id, false, msg::INTERNAL, "the answer's head is too large");
+            return;
+        };
+        let why = msg::words(format_args!("HTTP status {code}"));
+        let trailers =
+            pairs_of(&status_trailers(msg::status_of_http(code), &why)).unwrap_or_default();
+        shared.dialled(
+            id,
+            [
+                Ev::Head { stream: id, tail },
+                Ev::Trailers {
+                    stream: id,
+                    tail: trailers,
+                },
+                Ev::End { stream: id },
+            ],
+        );
+        shared.dialled_done(id);
+        return;
+    }
+    let is_grpc = parts
+        .headers
+        .get(http::header::CONTENT_TYPE)
+        .is_some_and(|v| msg::is_grpc_content_type(v.as_bytes()));
+    if !stated && !is_grpc {
+        shared
+            .lock()
+            .fail_dialled(id, false, msg::UNKNOWN, "the answer is not gRPC");
+        return;
+    }
+    let Ok(tail) = status_head(parts.status, Some(&head_fields(stated))) else {
+        shared
+            .lock()
+            .fail_dialled(id, false, msg::INTERNAL, "the answer's head is too large");
+        return;
+    };
+    if !shared.dialled(id, [Ev::Head { stream: id, tail }]) {
+        return;
+    }
+    if stated {
+        // Trailers-only: the status travels in the head's own fields.
+        if !body.is_end_stream() {
+            shared.lock().fail_dialled(
+                id,
+                true,
+                msg::INTERNAL,
+                "the answer states grpc-status before its body ended",
+            );
+            return;
+        }
+        let mut status = HeaderMap::new();
+        for name in [
+            msg::GRPC_STATUS,
+            msg::GRPC_MESSAGE,
+            "grpc-status-details-bin",
+        ] {
+            if let Some(value) = parts.headers.get(name) {
+                status.insert(HeaderName::from_static(name), value.clone());
+            }
+        }
+        let trailers = pairs_of(&status).unwrap_or_default();
+        shared.dialled(
+            id,
+            [
+                Ev::Trailers {
+                    stream: id,
+                    tail: trailers,
+                },
+                Ev::End { stream: id },
+            ],
+        );
+        shared.dialled_done(id);
+        return;
+    }
+    let mut frames = FrameCheck::new(max);
+    loop {
+        let read = within(&mut sleep, async {
+            poll_fn(|cx| shared.gate(cx)).await;
+            poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await
+        })
+        .await;
+        let next = match read {
+            None => return give_up(&shared, id, true),
+            Some(next) => next,
+        };
+        match next {
+            Some(Ok(frame)) => match frame.into_data() {
+                Ok(data) => {
+                    if let Err(bad) = frames.push(&data) {
+                        shared
+                            .lock()
+                            .fail_dialled(id, true, bad.status(), &dial_bad_text(&bad));
+                        return;
+                    }
+                    if !data.is_empty() && !shared.dialled(id, [Ev::Body { stream: id, data }]) {
+                        return;
+                    }
+                }
+                Err(other) => {
+                    let Ok(trailers) = other.into_trailers() else {
+                        continue;
+                    };
+                    let code = trailers
+                        .get(msg::GRPC_STATUS)
+                        .map_or(msg::UNKNOWN, |v| msg::parse_status(v.as_bytes()));
+                    if let Err(bad) = frames.end() {
+                        // The far end truncated the message stream. The trailers' own status stands
+                        // when it is not OK; a truncated stream that claims success is the framer's
+                        // INTERNAL, not the far end's OK.
+                        if code == msg::OK {
+                            shared.lock().fail_dialled(
+                                id,
+                                true,
+                                bad.status(),
+                                &dial_bad_text(&bad),
+                            );
+                            return;
+                        }
+                    }
+                    let tail = pairs_of(&trailers).unwrap_or_default();
+                    shared.dialled(
+                        id,
+                        [Ev::Trailers { stream: id, tail }, Ev::End { stream: id }],
+                    );
+                    shared.dialled_done(id);
+                    return;
+                }
+            },
+            Some(Err(e)) => {
+                let (code, why) = wire_failure(&e);
+                shared.lock().fail_dialled(id, true, code, &why);
+                return;
+            }
+            None => {
+                let why = if frames.end().is_err() {
+                    "the answer ended inside a message, with no grpc-status"
+                } else {
+                    "the answer ended without a grpc-status"
+                };
+                shared.lock().fail_dialled(id, true, msg::INTERNAL, why);
+                return;
+            }
+        }
+    }
+}
+
+/// A dialled call's deadline passed.
+fn give_up(shared: &Shared, id: u64, head_sent: bool) {
+    shared
+        .lock()
+        .fail_dialled(id, head_sent, msg::DEADLINE_EXCEEDED, "deadline exceeded");
+}
+
+/// Wait for the connection, then send `request` and wait for the answer's head.
+async fn send(
+    shared: &Shared,
+    request: Request<ChanBody>,
+) -> Result<Response<Incoming>, (u16, String)> {
+    let mut sender = poll_fn(|cx| shared.sender(cx))
+        .await
+        .map_err(|why| (msg::UNAVAILABLE, why))?;
+    poll_fn(|cx| sender.poll_ready(cx))
+        .await
+        .map_err(|e| (msg::UNAVAILABLE, msg::words(format_args!("{e}"))))?;
+    sender
+        .send_request(request)
+        .await
+        .map_err(|e| wire_failure(&e))
+}
+
+/// What a dialled answer that is no message stream is called, in this framer's own words.
+fn dial_bad_text(e: &msg::Bad) -> String {
+    match e {
+        msg::Bad::TooLarge(n, limit) => msg::words(format_args!(
+            "the answer's message is {n} bytes, over the limit of {limit} bytes ({})",
+            crate::meta::setting::BODY_MAX_BYTES
+        )),
+        other => msg::words(format_args!("{other}")),
+    }
+}

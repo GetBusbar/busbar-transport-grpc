@@ -2,30 +2,30 @@
 [package]
 name = "busbar-transport-grpc"
 version = "1.6.0"
-publish = false            # a first-party plugin crate; shipped linked into busbar or as a signed tarball
-edition = "2021"
+edition.workspace = true
 rust-version.workspace = true
-description = "The gRPC transport: gRPC calls over HTTP/2, dialled and accepted, as a sans-IO framer."
-license = "Apache-2.0"
+license.workspace = true
+publish.workspace = true
+description = "The grpc transport for busbar: gRPC calls over HTTP/2, accepted and dialled, on the transport kind (hyper over the SDK's MemIo)."
 
 [lints]
 workspace = true
 
 [lib]
-name = "busbar_transport_grpc"
-path = "src/lib.rs"
-# rlib: the linked door and the tests. The dropped-in door is the plugin crate's cdylib
-# (`busbar-transport-grpc-plugin`), the same table exported as the one door symbol.
+# rlib: the LINKED plugin, which a busbar build registers as a compiled-in row (`PLUGIN`). The dropped-in
+# image is the sibling `busbar-transport-grpc-plugin` cdylib, which exports this same `PLUGIN` as its one
+# symbol; this crate exports none.
 crate-type = ["rlib"]
 
+# DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-abi and nothing else; third-party crates come
+# from the workspace table (`{ workspace = true }`), which is busbar's dependency policy. This plugin opens no
+# socket, dials nothing and does no TLS (core owns every conn and its security), and it states no endpoint
+# (TRANSPORT-SECURITY-POLICY section 5). JSON is sonic-rs (SERDE-JSON-EXIT).
 [dependencies]
-# The only busbar crate this plugin names (#40(a)). Pinned by git rev to the busbar commit in
-# `.busbar-ref`. Its `hyper_io!` SDK macro is the sans-IO drive
-# this framer runs `hyper` on, expanded here over this crate's own `hyper` and `bytes`.
-busbar-contract = { workspace = true }
-# HTTP/2 is `hyper`'s (the owner's PLUGIN LIBRARIES ruling: a prebuilt library, driven over the
-# host's bytes); gRPC's own layer — the length-prefixed message, grpc-timeout, grpc-status — is
-# this crate's.
+busbar-plugin-abi = { workspace = true, features = ["memio"] }
+# HTTP/2 is `hyper`'s (the owner's PLUGIN LIBRARIES ruling: a prebuilt library, driven over the SDK's MemIo, with
+# no `tokio` runtime: the executor, the timer and the byte pipes are MemIo's); gRPC's own layer (the
+# length-prefixed message, grpc-timeout, grpc-status) is this crate's.
 hyper = { workspace = true }
 http = { workspace = true }
 http-body = { workspace = true }
@@ -35,38 +35,14 @@ bytes = { workspace = true }
 h2 = { workspace = true }
 # `grpc-message` is percent-encoded (gRPC over HTTP/2, "Responses"): the codec is the crate's, the set ours.
 percent-encoding = { workspace = true }
-# A head block may carry an auth's credential lines: the copies this framer owns are wiped.
-zeroize = { workspace = true }
-# The request path's hash maps and sets: the fleet's foldhash aliases, not SipHash.
+# The request path's hash maps: the fleet's foldhash aliases, not SipHash.
 foldhash = { workspace = true }
-# The head block's blank line and field separators, found a word at a time (already linked: the
-# contract and futures take it).
-memchr = { workspace = true }
-# A head's field lines, laid out for the auth view in place: sixteen inline, as the contract's own
-# view does (already linked: the contract and hyper take it).
-smallvec = { workspace = true }
+serde = { workspace = true }
+sonic-rs = { workspace = true }
 
 [dev-dependencies]
+# The one busbar dev-dependency (rule 1b): the safe test host, FakeNeeds and the kind suites.
+busbar-plugin-test = { workspace = true }
 # The settings-schema tests read the published schema and settings as JSON.
 serde_json = { workspace = true }
 jsonschema = { workspace = true }
-# THE DOOR'S BEHAVIOUR, BOTH WAYS IN (`tests/door.rs`): the shipped dropped-in image, the plugin
-# crate's cdylib, loaded beside the linked door through busbar's loader (its one dlopen, LR-123).
-busbar-plugin-loader = { workspace = true, features = ["test-support"] }
-# THE REAL PEERS (`tests/peers.rs`): tonic servers and clients on real sockets, over cleartext and
-# over TLS, with this door on the other end through a test host that carries the socket's bytes.
-tonic = { version = "0.14", default-features = false, features = ["server", "channel", "router", "codegen"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
-tokio-rustls = { workspace = true }
-rustls = { workspace = true }
-rcgen = { workspace = true, features = ["default"] }
-hyper-util = { workspace = true }
-tower = { workspace = true }
-futures = { workspace = true }
-busbar-contract = { workspace = true, features = ["test-seal"] }
-
-# The door's hot paths through its own table, with allocation and thread-CPU counts per op
-# (`cargo bench --bench hot_paths`); no bench framework, so no dependency beyond the tests'.
-[[bench]]
-name = "hot_paths"
-harness = false
