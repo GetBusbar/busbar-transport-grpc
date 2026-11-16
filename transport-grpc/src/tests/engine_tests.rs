@@ -255,8 +255,12 @@ impl PeerClient {
         let sender: Shared<Option<client::SendRequest<ChanBody>>> = Arc::default();
         let slot = sender.clone();
         let mut b = client::Builder::new(exec);
-        // The connection window is wide, so only a stream's own window holds one stream back.
-        b.timer(timer).initial_connection_window_size(16 << 20);
+        // The connection window is wide, so only a stream's own window holds one stream back. That
+        // window is stated, 1 MiB (the engine's own, `posture().windows.stream`), not left at
+        // hyper's client default of 2 MiB: the backpressure bound counts it.
+        b.timer(timer)
+            .initial_stream_window_size(1 << 20)
+            .initial_connection_window_size(16 << 20);
         io.spawn(async move {
             let (send, conn) = b
                 .handshake::<_, ChanBody>(stream)
