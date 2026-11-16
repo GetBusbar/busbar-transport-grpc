@@ -95,3 +95,6 @@ pub mod linked {
 }
 
 busbar_contract::hyper_io!(::bytes::Bytes);
+
+#[cfg(test)]
+mod tests;

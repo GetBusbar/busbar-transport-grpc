@@ -1,69 +1,94 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! **ONE `grpc` DOOR, BOTH WAYS IN**: the linked door (`busbar_transport_grpc::door`) and
-//! this crate's built cdylib (the same door behind the one `export_door!`), each admitted through the
-//! loader's ONE door validation on the plugin test facade's host (SDK-SAFE-TEST-HOST 3.1-3.4), give
-//! the same Statement; the negative cases offer it changed and assert the refusal.
+//! The SDK's conformance suites over this plugin (ABI-MIN3-INTERFACE §14): the transport suite's generic and
+//! transport cases (offer per side, ALPN, STREAM_* answers, E_REFUSE, E_CLOSE, backpressure) and `migrate`. The
+//! suites run the linked `PLUGIN` and, in CI, the release cdylib `BUSBAR_PLUGIN_CDYLIB` names, built in its own
+//! step. The plugin-specific arms (C-GRPC-DEADLINE, C-TRANSPORT-DEFAULTS, C-TRANSPORT-REFUSE,
+//! C-TRANSPORT-BACKPRESSURE, C-TRANSPORT-CLOSE) run against a real HTTP/2 peer in the logic crate's own tests.
 
-use busbar_contract::abi::mechanism::rendering;
-use busbar_plugin_test::rendering_of;
+use busbar_plugin_abi::fail::refused::R_CONFIG;
+use busbar_plugin_abi::transport::ROLE_SERVER;
+use busbar_plugin_test::fake_needs::FakeNeeds;
+use busbar_plugin_test::suites::{self, MigrateExpect, TransportCase};
+use busbar_transport_grpc_plugin::PLUGIN;
 
-/// This product's library, as the facade's host looks it up.
-const LIB: &str = "busbar_transport_grpc_plugin";
+/// The h2 client preface, an empty SETTINGS frame, then HEADERS on stream 1 (END_HEADERS | END_STREAM) holding
+/// `:method POST`, `:scheme http`, `:path /s.S/M`, `:authority test`, `content-type: application/grpc` and
+/// `te: trailers` (HPACK: 0x83 0x86, then literals with incremental indexing).
+const H2_CALL: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\
+    \x00\x00\x00\x04\x00\x00\x00\x00\x00\
+    \x00\x00\x3c\x01\x05\x00\x00\x00\x01\
+    \x83\x86\x44\x06/s.S/M\x41\x04test\
+    \x40\x0ccontent-type\x10application/grpc\
+    \x40\x02te\x08trailers";
 
-/// This product's freshly built cdylib (`BUSBAR_PLUGIN_CDYLIB` in CI), for the cases that offer
-/// it with a changed Statement. A missing artifact is a hard failure.
-fn cdylib() -> std::path::PathBuf {
-    let exe = std::env::current_exe().expect("the test binary has a path");
-    let profile = exe
-        .parent()
-        .and_then(|d| d.parent())
-        .expect("target/<profile>");
-    let file = format!(
-        "{}{LIB}{}",
-        std::env::consts::DLL_PREFIX,
-        std::env::consts::DLL_SUFFIX
-    );
-    let path = match std::env::var_os("BUSBAR_PLUGIN_CDYLIB") {
-        Some(path) => {
-            let path = std::path::PathBuf::from(path);
-            assert!(path.is_absolute(), "BUSBAR_PLUGIN_CDYLIB must be absolute");
-            path
-        }
-        None => profile.join(file),
-    };
-    assert!(
-        path.is_file(),
-        "build this product's actual cdylib before testing: {}",
-        path.display()
-    );
-    path
-}
-
-/// The Statement a compiled-in build holds for this door, as the loader renders it.
-fn stated() -> Vec<u8> {
-    rendering_of(busbar_transport_grpc::door).expect("the door states itself")
-}
-
+/// The transport suite over the empty bag (the defaults): one gRPC call, one stream.
 #[test]
-fn the_statement_carries_the_declares_document() {
-    let read = rendering::read(&stated()).unwrap();
-    assert_eq!(
-        busbar_contract::abi::mechanism::extensions::declares(&read.extensions.bytes),
-        Some(&include_bytes!("../../transport-grpc/declares.json")[..]),
+fn the_transport_suite_passes() {
+    suites::transport(
+        &PLUGIN,
+        b"{}",
+        &[TransportCase {
+            role: ROLE_SERVER,
+            alpn: "h2",
+            input: &[H2_CALL],
+            expect_streams: 1,
+        }],
     );
 }
 
-/// The gRPC door offers no authentication point and makes no authentication call.
+/// The suite over a bag that sets every key, and over cleartext prior knowledge (no ALPN).
 #[test]
-fn the_statement_offers_no_auth_point() {
-    let read = rendering::read(&stated()).unwrap();
-    let points =
-        busbar_contract::abi::transport::check::check_offered_points(&read.extensions.bytes)
-            .map(|p| p.0);
-    assert_eq!(points, Ok(0));
+fn the_transport_suite_passes_with_every_key_set() {
+    suites::transport(
+        &PLUGIN,
+        br#"{"limits.upstream_request_timeout_secs":30,"limits.request_body_max_bytes":1048576}"#,
+        &[
+            TransportCase {
+                role: ROLE_SERVER,
+                alpn: "h2",
+                input: &[H2_CALL],
+                expect_streams: 1,
+            },
+            TransportCase {
+                role: ROLE_SERVER,
+                alpn: "",
+                input: &[H2_CALL],
+                expect_streams: 1,
+            },
+        ],
+    );
 }
 
-#[path = "support/negative.rs"]
-mod negative;
+/// A current bag is canonical already: `open` writes nothing back (this plugin has no older shape: no 1.5.5
+/// config can hold a transport instance).
+#[test]
+fn a_current_bag_settles_nothing() {
+    for bag in [
+        &b"{}"[..],
+        br#"{"limits.upstream_request_timeout_secs":30}"#,
+        br#"{"limits.request_body_max_bytes":4096}"#,
+    ] {
+        suites::migrate(
+            &PLUGIN,
+            bag,
+            FakeNeeds::new(),
+            MigrateExpect::Settled {
+                config: None,
+                core_cfg: &[],
+            },
+        );
+    }
+}
+
+/// A key this plugin does not know is an unknown setting (REFUSED R_CONFIG), never a newer one to convert.
+#[test]
+fn an_unknown_key_is_refused() {
+    suites::migrate(
+        &PLUGIN,
+        br#"{"policy":"cheapest"}"#,
+        FakeNeeds::new(),
+        MigrateExpect::Refused(R_CONFIG),
+    );
+}
