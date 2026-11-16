@@ -125,8 +125,9 @@ fn a_big_message_passes_in_constant_memory() {
     let mut head = prefix(8 << 20).unwrap().to_vec();
     head.extend(vec![0u8; 65_536 - PREFIX]);
     check.push(&head).unwrap();
+    let chunk = vec![0u8; 65_536];
     for _ in 0..127 {
-        check.push(&[0u8; 65_536]).unwrap();
+        check.push(&chunk).unwrap();
     }
     check.push(&[0u8; PREFIX]).unwrap();
     assert!(check.at_boundary());

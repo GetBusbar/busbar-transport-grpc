@@ -726,7 +726,7 @@ fn a_slow_reader_makes_the_stream_full_then_writable_and_nothing_is_lost() {
         .unwrap();
 
     // The peer reads nothing, so its window closes and the queue climbs to the high-water mark.
-    let piece = frame(&[0xAB; 64 * 1024]);
+    let piece = frame(&vec![0xAB; 64 * 1024]);
     let mut sent = Vec::new();
     let mut full_at = None;
     for n in 0..64 {
