@@ -1,100 +1,148 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The gRPC transport: gRPC calls over HTTP/2, dialled and accepted, as a sans-IO framer.
+//! The gRPC transport: gRPC calls over HTTP/2, accepted and dialled, as a framer on the transport
+//! kind (IF §8.7). Core owns the listener, the socket, TLS and ALPN; this turns the connection's
+//! bytes into streams and streams into bytes, over `hyper`'s HTTP/2 driven by the SDK's `MemIo`.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-mod claims;
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-mod door;
+mod chan;
+mod engine;
 mod meta;
-// TODO(cold): `msg` builds the failures' words (`msg::words`); it is marked request-path again once
-// that text moves to the central `cold` module.
-mod msg;
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-mod stream;
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-mod transport;
+pub mod msg;
 
-/// The door: the one entry, linked here and exported by the dropped-in build alike.
-pub use door::{door, MACRO_DOOR};
+use busbar_plugin_abi::fail::{refused, Fail};
+use busbar_plugin_abi::host::{Host, HostExt};
+use busbar_plugin_abi::need::ChainBytes;
+use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
+use busbar_plugin_abi::records::{tag as generic, Out, Writer};
+use busbar_plugin_abi::transport::{
+    self as t, tag, ConnInfo, FB_CLIENT, FB_SERVER, M_BEGIN, M_EMIT, M_INGEST, M_OFFER, M_TIMER,
+    ROLE_CLIENT, ROLE_SERVER,
+};
+use busbar_plugin_abi::types::Bytes;
+use busbar_plugin_abi::Transport;
 
-/// The transport axis entry the composition root folds for this transport: its key, the layers it
-/// declares and its door.
-pub mod linked {
-    /// The row's registry key.
-    pub const KEY: &str = crate::meta::KEY;
-    /// The layers this transport declares it can be built over: none (no transport names another).
-    pub const COMPOSES_OVER: &[&str] = &[];
-    /// Whether this transport carries sessions: a connection multiplexes calls, each a session.
-    pub const SESSION: bool = crate::meta::SESSION;
-    pub use crate::door::{door, MACRO_DOOR};
+pub use engine::{H2Windows, Origin, Posture, Role, Session};
+pub use meta::{setting, KEY};
+
+/// The error numbers this plugin's failures carry (`Describe::errors`): none. Its refusals are
+/// settings and protocol refusals that name their cause in their own words.
+pub const ERRORS: &[u16] = &[];
+
+/// The `grpc` transport: the instance's settings, and a [`Session`] per connection.
+pub struct Grpc {
+    posture: Posture,
 }
 
-busbar_contract::hyper_io!(::bytes::Bytes);
+impl Open for Grpc {
+    async fn open(_h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
+        // `open` is the plugin's migration (IF §47): this plugin's settings have one shape, so there
+        // is nothing to convert and nothing to settle.
+        let posture = config.with(meta::read_settings)?;
+        Ok(Self { posture })
+    }
+
+    fn check(_h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
+        // No endpoint: core states every client endpoint of a transport from its own config
+        // (TRANSPORT-SECURITY-POLICY §5).
+        meta::read_settings(config).map(|_| ())
+    }
+
+    fn describe(d: &mut Describe<'_>) {
+        d.methods(M_BEGIN | M_INGEST | M_EMIT | M_TIMER | M_OFFER)
+            .facts(FB_SERVER | FB_CLIENT)
+            .schema(meta::SETTINGS_SCHEMA);
+    }
+}
+
+impl Transport for Grpc {
+    type Session = Session;
+
+    fn begin(&self, _h: &Host, conn: &ConnInfo<'_>, out: &mut Out<'_>) -> Result<Session, Fail> {
+        let alpn = conn.alpn.get();
+        // `h2` agreed, or no agreement at all (cleartext: HTTP/2 by prior knowledge).
+        if !(alpn.is_empty() || alpn == "h2") {
+            return Err(Fail::refused_because(
+                refused::R_INVALID,
+                "begin: gRPC needs h2, and another protocol was agreed",
+            ));
+        }
+        let origin = Origin {
+            scheme: if alpn.is_empty() { "http" } else { "https" },
+            authority: conn.peer.get().to_owned(),
+        };
+        let mut session = match conn.role {
+            ROLE_SERVER => Session::accept(self.posture, origin),
+            ROLE_CLIENT => Session::dial(self.posture, origin),
+            _ => {
+                return Err(Fail::refused_because(
+                    refused::R_INVALID,
+                    "begin: gRPC serves accepted and dialled connections only",
+                ));
+            }
+        };
+        session.open(conn.leftover.get(), conn.mono_ns, out)?;
+        Ok(session)
+    }
+
+    fn ingest(
+        &self,
+        h: &Host,
+        s: &mut Session,
+        bytes: Bytes<'_>,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        s.ingest(bytes.get(), h.mono_ns(), out)
+    }
+
+    fn emit(
+        &self,
+        h: &Host,
+        s: &mut Session,
+        stream: u64,
+        piece: u32,
+        arg: u32,
+        bytes: Bytes<'_>,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        s.emit(stream, piece, arg, bytes.get(), h.mono_ns(), out)
+    }
+
+    fn timer(&self, h: &Host, s: &mut Session, out: &mut Out<'_>) -> Result<(), Fail> {
+        s.timer(h.mono_ns(), out)
+    }
+
+    fn offer(&self, _h: &Host, role: u32, out: &mut Out<'_>) -> Result<(), Fail> {
+        offer(role, out)
+    }
+}
+
+/// The offer on `role` (IF §8.7 `offer`): ALPN `h2` alone, the protocol a gRPC client negotiates over
+/// TLS; and on the dialling side the framer's own default head lines, which core adds to every call
+/// that does not carry them before authentication signs the head.
+///
+/// # Errors
+///
+/// REFUSED `R_UNSUPPORTED` for a role this transport does not serve.
+pub fn offer<W: Writer>(role: u32, out: &mut W) -> Result<(), Fail> {
+    match role {
+        t::ROLE_SERVER => out.put_text(tag::ALPN, "h2")?,
+        t::ROLE_CLIENT => {
+            out.put_text(tag::ALPN, "h2")?;
+            out.put_pair(generic::PAIR, "content-type", msg::CONTENT_TYPE.as_bytes())?;
+            out.put_pair(generic::PAIR, "te", b"trailers")?;
+        }
+        _ => return Err(Fail::unsupported()),
+    }
+    Ok(())
+}
+
+// The one `plugin!` line: this plugin's header, its stamp and its kind table. `former_names` is the
+// 1.5.5 `module:` word `grpc` (IF §12.10 item 2).
+busbar_plugin_abi::plugin!(Transport, Grpc, former_names: "grpc");
 
 #[cfg(test)]
 mod tests;

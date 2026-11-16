@@ -2,31 +2,36 @@
 [package]
 name = "busbar-transport-grpc-plugin"
 version = "1.6.0"
-publish = false            # first-party signed cdylib, shipped as a packed/signed tarball, not to crates.io
-edition = "2021"
+edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
 description = "First-party signed kind:transport plugin cdylib: the grpc transport, packaged as a droppable busbar plugin. Drop the signed tarball into plugins/."
-license = "Apache-2.0"
+
+[lib]
+# cdylib: the DROPPED-IN image (a signed tarball in `plugins/`), exporting `busbar_plugin`.
+# rlib: what `cargo test` links.
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# THE DROPPED-IN EXPORT: `export!` emits the one C symbol `busbar_plugin`, and ONLY the dropped-in cdylib may
+# export it (compiled in = dropped in, one table: a busbar build that links this crate as a row, alone or
+# beside others, must carry no symbol, or two in one binary multiply define it under `lto = "fat"`). OFF by
+# default; CI's release cdylib step turns it on for the shipped artifact.
+dropped-in = []
 
 [lints]
 workspace = true
 
-[lib]
-# cdylib: the DROPPED-IN door (a signed tarball in `plugins/`), exporting `busbar_plugin_door`.
-# rlib: what `cargo test` links, and what makes `cargo test` emit the cdylib the conformance test
-# loads (a cdylib-only package builds a trivial test harness and never produces the library).
-crate-type = ["cdylib", "rlib"]
-
 [dependencies]
-# THE LOGIC, same repo: its `door::door` is the door this image exports.
+# THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
 busbar-transport-grpc = { path = "../transport-grpc" }
-busbar-contract = { workspace = true }
+busbar-plugin-abi = { workspace = true }
 
 [dev-dependencies]
-serde_json = { workspace = true }
-# The plugin test facade (SDK-SAFE-TEST-HOST): the conformance and negative cases admit the linked
-# door and the built cdylib through the loader's real admission, and R131 runs over this repository
-# (`tests/abi_scan.rs`), with no `unsafe`. Dev-only, never in the shipped artifact.
+# The one busbar dev-dependency (rule 1b): the safe test host, FakeNeeds, the kind suites, and R131's scan
+# (`tests/abi_scan.rs`).
 busbar-plugin-test = { workspace = true }
-# The facade's host binds callers through the contract's test caller binding (dev-only `test-seal`).
-busbar-contract = { workspace = true, features = ["test-seal"] }
+
+[package.metadata.busbar.test-artifacts]
+cdylib = ["BUSBAR_PLUGIN_CDYLIB"]

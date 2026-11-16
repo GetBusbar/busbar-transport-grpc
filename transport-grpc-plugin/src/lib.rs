@@ -1,30 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The **`grpc` transport as a droppable busbar plugin**: the `cdylib` a signed tarball of the
-//! wire carries (`kind: transport`, key `grpc`).
+//! The `grpc` transport as a droppable busbar plugin: the `cdylib` a signed tarball carries (`kind: transport`,
+//! identity `busbar-transport-grpc`, former name `grpc`). It re-exports the logic crate's header and, built
+//! with the `dropped-in` feature, exports it as this image's ONE symbol, `busbar_plugin`, with
+//! `busbar_plugin_abi::export!` (whose one `#[unsafe(no_mangle)]` attribute is the only `unsafe` token a
+//! plugin crate carries, so this crate cannot `forbid(unsafe_code)`; the logic crate holds none).
 
-#![deny(unsafe_code)]
+#![deny(missing_docs)]
 
-pub use busbar_transport_grpc::{door, linked, MACRO_DOOR};
+pub use busbar_transport_grpc::PLUGIN;
 
-/// The exported door: the macro's `#[no_mangle]` symbol is the one exemption.
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-mod exported {
-    busbar_contract::export_door!(busbar_transport_grpc::door);
-}
+#[cfg(feature = "dropped-in")]
+busbar_plugin_abi::export!(busbar_transport_grpc::PLUGIN);
