@@ -384,12 +384,21 @@ pub fn reset_name(code: u32) -> Cow<'static, str> {
         )
 }
 
-/// The `grpc-status` a refusal's neutral status (`RefuseIn::status`) stands for on a call's
-/// end: the HTTP-to-status table, and `413` as `RESOURCE_EXHAUSTED`.
+/// The `grpc-status` a refusal's neutral status (`emit(E_REFUSE)`'s arg) stands for on a call's
+/// end: the HTTP-to-status table, with `413` and `429` as `RESOURCE_EXHAUSTED`.
+///
+/// A refusal is core ending the call by its own limits, so a `429` there is a budget or rate limit
+/// spent, which gRPC names `RESOURCE_EXHAUSTED`; C-TRANSPORT-REFUSE (ABI-MIN3-INTERFACE §14) pins
+/// `emit(E_REFUSE, 429, "budget")` to `grpc-status` 8. A dialled far end's bare HTTP `429` still
+/// reads `UNAVAILABLE` ([`status_of_http`]), as gRPC's HTTP mapping says.
 #[must_use]
 pub fn status_of_refusal(status: u32) -> u16 {
     match status {
-        s if s == u32::from(http::StatusCode::PAYLOAD_TOO_LARGE.as_u16()) => RESOURCE_EXHAUSTED,
+        s if s == u32::from(http::StatusCode::PAYLOAD_TOO_LARGE.as_u16())
+            || s == u32::from(http::StatusCode::TOO_MANY_REQUESTS.as_u16()) =>
+        {
+            RESOURCE_EXHAUSTED
+        }
         s => u16::try_from(s).map_or(UNKNOWN, status_of_http),
     }
 }
