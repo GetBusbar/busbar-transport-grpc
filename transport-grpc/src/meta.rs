@@ -1,170 +1,150 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! What this transport declares about itself: its key, the settings it reads, its status classes
-//! and the transport kind's tail its door states.
+//! What this transport declares about itself: its key, the settings it reads and the JSON Schema it
+//! publishes for them (`settings.schema.json`, D_SCHEMA).
+//!
+//! The plugin has no data and no older settings shape: no 1.5.5 config can hold a `transport`
+//! instance (IF §8.7), so `open`'s migration (IF §7.2, round 31) is one marker read that always says
+//! "current": a key this parser does not know is an unknown setting, never a newer one to convert.
 
-use busbar_contract::abi::mechanism::call::AbiStr;
-use busbar_contract::abi::sdk::transport::{setting_decls, SettingRow, DEFAULT_BODY_MAX};
-use busbar_contract::abi::transport::{
-    FaultRow, SettingDecl, StatusRow, TransportTail, FACT_ACCEPTS, FACT_DIALS, FAULT_CALLER,
-    FAULT_HARD, FAULT_NONE, FAULT_TRANSIENT, FRAME_PIECE_SIZE, FRAMING_STREAM, ROLE_FRAMER,
-    SETTING_COUNT, STATUS_CALLER_FAULT, STATUS_FAR_END_FAULT, STATUS_OTHER, STATUS_SUCCESS,
-};
-use busbar_contract::transport::registry::DEFAULT_REQUEST_TIMEOUT_SECS;
+use std::time::Duration;
 
-/// This transport's key: the scheme it claims.
+use busbar_plugin_abi::fail::{refused::R_CONFIG, Fail};
+use serde::Deserialize;
+use sonic_rs::RawNumber;
+
+use crate::engine::{H2Windows, Posture};
+use crate::msg;
+
+/// This transport's key: the protocol it serves.
 pub const KEY: &str = "grpc";
-
-/// Whether its claim carries sessions: a connection multiplexes calls, each its own stream and
-/// session (the claim row's `session`).
-pub(crate) const SESSION: bool = true;
 
 /// The settings this transport reads.
 pub mod setting {
-    /// A dialled call's deadline when the host states none, in seconds.
+    /// A dialled call's deadline when core states none, in seconds.
     pub const REQUEST_TIMEOUT_SECS: &str = "limits.upstream_request_timeout_secs";
     /// The largest message carried, in bytes.
     pub const BODY_MAX_BYTES: &str = "limits.request_body_max_bytes";
 }
 
-/// What `grpc` composes over: NOTHING. No transport names another. The connector builds every
-/// connection as carrier -> [TLS] -> framer, and it picks the carrier from the target's scheme.
-pub(crate) const COMPOSES_OVER: &[AbiStr] = &[];
+/// A dialled call's deadline when core states none, in seconds: core's own default for an upstream
+/// request, restated in this transport's schema.
+pub(crate) const DEFAULT_TIMEOUT_SECS: u64 = 300;
 
-/// `grpc-status` by class, as the canonical HTTP mapping of each code reads it: a `4xx` code is
-/// the caller's fault, a `5xx` the far end's.
-pub(crate) const STATUS_ROWS: &[StatusRow] = &[
-    row(0, 0, STATUS_SUCCESS),
-    row(1, 1, STATUS_CALLER_FAULT),
-    row(2, 2, STATUS_FAR_END_FAULT),
-    row(3, 3, STATUS_CALLER_FAULT),
-    row(4, 4, STATUS_FAR_END_FAULT),
-    row(5, 11, STATUS_CALLER_FAULT),
-    row(12, 15, STATUS_FAR_END_FAULT),
-    row(16, 16, STATUS_CALLER_FAULT),
-];
+/// The largest message payload by default: 32 MiB.
+pub(crate) const DEFAULT_BODY_MAX: u64 = 33_554_432;
 
-const fn row(lo: u32, hi: u32, class: u8) -> StatusRow {
-    StatusRow {
-        claim: 0,
-        lo,
-        hi,
-        class: class as u32,
-    }
-}
+/// The published settings schema, declared in `describe`.
+pub(crate) const SETTINGS_SCHEMA: &str = include_str!("../settings.schema.json");
 
-pub(crate) fn class_of(code: u16) -> u8 {
-    STATUS_ROWS
-        .iter()
-        .find(|r| (r.lo..=r.hi).contains(&u32::from(code)))
-        .map_or(STATUS_OTHER, |r| r.class as u8)
-}
+/// HTTP/2 keep-alive on a dialled connection: a PING this often (fixed here, not an operator
+/// setting), so a far end gone silent is found while a call waits on it. No more often than gRPC
+/// servers' default ping enforcement permits (gRFC A8: a minimum of 5 minutes, then GOAWAY
+/// `too_many_pings` after two strikes), so a long idle call is not torn down for its own pings.
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(300);
 
-/// What each `grpc-status` means to the BREAKER: the fault table, beside the status table and
-/// never folded into it (the status class is the fee decision's leg, and the two disagree where the
-/// money and the destination's health do).
-pub(crate) const FAULT_ROWS: &[FaultRow] = &[
-    fault_row(0, FAULT_CALLER),
-    fault_row(1, FAULT_CALLER),
-    fault_row(2, FAULT_TRANSIENT),
-    fault_row(3, FAULT_CALLER),
-    fault_row(4, FAULT_TRANSIENT),
-    fault_row(5, FAULT_CALLER),
-    fault_row(6, FAULT_CALLER),
-    fault_row(7, FAULT_HARD),
-    fault_row(8, FAULT_TRANSIENT),
-    fault_row(9, FAULT_CALLER),
-    fault_row(10, FAULT_TRANSIENT),
-    fault_row(11, FAULT_CALLER),
-    fault_row(12, FAULT_CALLER),
-    fault_row(13, FAULT_TRANSIENT),
-    fault_row(14, FAULT_TRANSIENT),
-    fault_row(15, FAULT_TRANSIENT),
-    fault_row(16, FAULT_HARD),
-];
+/// How long a keep-alive PING may go unanswered before the dialled connection is failed.
+const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
-const fn fault_row(code: u32, fault: u8) -> FaultRow {
-    FaultRow {
-        claim: 0,
-        lo: code,
-        hi: code,
-        fault: fault as u32,
-    }
-}
-
-/// The breaker's reading of `code`, from the fault table (`FAULT_NONE` off it).
-pub(crate) fn fault_of(code: u16) -> u8 {
-    FAULT_ROWS
-        .iter()
-        .find(|r| (r.lo..=r.hi).contains(&u32::from(code)))
-        .map_or(FAULT_NONE, |r| r.fault as u8)
-}
-
-/// How the breaker reads a BARE HTTP ANSWER (a far end, or a proxy or auth wall in front of it,
-/// answering a call with an HTTP status and no `grpc-status`), by that HTTP status: 401/403 hard
-/// (`Auth` -> `HardDown`); 429 rate-limited; 408 and every 5xx transient; every other status the
-/// caller's.
-const HTTP_FAULTS: &[(u16, u16, u8)] = &[
-    (401, 401, FAULT_HARD),
-    (403, 403, FAULT_HARD),
-    (408, 408, FAULT_TRANSIENT),
-    (429, 429, busbar_contract::abi::transport::FAULT_RATE_LIMIT),
-    (500, 599, FAULT_TRANSIENT),
-];
-
-/// The breaker's reading of a bare HTTP answer's `status` ([`HTTP_FAULTS`]; off the table, the
-/// caller's).
-pub(crate) fn fault_of_http(status: u16) -> u8 {
-    HTTP_FAULTS
-        .iter()
-        .find(|(lo, hi, _)| (*lo..=*hi).contains(&status))
-        .map_or(FAULT_CALLER, |(_, _, f)| *f)
-}
-
-/// The request timeout's declared default, as the decimal text a setting declaration states it in.
-pub(crate) const DEFAULT_TIMEOUT: &str = "300";
-
-/// `text` read as a decimal count (digits alone, as the declared defaults are).
-pub(crate) const fn decimal(text: &str) -> u64 {
-    let b = text.as_bytes();
-    let mut n = 0;
-    let mut i = 0;
-    while i < b.len() {
-        n = n * 10 + (b[i] - b'0') as u64;
-        i += 1;
-    }
-    n
-}
-
-const _: () = assert!(decimal(DEFAULT_TIMEOUT) == DEFAULT_REQUEST_TIMEOUT_SECS);
-
-pub(crate) const SETTING_ROWS: [SettingRow; 2] = [
-    SettingRow {
-        path: setting::REQUEST_TIMEOUT_SECS,
-        kind: SETTING_COUNT,
-        default: DEFAULT_TIMEOUT,
-    },
-    SettingRow {
-        path: setting::BODY_MAX_BYTES,
-        kind: SETTING_COUNT,
-        default: DEFAULT_BODY_MAX,
-    },
-];
-
-pub(crate) const SETTINGS: &[SettingDecl] = &setting_decls(&SETTING_ROWS);
-
-pub(crate) const TAIL: TransportTail = {
-    let mut t = TransportTail::EMPTY
-        .with_composes_over(COMPOSES_OVER)
-        .with_claim_rows(crate::claims::CLAIMS)
-        .with_status_rows(STATUS_ROWS)
-        .with_settings(SETTINGS)
-        .with_fault_rows(FAULT_ROWS);
-    t.role = ROLE_FRAMER;
-    t.framing = FRAMING_STREAM;
-    t.frame_piece_size = FRAME_PIECE_SIZE;
-
-    t.facts = FACT_ACCEPTS | FACT_DIALS;
-    t
+/// HTTP/2 static flow-control windows, both sides (fixed here, not an operator setting): 1 MiB per
+/// stream, 4 MiB per connection. Static, so no BDP PING is sent and a stalled reader buffers at most
+/// these (the adaptive window could grow to 16 MiB); one constant, so dial and accept cannot drift.
+pub(crate) const H2_WINDOWS: H2Windows = H2Windows {
+    stream: 1 << 20,
+    conn: 4 << 20,
 };
+
+/// The document in the one shape this plugin accepts. A key that is present but of the wrong type
+/// (`null` included) is refused; absent is `None`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Bag {
+    #[serde(
+        default,
+        rename = "limits.upstream_request_timeout_secs",
+        deserialize_with = "present"
+    )]
+    request_timeout: Option<RawNumber>,
+    #[serde(
+        default,
+        rename = "limits.request_body_max_bytes",
+        deserialize_with = "present"
+    )]
+    body_max: Option<RawNumber>,
+}
+
+/// `Some` for any value the field's type accepts, so that `null` is the type's refusal and not
+/// "absent".
+fn present<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
+}
+
+fn refuse(text: String) -> Fail {
+    Fail::refused_because(R_CONFIG, text)
+}
+
+/// A count above zero, as an unsigned integer token, in the words that name its key.
+fn count(key: &str, unit: &str, raw: Option<RawNumber>, default: u64) -> Result<u64, Fail> {
+    match raw {
+        None => Ok(default),
+        Some(raw) => raw
+            .as_str()
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| {
+                refuse(msg::words(format_args!(
+                    "settings: {key} must be a count of {unit} above 0"
+                )))
+            }),
+    }
+}
+
+/// The settings blob's bytes, read (empty or blank bytes mean `{}`) and validated.
+///
+/// # Errors
+///
+/// REFUSED `R_CONFIG` naming the first thing wrong.
+pub(crate) fn read_settings(bytes: &[u8]) -> Result<Posture, Fail> {
+    let bytes: &[u8] = if bytes.iter().all(u8::is_ascii_whitespace) {
+        b"{}"
+    } else {
+        bytes
+    };
+    if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(refuse(
+            "settings: the document must be an object".to_owned(),
+        ));
+    }
+    let bag: Bag = sonic_rs::from_slice(bytes).map_err(|e| {
+        refuse(msg::words(format_args!(
+            "settings: {e} (keys: {}, {})",
+            setting::REQUEST_TIMEOUT_SECS,
+            setting::BODY_MAX_BYTES
+        )))
+    })?;
+    let secs = count(
+        setting::REQUEST_TIMEOUT_SECS,
+        "seconds",
+        bag.request_timeout,
+        DEFAULT_TIMEOUT_SECS,
+    )?;
+    let max = count(
+        setting::BODY_MAX_BYTES,
+        "bytes",
+        bag.body_max,
+        DEFAULT_BODY_MAX,
+    )?;
+    Ok(Posture {
+        keep_alive_interval: Some(KEEP_ALIVE_INTERVAL),
+        keep_alive_timeout: KEEP_ALIVE_TIMEOUT,
+        windows: H2_WINDOWS,
+        timeout: Duration::from_secs(secs),
+        max_message_bytes: usize::try_from(max).unwrap_or(usize::MAX),
+    })
+}
