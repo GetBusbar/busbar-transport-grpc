@@ -1,8 +1,8 @@
-# RENDERED by `busbar-release plugin heal` from example-private/busbar-release template/ and busbar's
-# `fleet/deps.toml` at 767e236d8b98e04805366b11dac31446d7723dba; a hand edit is overwritten by the next sync. CI runs
-# `cargo deny check` on it (busbar's plugin-ci.yml at the pin). The license allowlist is busbar's own;
-# reviewed git sources are the pinned core, declared transport test dependencies and explicit
-# dependency-policy exceptions listed below.
+# RENDERED by `busbar-release plugin heal`, in part: only the block between the BEGIN and END RENDERED
+# markers in [sources] allow-git. That block is core (GetBusbar/busbar) and the fork of each
+# [patch.crates-io] row heal renders into Cargo.toml, as core's root deny.toml allows them at the
+# `.busbar-ref` revision; heal rewrites it on repin, so a hand edit inside it is overwritten. Everything
+# else in this file is this repository's own; CI runs `cargo deny check` on it.
 [graph]
 all-features = false
 
@@ -54,7 +54,7 @@ deny = [
     # THE ONE LOAD CHOKEPOINT (LINT-RULES LR-123, ABI-DECISION §3.1; mirrors busbar deny.toml): a
     # dynamic library is loaded only by busbar-plugin-loader's stage, so libloading enters a plugin's
     # graph only through the loader, and no other dlopen crate at all. Plugins never dlopen.
-    { crate = "libloading", wrappers = ["busbar-plugin-loader"], reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
+    { crate = "libloading", wrappers = ["busbar-ffi", "busbar-plugin-loader"], reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
     { crate = "dlopen", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
     { crate = "dlopen2", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
     { crate = "sharedlib", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
@@ -237,17 +237,27 @@ skip = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = ["https://github.com/GetBusbar/busbar",
+allow-git = [
+    # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar c2533b0df330e761dfb752d743282644b994e379 deny.toml: core and the fork of each [patch.crates-io] row heal renders into Cargo.toml; a hand edit inside is overwritten
+    "https://github.com/GetBusbar/busbar",
     "https://github.com/MattJackson/aws-lc-sys",
+    # Authorized release-line fixes; exact revisions remain in root/dist manifests and locks.
+    # h2 d6146a5c425e55653cdfebc5660e52d87430c588 (upstream hyperium/h2#996).
+    "https://github.com/MattJackson/h2",
     "https://github.com/MattJackson/jobserver-rs",
     "https://github.com/MattJackson/dunce",
     "https://github.com/MattJackson/fs_extra",
-    # MattJackson/h2@d6146a5c42: busbar's root [patch.crates-io] at 1ef1d27e6a builds h2 from this fork at the same revision
-    "https://github.com/MattJackson/h2",
-    # MattJackson/serde-saphyr and MattJackson/granit-parser: busbar's root [patch.crates-io] at 1ef1d27e6a builds busbar_contract::yaml against these forks
+    # YAML: busbar's opt-in serde_yaml-compatibility patches, offered upstream; exact revisions in
+    # the root/dist [patch.crates-io] rows and locks.
     "https://github.com/MattJackson/serde-saphyr",
     "https://github.com/MattJackson/granit-parser",
-    # MattJackson/olpc-cjson: canonical JSON with serde_json optional, per busbar's root [patch.crates-io] at 1ef1d27e6a
+    # JSON (SERDE-NUMBERS r17, SERDE-JSON-EXIT): exact numbers through foreign deserializers, and the
+    # canonical-JSON formatter with serde_json optional; offered upstream. Exact revisions in the
+    # root/dist [patch.crates-io] rows and locks.
     "https://github.com/MattJackson/sonic-rs",
     "https://github.com/MattJackson/olpc-cjson",
+    # END RENDERED by `busbar-release plugin heal`
+    # The forge copy of core: Cargo.toml's [patch] row pins busbar-crypto-backend to .busbar-ref there
+    # (cargo refuses a [patch] that names the URL it patches, so this row cannot be spelled github.com).
+    "https://github.com/GetBusbar/busbar.git",
 ]
