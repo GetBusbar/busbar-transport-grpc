@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# RENDERED by `busbar-release plugin heal busbar-transport-grpc` from example-private/busbar-release template/ and
-# GetBusbar/busbar's dependency policy; a hand edit is overwritten by the next sync.
+# RENDERED by `busbar-release plugin heal`, in part: only the block between the BEGIN and END RENDERED
+# markers in [patch.crates-io]. That block is core's root [patch.crates-io] (GetBusbar/busbar Cargo.toml
+# at the `.busbar-ref` revision), the rows this Cargo.lock reaches; heal rewrites it on repin, so a hand
+# edit inside it is overwritten. Everything else in this file is this repository's own.
 #
 # One repo per plugin, every repo a twin: this workspace is exactly two crates, the logic (the rlib a
 # busbar build links) and the thin cdylib that packages it as a droppable `kind: transport` plugin
@@ -57,8 +59,8 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar.git", rev = "dc4c950e6912090ab820d3fe4a78bbfc54e70c8d" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar.git", rev = "dc4c950e6912090ab820d3fe4a78bbfc54e70c8d" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "dc4c950e6912090ab820d3fe4a78bbfc54e70c8d" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "dc4c950e6912090ab820d3fe4a78bbfc54e70c8d" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -162,6 +164,7 @@ ulid = "1"
 # busbar fleet/deps.toml [git-sources], at 767e236d8b98e04805366b11dac31446d7723dba: the crates.io crates this repo
 # takes from reviewed forks, each at a pinned commit (the row's reason is reviewed there).
 [patch.crates-io]
+# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar c2533b0df330e761dfb752d743282644b994e379 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
 # Dependency patches are effective only at the consuming workspace root.
 aws-lc-sys = { git = "https://github.com/MattJackson/aws-lc-sys", rev = "3469edb189e0cc2fab40e88f551713a828a5d867" }
 jobserver = { git = "https://github.com/MattJackson/jobserver-rs", rev = "fbe3efc1acc11add04854cc093f97876e439e129" }
@@ -177,9 +180,9 @@ granit-parser = { git = "https://github.com/MattJackson/granit-parser", rev = "d
 # (serde buffering, YAML) and an authenticated Value hand-off, offered upstream (cloudwego/sonic-rs).
 sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "10b80cdcbfb07c0edc6535df28f7b248dc4f5223" }
 # Canonical JSON: olpc-cjson 0.1.4 with serde_json optional and a sonic-rs Formatter, offered upstream
-# (awslabs/tough). Default features keep today's serde_json formatter until release_trust moves over.
+# (awslabs/tough). busbar's workspace row turns its default (serde_json) off and takes the sonic-rs formatter.
 olpc-cjson = { git = "https://github.com/MattJackson/olpc-cjson", rev = "0a96a65b1122a2bbb93fd36cae3b36dd2b045c7e" }
-
+# END RENDERED by `busbar-release plugin heal`
 # The one crypto backend: busbar-crypto names it by the GitHub URL; point it at the pinned core's tree.
 [patch.'https://github.com/GetBusbar/busbar']
 busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "dc4c950e6912090ab820d3fe4a78bbfc54e70c8d" }
