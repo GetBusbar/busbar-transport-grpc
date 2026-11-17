@@ -133,11 +133,6 @@ impl Chan {
         }
     }
 
-    /// Whether the body was ended (it may still hold frames).
-    pub(crate) fn ended(&self) -> bool {
-        self.state().ended
-    }
-
     /// The body was let go of before its end (see [`State::gone`]).
     pub(crate) fn gone(&self) -> bool {
         self.state().gone
