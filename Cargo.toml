@@ -59,8 +59,8 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "dc4c950e6912090ab820d3fe4a78bbfc54e70c8d" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "dc4c950e6912090ab820d3fe4a78bbfc54e70c8d" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "d3c17a5c5215bdefc909a3a211a0b72f96704e93" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "d3c17a5c5215bdefc909a3a211a0b72f96704e93" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -185,4 +185,4 @@ olpc-cjson = { git = "https://github.com/MattJackson/olpc-cjson", rev = "0a96a65
 # END RENDERED by `busbar-release plugin heal`
 # The one crypto backend: busbar-crypto names it by the GitHub URL; point it at the pinned core's tree.
 [patch.'https://github.com/GetBusbar/busbar']
-busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "dc4c950e6912090ab820d3fe4a78bbfc54e70c8d" }
+busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "d3c17a5c5215bdefc909a3a211a0b72f96704e93", version = "=1.6.0" }
