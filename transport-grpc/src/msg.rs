@@ -185,7 +185,7 @@ impl FrameCheck {
                 self.prefix[3],
                 self.prefix[4],
             ]) as usize;
-            let bad = bad.or_else(|| (n > self.max).then(|| Bad::TooLarge(n, self.max)));
+            let bad = bad.or_else(|| (n > self.max).then_some(Bad::TooLarge(n, self.max)));
             if let Some(bad) = bad {
                 self.failed = Some(bad.clone());
                 return Err(bad);
