@@ -21,7 +21,7 @@ use std::time::Duration;
 use busbar_plugin_abi::fail::{failed, refused, Fail};
 use busbar_plugin_abi::memio::{MemExec, MemIo, MemTimer, Ran};
 use busbar_plugin_abi::records::{
-    tag as generic, Full, Nested, Pod, Records, Reply, U32Rec, U64Rec, Writer,
+    tag as generic, Full, Nested, Pod, Records, Reply, U32Rec, U32s, U64Rec, Writer,
 };
 use busbar_plugin_abi::transport::{
     self as t, tag, CloseRec, StreamBody, StreamFlow, StreamHead, StreamReset, CLOSE_GRACEFUL,
@@ -420,6 +420,27 @@ impl<W: Writer> Writer for NoWake<'_, W> {
             return Ok(());
         }
         self.0.put(tag, body)
+    }
+    fn put_parts(&mut self, tag: u16, parts: &[&[u8]]) -> Result<(), Full> {
+        if tag == t::tag::WAKE_AT {
+            return Ok(());
+        }
+        self.0.put_parts(tag, parts)
+    }
+    fn put_pod_nested<T: Pod>(
+        &mut self,
+        tag: u16,
+        prefix: &T,
+        fill: impl FnOnce(&mut Nested<'_>) -> Result<(), Full>,
+    ) -> Result<(), Full> {
+        self.0.put_pod_nested(tag, prefix, fill)
+    }
+    fn put_u32s(
+        &mut self,
+        tag: u16,
+        fill: impl FnOnce(&mut U32s<'_>) -> Result<(), Full>,
+    ) -> Result<(), Full> {
+        self.0.put_u32s(tag, fill)
     }
     fn put_pod<T: Pod>(&mut self, tag: u16, v: &T) -> Result<(), Full> {
         self.0.put_pod(tag, v)
