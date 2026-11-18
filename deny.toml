@@ -238,12 +238,17 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
-    # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar c2533b0df330e761dfb752d743282644b994e379 deny.toml: core and the fork of each [patch.crates-io] row heal renders into Cargo.toml; a hand edit inside is overwritten
-    "https://github.com/GetBusbar/busbar",
+    # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 0f85eef946795eca9cb7a9482bfda9a5a97e2fde deny.toml: core and the fork of each [patch.crates-io] row heal renders into Cargo.toml; a hand edit inside is overwritten
+    "https://github.com/GetBusbar/busbar.git",
     "https://github.com/MattJackson/aws-lc-sys",
     # Authorized release-line fixes; exact revisions remain in root/dist manifests and locks.
-    # h2 d6146a5c425e55653cdfebc5660e52d87430c588 (upstream hyperium/h2#996).
+    # h2 retains upstream sensitive-field fixes plus adopted native serializer provenance.
     "https://github.com/MattJackson/h2",
+    # Adopted HTTP-PROJECTION-PRODUCER r2 and native serializer cohort; exact revs in locks.
+    "https://github.com/MattJackson/http",
+    "https://github.com/MattJackson/hyper",
+    # Adopted TLS output/ticket storage r2; immutable revision in consuming locks.
+    "https://github.com/MattJackson/rustls",
     "https://github.com/MattJackson/jobserver-rs",
     "https://github.com/MattJackson/dunce",
     "https://github.com/MattJackson/fs_extra",
@@ -257,7 +262,4 @@ allow-git = [
     "https://github.com/MattJackson/sonic-rs",
     "https://github.com/MattJackson/olpc-cjson",
     # END RENDERED by `busbar-release plugin heal`
-    # The forge copy of core: Cargo.toml's [patch] row pins busbar-crypto-backend to .busbar-ref there
-    # (cargo refuses a [patch] that names the URL it patches, so this row cannot be spelled github.com).
-    "https://github.com/GetBusbar/busbar.git",
 ]
