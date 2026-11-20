@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # RENDERED by `busbar-release plugin heal`, in part: only the block between the BEGIN and END RENDERED
-# markers in [patch.crates-io]. That block is core's root [patch.crates-io] (GetBusbar/busbar Cargo.toml
-# at the `.busbar-ref` revision), the rows this Cargo.lock reaches; heal rewrites it on repin, so a hand
-# edit inside it is overwritten. Everything else in this file is this repository's own.
+# markers in [patch.crates-io], and core's git URL. That block is core's root [patch.crates-io]
+# (GetBusbar/busbar Cargo.toml at the `.busbar-ref` revision), the rows this Cargo.lock reaches; core's
+# crates are named https://github.com/GetBusbar/busbar (CI fetches it from the forge). Heal rewrites both
+# on repin, so a hand edit is overwritten. Everything else in this file is this repository's own.
 #
 # One repo per plugin, every repo a twin: this workspace is exactly two crates, the logic (the rlib a
 # busbar build links) and the thin cdylib that packages it as a droppable `kind: transport` plugin
@@ -59,8 +60,8 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar.git", rev = "cbe45d3293d681fcfd34ccd950cdc97d9b46427f" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar.git", rev = "cbe45d3293d681fcfd34ccd950cdc97d9b46427f" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "02ccafbfa09d8624f382574798868a8d6e7e27fd" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "02ccafbfa09d8624f382574798868a8d6e7e27fd" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -164,23 +165,22 @@ ulid = "1"
 # busbar fleet/deps.toml [git-sources], at 767e236d8b98e04805366b11dac31446d7723dba: the crates.io crates this repo
 # takes from reviewed forks, each at a pinned commit (the row's reason is reviewed there).
 [patch.crates-io]
-# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 0f85eef946795eca9cb7a9482bfda9a5a97e2fde Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
+# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar c7d7883cd987e0611ae46d14ce8242a9f06325e0 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
 # Adopted funded TLS output/ticket storage and actual wire provenance.
 rustls = { git = "https://github.com/MattJackson/rustls", rev = "02181ad51e81f9cb33a0648117b03039274716a3" }
 # Dependency patches are effective only at the consuming workspace root.
 aws-lc-sys = { git = "https://github.com/MattJackson/aws-lc-sys", rev = "3469edb189e0cc2fab40e88f551713a828a5d867" }
 jobserver = { git = "https://github.com/MattJackson/jobserver-rs", rev = "fbe3efc1acc11add04854cc093f97876e439e129" }
 dunce = { git = "https://github.com/MattJackson/dunce", rev = "bb4757b8dffd9bdc619ce1fda1a147bd53e7b29d" }
-fs_extra = { git = "https://github.com/MattJackson/fs_extra", rev = "70f47864db8ae763979f47cde6785449cd790dad" }
 # Native HTTP allocation projection and serializer provenance (adopted transport cohort).
-http = { git = "https://github.com/MattJackson/http", rev = "904f4519b5f27a0424b121a4828640c741efcd95" }
-h2 = { git = "https://github.com/MattJackson/h2", rev = "6bdbf046878247aebe9138f37f32d2665b54bdd9" }
-hyper = { git = "https://github.com/MattJackson/hyper", rev = "c140435f43477ca3ffbdb2078a5994e9dfb11969" }
+http = { git = "https://github.com/MattJackson/http", rev = "7e71322105371bae475f8e68d86324e73f4a11c9" }
+h2 = { git = "https://github.com/MattJackson/h2", rev = "345627cc8d7616135be7662cb02dbe020053a0cb" }
+hyper = { git = "https://github.com/MattJackson/hyper", rev = "9847bcc20dd22134cbc288d783ed4844b57a2078" }
 # YAML: serde-saphyr and granit-parser carry busbar's opt-in serde_yaml-compatibility options
 # (null_scalars_as_text, lowercase_radix_prefixes_only, bom_inside_document_as_content), offered
-# upstream; forks of the exact published versions plus those commits.
-serde-saphyr = { git = "https://github.com/MattJackson/serde-saphyr", rev = "a94d2da01a448d348b5d14945e29192e511b8452" }
-granit-parser = { git = "https://github.com/MattJackson/granit-parser", rev = "d31e9292a0be49de7d3a85ee07555bb9d0afce20" }
+# upstream; forks of the exact published versions (2.2.0) plus those commits.
+serde-saphyr = { git = "https://github.com/MattJackson/serde-saphyr", rev = "34461cdf00e17aea91654dc744aa6ae585458411" }
+granit-parser = { git = "https://github.com/MattJackson/granit-parser", rev = "6597ae7f5622872c6e242af590342de05300d601" }
 # JSON (SERDE-NUMBERS r17 P0-P3): sonic-rs 0.5.11 plus exact numbers through foreign deserializers
 # (serde buffering, YAML) and an authenticated Value hand-off, offered upstream (cloudwego/sonic-rs).
 sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "1241c129cef83686109f820825206f56ff470f67" }
@@ -190,4 +190,4 @@ olpc-cjson = { git = "https://github.com/MattJackson/olpc-cjson", rev = "0a96a65
 # END RENDERED by `busbar-release plugin heal`
 # The one crypto backend: busbar-crypto names it by the GitHub URL; point it at the pinned core's tree.
 [patch.'https://github.com/GetBusbar/busbar']
-busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "cbe45d3293d681fcfd34ccd950cdc97d9b46427f", version = "=1.6.0" }
+busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "02ccafbfa09d8624f382574798868a8d6e7e27fd", version = "=1.6.0" }

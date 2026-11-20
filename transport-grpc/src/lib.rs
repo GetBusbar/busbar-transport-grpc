@@ -22,7 +22,7 @@ use busbar_plugin_abi::transport::{
     self as t, tag, ConnInfo, FB_CLIENT, FB_SERVER, M_BEGIN, M_EMIT, M_INGEST, M_OFFER, M_TIMER,
     ROLE_CLIENT, ROLE_SERVER,
 };
-use busbar_plugin_abi::types::Bytes;
+use busbar_plugin_abi::types::{Bytes, Slice};
 use busbar_plugin_abi::Transport;
 
 pub use engine::{H2Windows, Origin, Posture, Role, Session};
@@ -103,12 +103,19 @@ impl Transport for Grpc {
         h: &Host,
         s: &mut Session,
         stream: u64,
-        piece: u32,
+        pieces: u32,
         arg: u32,
-        bytes: Bytes<'_>,
+        _credit: u64,
+        parts: Slice<'_, Bytes<'_>>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        s.emit(stream, piece, arg, bytes.get(), h.mono_ns(), out)
+        // At most four entries: one per piece of a set (E_END's is empty). Borrowed, on the stack.
+        let mut lent: [&[u8]; 4] = [&[]; 4];
+        let n = parts.get().len().min(lent.len());
+        for (slot, part) in lent.iter_mut().zip(parts.get()) {
+            *slot = part.get();
+        }
+        s.emit(stream, pieces, arg, &lent[..n], h.mono_ns(), out)
     }
 
     fn timer(&self, h: &Host, s: &mut Session, out: &mut Out<'_>) -> Result<(), Fail> {
