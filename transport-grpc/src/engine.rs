@@ -19,13 +19,12 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::memio::{MemExec, MemIo, MemTimer, Ran};
-use busbar_plugin_abi::records::{
-    tag as generic, Full, Nested, Pod, Records, Reply, U32Rec, U32s, U64Rec, Writer,
-};
+use busbar_plugin_abi::memio::{Ended, MemExec, MemIo, MemLabels, MemTimer, Output, Ran};
+use busbar_plugin_abi::records::{tag as generic, Full, Records, Reply, U32Rec, U64Rec, Writer};
 use busbar_plugin_abi::transport::{
-    self as t, tag, CloseRec, StreamBody, StreamFlow, StreamHead, StreamReset, CLOSE_GRACEFUL,
-    E_BODY, E_CLOSE, E_END, E_HEAD, E_REFUSE, E_RESET, E_TRAILERS, RESET_STALLED, SH_END_STREAM,
+    tag, CloseRec, SessionRec, StreamBody, StreamFlow, StreamHead, StreamReset, WakeAt,
+    CLOSE_GRACEFUL, E_BODY, E_CLOSE, E_END, E_HEAD, E_REFUSE, E_RESET, E_TOGETHER, E_TRAILERS,
+    RESET_STALLED, SH_END_STREAM,
 };
 use bytes::{Buf, Bytes};
 use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode};
@@ -145,6 +144,8 @@ struct Srv {
     frames: FrameCheck,
     /// The task watching this call's deadline, woken when the call is gone.
     watch: Option<Waker>,
+    /// The trailers core stated, kept until its E_END.
+    trailers: Option<HeaderMap>,
 }
 
 impl Srv {
@@ -207,6 +208,9 @@ struct Inner {
     /// Core ended the dialled connection: no call starts.
     closing: bool,
     finished: Option<Finish>,
+    /// The output state of every call (transport 2.0): which stream each labelled run leaves under, and
+    /// every end mark. hyper labels by wire stream; this framer numbers its calls itself on both sides.
+    out: Output,
 }
 
 impl Inner {
@@ -281,6 +285,9 @@ impl Inner {
     /// End dialled call `id` failed, as a trailers-only answer carrying gRPC `code` and `why`: its head
     /// first when none was delivered. The request body is reset.
     fn fail_dialled(&mut self, id: u64, head_sent: bool, code: u16, why: &str) {
+        // A call whose request never got a stream on the wire ends failed here; one that did ends with
+        // the RST_STREAM hyper writes for it, or with the session.
+        self.out.unsent(id);
         let Some(call) = self.clients.remove(&id) else {
             return;
         };
@@ -305,7 +312,10 @@ pub(crate) struct Shared {
 impl Shared {
     fn new() -> Self {
         Self {
-            inner: Mutex::new(Inner::default()),
+            inner: Mutex::new(Inner {
+                out: Output::translating(),
+                ..Inner::default()
+            }),
         }
     }
 
@@ -411,64 +421,45 @@ async fn within<T>(sleep: &mut Pin<Box<dyn Sleep>>, fut: impl Future<Output = T>
     .await
 }
 
-/// `Writer` over `W` that drops WAKE_AT: the answer to E_CLOSE is WRITE* then CLOSE and nothing else.
-struct NoWake<'a, W>(&'a mut W);
+/// The label sink hyper writes into: the connection's labels, and which call each wire stream is.
+struct Sink {
+    shared: Arc<Shared>,
+    labels: MemLabels,
+}
 
-impl<W: Writer> Writer for NoWake<'_, W> {
-    fn put(&mut self, tag: u16, body: &[u8]) -> Result<(), Full> {
-        if tag == t::tag::WAKE_AT {
-            return Ok(());
-        }
-        self.0.put(tag, body)
+impl std::fmt::Debug for Sink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GrpcLabels")
     }
-    fn put_parts(&mut self, tag: u16, parts: &[&[u8]]) -> Result<(), Full> {
-        if tag == t::tag::WAKE_AT {
-            return Ok(());
-        }
-        self.0.put_parts(tag, parts)
+}
+
+impl hyper::serialization::Labels for Sink {
+    /// HTTP/1 only: this framer speaks HTTP/2 alone.
+    fn message(&self) -> u64 {
+        0
     }
-    fn put_pod_nested<T: Pod>(
-        &mut self,
-        tag: u16,
-        prefix: &T,
-        fill: impl FnOnce(&mut Nested<'_>) -> Result<(), Full>,
-    ) -> Result<(), Full> {
-        self.0.put_pod_nested(tag, prefix, fill)
+
+    /// A dial: the oldest call handed to hyper got wire stream `wire`, or none at all.
+    fn request(&self, wire: Option<u32>) {
+        self.shared.lock().out.assigned(wire);
     }
-    fn put_u32s(
-        &mut self,
-        tag: u16,
-        fill: impl FnOnce(&mut U32s<'_>) -> Result<(), Full>,
-    ) -> Result<(), Full> {
-        self.0.put_u32s(tag, fill)
+
+    fn span(&self, stream: u64, payload: bool, len: usize) {
+        self.labels.span(stream, payload, len);
     }
-    fn put_pod<T: Pod>(&mut self, tag: u16, v: &T) -> Result<(), Full> {
-        self.0.put_pod(tag, v)
+
+    fn sealed(&self, stream: u64, slot: u32, offset: u32, len: u32) {
+        self.labels.sealed(stream, slot, offset, len);
     }
-    fn put_pod_tail<T: Pod>(&mut self, tag: u16, v: &T, tail: &[u8]) -> Result<(), Full> {
-        self.0.put_pod_tail(tag, v, tail)
-    }
-    fn put_text(&mut self, tag: u16, s: &str) -> Result<(), Full> {
-        self.0.put_text(tag, s)
-    }
-    fn put_pair(&mut self, tag: u16, name: &str, value: &[u8]) -> Result<(), Full> {
-        self.0.put_pair(tag, name, value)
-    }
-    fn put_fact(&mut self, key: u32, value: u64) -> Result<(), Full> {
-        self.0.put_fact(key, value)
-    }
-    fn put_fact_text(&mut self, key: u32, value: &str) -> Result<(), Full> {
-        self.0.put_fact_text(key, value)
-    }
-    fn put_metric(&mut self, id: u32, op: u32, value: f64, labels: &[&str]) -> Result<(), Full> {
-        self.0.put_metric(id, op, value, labels)
-    }
-    fn put_nested(
-        &mut self,
-        tag: u16,
-        f: impl FnOnce(&mut Nested<'_>) -> Result<(), Full>,
-    ) -> Result<(), Full> {
-        self.0.put_nested(tag, f)
+
+    fn end(&self, stream: u64, how: hyper::serialization::End) {
+        let how = match how {
+            hyper::serialization::End::Flush => Ended::Flush,
+            hyper::serialization::End::Shutdown => Ended::Shutdown,
+            hyper::serialization::End::Failed(code) => Ended::Failed(code),
+        };
+        self.shared.lock().out.finished(stream);
+        self.labels.end(stream, how);
     }
 }
 
@@ -481,6 +472,19 @@ enum Flow {
     Emit(u64),
     /// `emit(E_CLOSE)`: WRITE* then CLOSE.
     Close,
+}
+
+/// What one of core's pieces means for the stream's output: the body bytes given (rule L6), and when its
+/// end may be stated (rule L5). A refusal on an accepted call is a status the framer writes and ends
+/// whole; on a dial it is a reset, as E_RESET is.
+fn note(out: &mut Output, stream: u64, piece: u32, len: usize, accepted: bool) {
+    match piece {
+        E_BODY => out.given(stream, len),
+        E_END => out.engine_end(stream, false),
+        E_REFUSE if accepted => out.engine_end(stream, true),
+        E_RESET | E_REFUSE => out.engine_reset(stream),
+        _ => {}
+    }
 }
 
 /// Which side of the wire this session is.
@@ -568,6 +572,9 @@ pub struct Session {
     ctl: Arc<Ctl>,
     exec: MemExec,
     timer: MemTimer,
+    /// The connection's label queue: where this session states that a reply hyper let go of will not be
+    /// completed, at that point of the encoding order.
+    labels: MemLabels,
     /// CLOSE was written.
     closed: bool,
 }
@@ -590,7 +597,12 @@ impl Session {
             max: posture.max_message_bytes,
         };
         let svc = hyper::service::service_fn(move |req: Request<Incoming>| ctx.accept_call(req));
+        let labels = io.labels();
         let mut b = server::Builder::new(exec.clone());
+        b.labels(Arc::new(Sink {
+            shared: shared.clone(),
+            labels: labels.clone(),
+        }));
         // `adaptive_window(false)` first: `adaptive_window(true)` after the sizes would reset both to
         // 65 535.
         b.timer(timer.clone())
@@ -613,6 +625,7 @@ impl Session {
             ctl,
             exec,
             timer,
+            labels,
             closed: false,
         }
     }
@@ -623,7 +636,12 @@ impl Session {
         let mut io = MemIo::new();
         let shared = Arc::new(Shared::new());
         let (exec, timer) = (io.executor(), io.timer());
+        let labels = io.labels();
         let mut b = client::Builder::new(exec.clone());
+        b.labels(Arc::new(Sink {
+            shared: shared.clone(),
+            labels: labels.clone(),
+        }));
         b.timer(timer.clone())
             .adaptive_window(false)
             .initial_stream_window_size(posture.windows.stream)
@@ -662,6 +680,7 @@ impl Session {
             }),
             exec,
             timer,
+            labels,
             closed: false,
         }
     }
@@ -672,6 +691,18 @@ impl Session {
     ///
     /// The answer does not fit the output buffer.
     pub fn open<W: Writer>(&mut self, bytes: &[u8], now: u64, out: &mut W) -> Result<(), Fail> {
+        // SESSION first. No S_MULTIPLEX is stated: core bounds what it holds by not reading the socket,
+        // and hyper reopens each window as a body is read. Credit per stream (S_MULTIPLEX with
+        // E_CONSUMED, per the transport contract) arrives together or not at all.
+        out.put_pod(
+            tag::SESSION,
+            &SessionRec {
+                flags: 0,
+                stream_window: 0,
+                conn_window: 0,
+                _r: 0,
+            },
+        )?;
         if !bytes.is_empty() {
             self.io.feed(bytes);
         }
@@ -702,18 +733,65 @@ impl Session {
     /// # Errors
     ///
     /// A piece or head core's records may not state here, or an answer that does not fit.
+    ///
+    /// Transport 2.0: `pieces` is a set. E_HEAD, E_BODY, E_TRAILERS and E_END may come together and are
+    /// taken in that order, one entry of `parts` each (E_END's is empty); E_RESET, E_REFUSE and E_CLOSE
+    /// come alone. `arg` is the body's flags when a body is in the set, else the head's. On a dial a head
+    /// comes on stream 0 and the rest of its set is for the stream it opens. This session states no
+    /// S_MULTIPLEX, so it is given no E_CONSUMED.
     pub fn emit<W: Writer>(
+        &mut self,
+        stream: u64,
+        pieces: u32,
+        arg: u32,
+        parts: &[&[u8]],
+        now: u64,
+        out: &mut W,
+    ) -> Result<(), Fail> {
+        if pieces == E_CLOSE {
+            return self.close(now, out);
+        }
+        if pieces & E_TOGETHER == 0 {
+            let text = parts.first().copied().unwrap_or_default();
+            let stream = self.one(stream, pieces, arg, text, out)?;
+            return self.pump(now, out, Flow::Emit(stream));
+        }
+        if pieces & !E_TOGETHER != 0 {
+            return Err(Fail::refused_because(
+                refused::R_INVALID,
+                "emit: E_RESET, E_REFUSE, E_CLOSE and E_CONSUMED each come alone",
+            ));
+        }
+        let mut parts = parts.iter().copied();
+        let mut stream = stream;
+        for piece in [E_HEAD, E_BODY, E_TRAILERS, E_END] {
+            if pieces & piece == 0 {
+                continue;
+            }
+            let bytes = parts.next().unwrap_or_default();
+            // The head's flags travel in `arg` only when no body does. When E_END is in the set it is the
+            // end: the head is taken without SH_END_STREAM and the end follows as its own piece, which is
+            // the sequence this framer has always been given.
+            let flags = match piece {
+                E_HEAD if pieces & E_BODY != 0 => 0,
+                E_HEAD if pieces & E_END != 0 => arg & !SH_END_STREAM,
+                E_BODY | E_HEAD => arg,
+                _ => 0,
+            };
+            stream = self.one(stream, piece, flags, bytes, out)?;
+        }
+        self.pump(now, out, Flow::Emit(stream))
+    }
+
+    /// One piece on `stream`. Returns the stream it was for (the one a dialled head opened).
+    fn one<W: Writer>(
         &mut self,
         stream: u64,
         piece: u32,
         arg: u32,
         bytes: &[u8],
-        now: u64,
         out: &mut W,
-    ) -> Result<(), Fail> {
-        if piece == E_CLOSE {
-            return self.close(now, out);
-        }
+    ) -> Result<u64, Fail> {
         let stream = match (self.role, piece, stream) {
             (Role::Client, E_HEAD, 0) => {
                 let id = self.open_call(arg, bytes)?;
@@ -735,7 +813,12 @@ impl Session {
                 stream
             }
         };
-        self.pump(now, out, Flow::Emit(stream))
+        // A head stated as the end (SH_END_STREAM, with no E_END piece to follow) is core's end piece
+        // said the older way: the stream's end may be stated (rule L5).
+        if piece == E_HEAD && arg & SH_END_STREAM != 0 {
+            self.shared.lock().out.engine_end(stream, false);
+        }
+        Ok(stream)
     }
 
     /// Core is closing the connection by its own decision (E_CLOSE): the goodbye on the wire is an h2
@@ -756,6 +839,7 @@ impl Session {
     fn answer(&mut self, stream: u64, piece: u32, arg: u32, bytes: &[u8]) -> Result<(), Fail> {
         let max = self.posture.max_message_bytes;
         let mut g = self.shared.lock();
+        note(&mut g.out, stream, piece, bytes.len(), true);
         let Some(call) = g.servers.get_mut(&stream) else {
             return late(stream, g.last);
         };
@@ -826,13 +910,15 @@ impl Session {
                 Ok(())
             }
             E_TRAILERS => {
-                let trailers = parse_trailers(bytes)?;
-                Self::finish(call, Some(trailers));
-                g.reap(stream);
+                // The trailers are the unit that completes a gRPC reply (the frame that carries them
+                // carries END_STREAM): they wait for core's E_END (rule L8), which travels with them in
+                // one set unless core is holding the answer's completion.
+                call.trailers = Some(parse_trailers(bytes)?);
                 Ok(())
             }
             E_END => {
-                Self::finish(call, None);
+                let trailers = call.trailers.take();
+                Self::finish(call, trailers);
                 g.reap(stream);
                 Ok(())
             }
@@ -914,6 +1000,9 @@ impl Session {
         let id = {
             let mut g = self.shared.lock();
             let id = g.alloc();
+            // STREAM_OPENED is written in this same answer, ahead of every part: core knows the stream.
+            g.out.open(id);
+            g.out.told(id);
             g.clients.insert(
                 id,
                 Cli {
@@ -951,6 +1040,13 @@ impl Session {
 
     /// A dialled call's request, as core states it.
     fn request(&mut self, stream: u64, piece: u32, arg: u32, bytes: &[u8]) -> Result<(), Fail> {
+        note(
+            &mut self.shared.lock().out,
+            stream,
+            piece,
+            bytes.len(),
+            false,
+        );
         let max = self.posture.max_message_bytes;
         let mut g = self.shared.lock();
         let Some(call) = g.clients.get_mut(&stream) else {
@@ -1035,15 +1131,38 @@ impl Session {
             self.io.spawn(Yield::default());
             self.io.run(now, 1);
         }
-        match flow {
-            Flow::Close => {
-                self.io.flush(&mut NoWake(&mut *out))?;
-                self.finish_close(out)?;
+        // The bytes the tasks wrote, each run under the label hyper stated for it, with the end marks hyper
+        // reached; then the end marks this session states itself (a call that never reached the wire, an
+        // end hyper reached before core's E_END). The goodbye ends every call still open, failed.
+        let (left, ends_out) = {
+            let mut g = self.shared.lock();
+            let left = self.io.flush(out, &mut g.out);
+            if matches!(flow, Flow::Close) {
+                g.out.fail_open();
             }
+            (left, g.out.drain_ends(out))
+        };
+        if left.fault {
+            return Err(Fail::failed_because(
+                failed::F_PROTOCOL,
+                "the serializer wrote a byte it stated no label for",
+            ));
+        }
+        match flow {
+            // The answer to E_CLOSE is parts, end marks, then CLOSE: no WAKE_AT.
+            Flow::Close => self.finish_close(out)?,
             _ => {
-                self.io.flush(out)?;
+                let again = left.full || !ends_out;
+                let wake = if again {
+                    Some(now)
+                } else {
+                    self.io.next_wake()
+                };
+                if let Some(mono_ns) = wake {
+                    out.put_pod(tag::WAKE_AT, &WakeAt { mono_ns })?;
+                }
                 let done = self.shared.lock().finished.is_some();
-                if (done || ran == Ran::Closed) && !owes {
+                if (done || ran == Ran::Closed) && !owes && !again && left.held == 0 {
                     self.finish_close(out)?;
                 }
             }
@@ -1078,6 +1197,11 @@ impl Session {
             .map(|(id, _)| *id)
             .collect();
         for id in gone {
+            // hyper let the reply go before it was whole: nothing more of it will be encoded. Said here,
+            // at this point of the encoding order, so the end mark follows every byte already encoded.
+            if let Some(label) = g.out.dropped(id) {
+                self.labels.end(label, Ended::Failed(0));
+            }
             g.lose_call(id, H2_CANCEL);
         }
         if g.finished.is_none() || ran == Ran::BudgetLeft {
@@ -1109,8 +1233,16 @@ impl Session {
                 break false;
             };
             let cost = ev.cost();
+            let head = match &ev {
+                Ev::Head { stream, .. } => Some(*stream),
+                _ => None,
+            };
             match write_event(out, ev) {
                 Ok(()) => {
+                    // Core now knows the stream: records may name it (rule L2).
+                    if let Some(stream) = head {
+                        g.out.told(stream);
+                    }
                     wrote = true;
                     g.held = g.held.saturating_sub(cost);
                 }
@@ -1245,9 +1377,17 @@ impl Ctx {
                 return answer;
             }
         };
+        // The reply's frames are labelled by wire stream; core knows the call by the number given here.
+        let wire = req.body().wire_stream();
         let id = {
             let mut g = self.shared.lock();
             let id = g.alloc();
+            g.out.open(id);
+            if let Some(wire) = wire {
+                g.out.bind(wire, id);
+            }
+            // hyper holds the reply from the start: it may reset the stream at any time.
+            g.out.handed(id);
             g.servers.insert(
                 id,
                 Srv {
@@ -1259,6 +1399,7 @@ impl Ctx {
                     req_done: false,
                     frames: FrameCheck::new(usize::MAX),
                     watch: None,
+                    trailers: None,
                 },
             );
             g.queue(Ev::Head { stream: id, tail });
@@ -1606,7 +1747,7 @@ fn write_event<W: Writer>(out: &mut W, ev: Ev) -> Result<(), (Ev, bool)> {
                 &StreamReset {
                     stream,
                     code,
-                    _r: 0,
+                    flags: 0,
                 },
             )
             .map_err(|Full| (Ev::Reset { stream, code }, false)),
@@ -1730,7 +1871,7 @@ async fn run_call(
     mut sleep: Pin<Box<dyn Sleep>>,
     max: usize,
 ) {
-    let sent = within(&mut sleep, send(&shared, request)).await;
+    let sent = within(&mut sleep, send(&shared, id, request)).await;
     let response = match sent {
         None => return give_up(&shared, id, false),
         Some(Err((code, why))) => {
@@ -1913,6 +2054,7 @@ fn give_up(shared: &Shared, id: u64, head_sent: bool) {
 /// Wait for the connection, then send `request` and wait for the answer's head.
 async fn send(
     shared: &Shared,
+    id: u64,
     request: Request<ChanBody>,
 ) -> Result<Response<Incoming>, (u16, String)> {
     let mut sender = poll_fn(|cx| shared.sender(cx))
@@ -1921,6 +2063,8 @@ async fn send(
     poll_fn(|cx| sender.poll_ready(cx))
         .await
         .map_err(|e| (msg::UNAVAILABLE, msg::words(format_args!("{e}"))))?;
+    // Handed to hyper in this order: the label sink is told the wire stream of each call, in order.
+    shared.lock().out.submit(id);
     sender
         .send_request(request)
         .await
