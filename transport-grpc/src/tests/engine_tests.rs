@@ -93,11 +93,6 @@ fn read(reply: &Reply) -> Vec<Raw> {
         .collect()
 }
 
-/// An answer's records as written, labels and end marks included.
-fn read_labelled(reply: &Reply) -> Vec<Raw> {
-    recs(reply.as_bytes())
-}
-
 /// A stream head record: its stream, and its nested head records.
 fn head_of(body: &[u8]) -> (u64, Vec<Raw>) {
     let rec = Rec {
