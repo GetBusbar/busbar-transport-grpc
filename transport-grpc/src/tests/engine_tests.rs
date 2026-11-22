@@ -19,9 +19,9 @@ use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::memio::{MemIo, Output};
 use busbar_plugin_abi::records::{tag as generic, Rec, Records, Reply, U32Rec, U64Rec, Writer};
 use busbar_plugin_abi::transport::{
-    tag, StreamBody, StreamFlow, StreamHead, StreamReset, CR_DRAIN, E_BODY, E_CLOSE, E_END, E_HEAD,
-    E_REFUSE, E_REFUSE_HEAD_SENT, E_RESET, E_TRAILERS, RESET_STALLED, ROLE_CLIENT, ROLE_DATAGRAM,
-    ROLE_SERVER,
+    tag, StreamBody, StreamFlow, StreamHead, StreamReset, CR_DRAIN, CR_REVOKED, E_BODY, E_CLOSE,
+    E_END, E_HEAD, E_REFUSE, E_REFUSE_HEAD_SENT, E_RESET, E_TRAILERS, RESET_STALLED, ROLE_CLIENT,
+    ROLE_DATAGRAM, ROLE_SERVER,
 };
 use bytes::Bytes;
 use http::{HeaderMap, Request, Response, StatusCode};
@@ -869,6 +869,45 @@ fn closing_a_conn_writes_a_goaway_and_closes_with_nothing_else() {
         "a GOAWAY frame: {:?}",
         frame_types(&written)
     );
+}
+
+#[test]
+fn a_revoked_close_ends_a_held_call_unauthenticated_with_a_reason() {
+    let mut wire = ServerWire::new(posture());
+    let call = wire.peer.call("POST", "/svc.Echo/Call", GRPC);
+    wire.stream();
+    wire.take();
+
+    let mut out = Reply::new();
+    wire.session
+        .emit(0, E_CLOSE, CR_REVOKED, &[b""], wire.now, &mut out)
+        .unwrap();
+    wire.settle();
+    wire.peer.read(&call);
+    wire.settle();
+    assert_eq!(call.header("grpc-status").as_deref(), Some("16"));
+    assert!(
+        call.header("grpc-message")
+            .is_some_and(|why| why.contains("revoked")),
+        "the status carries a reason"
+    );
+}
+
+#[test]
+fn a_drain_close_leaves_a_held_call_to_finish() {
+    let mut wire = ServerWire::new(posture());
+    let call = wire.peer.call("POST", "/svc.Echo/Call", GRPC);
+    wire.stream();
+    wire.take();
+
+    let mut out = Reply::new();
+    wire.session
+        .emit(0, E_CLOSE, CR_DRAIN, &[b""], wire.now, &mut out)
+        .unwrap();
+    wire.settle();
+    wire.peer.read(&call);
+    wire.settle();
+    assert_eq!(call.header("grpc-status"), None);
 }
 
 // ---- deadlines ----
