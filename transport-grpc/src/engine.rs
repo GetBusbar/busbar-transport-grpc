@@ -23,8 +23,8 @@ use busbar_plugin_abi::memio::{Ended, MemExec, MemIo, MemLabels, MemTimer, Outpu
 use busbar_plugin_abi::records::{tag as generic, Full, Records, Reply, U32Rec, U64Rec, Writer};
 use busbar_plugin_abi::transport::{
     tag, CloseRec, SessionRec, StreamBody, StreamFlow, StreamHead, StreamReset, WakeAt,
-    CLOSE_GRACEFUL, E_BODY, E_CLOSE, E_END, E_HEAD, E_REFUSE, E_RESET, E_TOGETHER, E_TRAILERS,
-    RESET_STALLED, SH_END_STREAM,
+    CLOSE_GRACEFUL, CR_REVOKED, E_BODY, E_CLOSE, E_END, E_HEAD, E_REFUSE, E_RESET, E_TOGETHER,
+    E_TRAILERS, RESET_STALLED, SH_END_STREAM,
 };
 use bytes::{Buf, Bytes};
 use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode};
@@ -240,6 +240,23 @@ impl Inner {
             .get(&id)
             .is_some_and(|call| call.over && call.req_done)
         {
+            self.retire(id);
+        }
+    }
+
+    /// The connection's credential was revoked (CR_REVOKED): every open accepted call ends UNAUTHENTICATED with
+    /// the reason, so the far end can tell it from a drain, which lets a call finish. Core is closing the
+    /// connection and is told nothing per call.
+    fn revoke_calls(&mut self) {
+        let open: Vec<u64> = self.servers.keys().copied().collect();
+        for id in open {
+            if let Some(call) = self.servers.get_mut(&id) {
+                if !call.over {
+                    call.chan.drop_queued();
+                    call.close(status_trailers(msg::UNAUTHENTICATED, REVOKED), false);
+                }
+                call.req_done = true;
+            }
             self.retire(id);
         }
     }
@@ -749,7 +766,7 @@ impl Session {
         out: &mut W,
     ) -> Result<(), Fail> {
         if pieces == E_CLOSE {
-            return self.close(now, out);
+            return self.close(arg, now, out);
         }
         if pieces & E_TOGETHER == 0 {
             let text = parts.first().copied().unwrap_or_default();
@@ -823,9 +840,14 @@ impl Session {
 
     /// Core is closing the connection by its own decision (E_CLOSE): the goodbye on the wire is an h2
     /// GOAWAY, written as WRITE*, then CLOSE.
-    fn close<W: Writer>(&mut self, now: u64, out: &mut W) -> Result<(), Fail> {
+    fn close<W: Writer>(&mut self, reason: u32, now: u64, out: &mut W) -> Result<(), Fail> {
         match self.role {
-            Role::Server => self.ctl.ask(),
+            Role::Server => {
+                if reason == CR_REVOKED {
+                    self.shared.lock().revoke_calls();
+                }
+                self.ctl.ask();
+            }
             Role::Client => {
                 let mut g = self.shared.lock();
                 g.closing = true;
@@ -1444,6 +1466,7 @@ fn status_trailers(code: u16, why: &str) -> HeaderMap {
 }
 
 const OVER_BOUND: &str = "the stream's queue is past its bound: the far end is not reading";
+const REVOKED: &str = "the connection's credential was revoked";
 const STALLED: &str = "the stream stalled: the far end is not reading";
 const REPLY_TRUNCATED: &str = "the reply ended inside a message";
 
