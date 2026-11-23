@@ -259,6 +259,5 @@ allow-git = [
     # canonical-JSON formatter with serde_json optional; offered upstream. Exact revisions in the
     # root/dist [patch.crates-io] rows and locks.
     "https://github.com/MattJackson/sonic-rs",
-    "https://github.com/MattJackson/olpc-cjson",
     # END RENDERED by `busbar-release plugin heal`
 ]
