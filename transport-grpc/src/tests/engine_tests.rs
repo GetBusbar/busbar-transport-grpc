@@ -878,10 +878,8 @@ fn a_revoked_close_ends_a_held_call_unauthenticated_with_a_reason() {
     wire.stream();
     wire.take();
 
-    let mut out = Reply::new();
-    wire.session
-        .emit(0, E_CLOSE, CR_REVOKED, &[b""], wire.now, &mut out)
-        .unwrap();
+    let answer = wire.emit(0, E_CLOSE, CR_REVOKED, b"").unwrap();
+    assert_eq!(answer.last().map(|(tg, _)| *tg), Some(tag::CLOSE));
     wire.settle();
     wire.peer.read(&call);
     wire.settle();
@@ -890,6 +888,10 @@ fn a_revoked_close_ends_a_held_call_unauthenticated_with_a_reason() {
         call.header("grpc-message")
             .is_some_and(|why| why.contains("revoked")),
         "the status carries a reason"
+    );
+    assert!(
+        call.ended(),
+        "the revoked call ends without a clock advance"
     );
 }
 
@@ -900,14 +902,13 @@ fn a_drain_close_leaves_a_held_call_to_finish() {
     wire.stream();
     wire.take();
 
-    let mut out = Reply::new();
-    wire.session
-        .emit(0, E_CLOSE, CR_DRAIN, &[b""], wire.now, &mut out)
-        .unwrap();
+    let answer = wire.emit(0, E_CLOSE, CR_DRAIN, b"").unwrap();
+    assert_eq!(answer.last().map(|(tg, _)| *tg), Some(tag::CLOSE));
     wire.settle();
     wire.peer.read(&call);
     wire.settle();
     assert_eq!(call.header("grpc-status"), None);
+    assert!(!call.ended(), "a drain leaves the held call open");
 }
 
 // ---- deadlines ----
