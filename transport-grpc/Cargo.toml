@@ -22,6 +22,8 @@ crate-type = ["rlib"]
 # socket, dials nothing and does no TLS (core owns every conn and its security), and it states no endpoint
 # (TRANSPORT-SECURITY-POLICY section 5). JSON is sonic-rs (SERDE-JSON-EXIT).
 [dependencies]
+# Feature `memio`: the SDK's hyper helper (the in-plugin executor and byte pipes, the label sink, the output
+# state of a session); the plugin's busbar closure stays busbar-plugin-abi and nothing else.
 busbar-plugin-abi = { workspace = true, features = ["memio"] }
 # HTTP/2 is `hyper`'s (the owner's PLUGIN LIBRARIES ruling: a prebuilt library, driven over the SDK's MemIo, with
 # no `tokio` runtime: the executor, the timer and the byte pipes are MemIo's); gRPC's own layer (the

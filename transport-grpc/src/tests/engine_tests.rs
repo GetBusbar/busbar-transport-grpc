@@ -16,12 +16,12 @@ use std::time::Duration;
 
 use busbar_plugin_abi::fail::refused::{R_INVALID, R_UNSUPPORTED};
 use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::memio::MemIo;
+use busbar_plugin_abi::memio::{MemIo, Output};
 use busbar_plugin_abi::records::{tag as generic, Rec, Records, Reply, U32Rec, U64Rec, Writer};
 use busbar_plugin_abi::transport::{
-    tag, StreamBody, StreamFlow, StreamHead, StreamReset, CR_DRAIN, E_BODY, E_CLOSE, E_END, E_HEAD,
-    E_REFUSE, E_REFUSE_HEAD_SENT, E_RESET, E_TRAILERS, RESET_STALLED, ROLE_CLIENT, ROLE_DATAGRAM,
-    ROLE_SERVER,
+    tag, StreamBody, StreamFlow, StreamHead, StreamReset, CR_DRAIN, CR_REVOKED, E_BODY, E_CLOSE,
+    E_END, E_HEAD, E_REFUSE, E_REFUSE_HEAD_SENT, E_RESET, E_TRAILERS, RESET_STALLED, ROLE_CLIENT,
+    ROLE_DATAGRAM, ROLE_SERVER,
 };
 use bytes::Bytes;
 use http::{HeaderMap, Request, Response, StatusCode};
@@ -74,8 +74,23 @@ fn recs(bytes: &[u8]) -> Vec<Raw> {
 }
 
 /// The records of `reply`.
+/// The bytes an answer writes to the conn, as these tests have always read them: one `WRITE` entry per
+/// WIRE_PART, holding the part's bytes (its 16-byte label dropped). Not a record of the interface any
+/// more: the plain WRITE is retired, and every byte leaves as a labelled part.
+const WRITE: u16 = 0x0100;
+
+/// An answer's records, with each WIRE_PART read as its bytes (`WRITE`) and the records that only say
+/// what the session is or how a stream's output ended (SESSION, WIRE_END) left out: the tests below are
+/// about the events and the wire. The output model itself is proven by `output_model` at the end.
 fn read(reply: &Reply) -> Vec<Raw> {
     recs(reply.as_bytes())
+        .into_iter()
+        .filter_map(|(tg, body)| match tg {
+            tag::WIRE_PART => Some((WRITE, body.get(16..).unwrap_or_default().to_vec())),
+            tag::SESSION | tag::WIRE_END => None,
+            _ => Some((tg, body)),
+        })
+        .collect()
 }
 
 /// A stream head record: its stream, and its nested head records.
@@ -159,10 +174,11 @@ fn settle(session: &mut Session, peer: &mut MemIo, now: u64, core: &mut Vec<Raw>
     for _ in 0..400 {
         peer.run(now, 256);
         let mut from_peer = Reply::new();
-        peer.flush(&mut from_peer).expect("fits");
+        // The peer is a plain hyper conn with no label sink: its bytes leave as the connection's own.
+        let _ = peer.flush(&mut from_peer, &mut Output::new());
         let mut bytes = Vec::new();
         for (tg, body) in read(&from_peer) {
-            if tg == tag::WRITE {
+            if tg == WRITE {
                 bytes.extend(body);
             }
         }
@@ -174,7 +190,7 @@ fn settle(session: &mut Session, peer: &mut MemIo, now: u64, core: &mut Vec<Raw>
             session.ingest(&bytes, now, &mut out).expect("ingest");
         }
         for (tg, body) in read(&out) {
-            if tg == tag::WRITE {
+            if tg == WRITE {
                 if !body.is_empty() {
                     peer.feed(&body);
                 }
@@ -255,8 +271,12 @@ impl PeerClient {
         let sender: Shared<Option<client::SendRequest<ChanBody>>> = Arc::default();
         let slot = sender.clone();
         let mut b = client::Builder::new(exec);
-        // The connection window is wide, so only a stream's own window holds one stream back.
-        b.timer(timer).initial_connection_window_size(16 << 20);
+        // The connection window is wide, so only a stream's own window holds one stream back. That
+        // window is stated, 1 MiB (the engine's own, `posture().windows.stream`), not left at
+        // hyper's client default of 2 MiB: the backpressure bound counts it.
+        b.timer(timer)
+            .initial_stream_window_size(1 << 20)
+            .initial_connection_window_size(16 << 20);
         io.spawn(async move {
             let (send, conn) = b
                 .handshake::<_, ChanBody>(stream)
@@ -357,7 +377,7 @@ impl ServerWire {
         let mut out = Reply::new();
         session.open(&[], 1_000, &mut out).expect("the preface");
         for (tg, body) in read(&out) {
-            if tg == tag::WRITE {
+            if tg == WRITE {
                 peer.io.feed(&body);
             }
         }
@@ -389,12 +409,19 @@ impl ServerWire {
 
     /// One `emit`: its answer's records other than WRITE (which go to the peer), or the refusal.
     fn emit(&mut self, stream: u64, piece: u32, arg: u32, bytes: &[u8]) -> Result<Vec<Raw>, Fail> {
+        // A reply's trailers are written at core's E_END (rule L8): these tests state a reply's trailers
+        // as its end, so the end travels with them, as core sends it when it is holding nothing.
+        let pieces = if piece == E_TRAILERS {
+            E_TRAILERS | E_END
+        } else {
+            piece
+        };
         let mut out = Reply::new();
         self.session
-            .emit(stream, piece, arg, bytes, self.now, &mut out)?;
+            .emit(stream, pieces, arg, &[bytes], self.now, &mut out)?;
         let mut answer = Vec::new();
         for (tg, body) in read(&out) {
-            if tg == tag::WRITE {
+            if tg == WRITE {
                 if !body.is_empty() {
                     self.peer.io.feed(&body);
                 }
@@ -722,7 +749,7 @@ fn a_slow_reader_makes_the_stream_full_then_writable_and_nothing_is_lost() {
         .unwrap();
 
     // The peer reads nothing, so its window closes and the queue climbs to the high-water mark.
-    let piece = frame(&[0xAB; 64 * 1024]);
+    let piece = frame(&vec![0xAB; 64 * 1024]);
     let mut sent = Vec::new();
     let mut full_at = None;
     for n in 0..64 {
@@ -822,20 +849,19 @@ fn closing_a_conn_writes_a_goaway_and_closes_with_nothing_else() {
 
     let mut out = Reply::new();
     wire.session
-        .emit(0, E_CLOSE, CR_DRAIN, b"", wire.now, &mut out)
+        .emit(0, E_CLOSE, CR_DRAIN, &[b""], wire.now, &mut out)
         .unwrap();
     let got = read(&out);
     // WRITE* then CLOSE: any other record in this answer is a fault.
     assert!(
-        got.iter()
-            .all(|(tg, _)| *tg == tag::WRITE || *tg == tag::CLOSE),
+        got.iter().all(|(tg, _)| *tg == WRITE || *tg == tag::CLOSE),
         "{:?}",
         tags(&got)
     );
     assert_eq!(got.last().map(|(tg, _)| *tg), Some(tag::CLOSE));
     let written: Vec<u8> = got
         .iter()
-        .filter(|(tg, _)| *tg == tag::WRITE)
+        .filter(|(tg, _)| *tg == WRITE)
         .flat_map(|(_, body)| body.clone())
         .collect();
     assert!(
@@ -843,6 +869,46 @@ fn closing_a_conn_writes_a_goaway_and_closes_with_nothing_else() {
         "a GOAWAY frame: {:?}",
         frame_types(&written)
     );
+}
+
+#[test]
+fn a_revoked_close_ends_a_held_call_unauthenticated_with_a_reason() {
+    let mut wire = ServerWire::new(posture());
+    let call = wire.peer.call("POST", "/svc.Echo/Call", GRPC);
+    wire.stream();
+    wire.take();
+
+    let answer = wire.emit(0, E_CLOSE, CR_REVOKED, b"").unwrap();
+    assert_eq!(answer.last().map(|(tg, _)| *tg), Some(tag::CLOSE));
+    wire.settle();
+    wire.peer.read(&call);
+    wire.settle();
+    assert_eq!(call.header("grpc-status").as_deref(), Some("16"));
+    assert!(
+        call.header("grpc-message")
+            .is_some_and(|why| why.contains("revoked")),
+        "the status carries a reason"
+    );
+    assert!(
+        call.ended(),
+        "the revoked call ends without a clock advance"
+    );
+}
+
+#[test]
+fn a_drain_close_leaves_a_held_call_to_finish() {
+    let mut wire = ServerWire::new(posture());
+    let call = wire.peer.call("POST", "/svc.Echo/Call", GRPC);
+    wire.stream();
+    wire.take();
+
+    let answer = wire.emit(0, E_CLOSE, CR_DRAIN, b"").unwrap();
+    assert_eq!(answer.last().map(|(tg, _)| *tg), Some(tag::CLOSE));
+    wire.settle();
+    wire.peer.read(&call);
+    wire.settle();
+    assert_eq!(call.header("grpc-status"), None);
+    assert!(!call.ended(), "a drain leaves the held call open");
 }
 
 // ---- deadlines ----
@@ -945,7 +1011,7 @@ impl ClientWire {
         let mut out = Reply::new();
         session.open(&[], 1_000, &mut out).expect("the preface");
         for (tg, body) in read(&out) {
-            if tg == tag::WRITE {
+            if tg == WRITE {
                 peer.io.feed(&body);
             }
         }
@@ -970,11 +1036,11 @@ impl ClientWire {
     fn open(&mut self, head: &[u8]) -> u64 {
         let mut out = Reply::new();
         self.session
-            .emit(0, E_HEAD, 0, head, self.now, &mut out)
+            .emit(0, E_HEAD, 0, &[head], self.now, &mut out)
             .expect("the head");
         let mut stream = None;
         for (tg, body) in read(&out) {
-            if tg == tag::WRITE && !body.is_empty() {
+            if tg == WRITE && !body.is_empty() {
                 self.peer.io.feed(&body);
             } else if tg == tag::STREAM_OPENED {
                 stream = Some(stream_of(&body));
@@ -986,10 +1052,10 @@ impl ClientWire {
     fn send(&mut self, stream: u64, piece: u32, bytes: &[u8]) {
         let mut out = Reply::new();
         self.session
-            .emit(stream, piece, 0, bytes, self.now, &mut out)
+            .emit(stream, piece, 0, &[bytes], self.now, &mut out)
             .expect("the piece");
         for (tg, body) in read(&out) {
-            if tg == tag::WRITE && !body.is_empty() {
+            if tg == WRITE && !body.is_empty() {
                 self.peer.io.feed(&body);
             }
         }
