@@ -21,7 +21,7 @@ use busbar_plugin_abi::records::{tag as generic, Rec, Records, Reply, U32Rec, U6
 use busbar_plugin_abi::transport::{
     tag, StreamBody, StreamFlow, StreamHead, StreamReset, WakeAt, CR_DRAIN, CR_REVOKED, E_BODY,
     E_CLOSE, E_END, E_HEAD, E_REFUSE, E_REFUSE_HEAD_SENT, E_RESET, E_TRAILERS, RESET_STALLED,
-    ROLE_CLIENT, ROLE_DATAGRAM, ROLE_SERVER,
+    ROLE_CLIENT, ROLE_DATAGRAM, ROLE_SERVER, SH_END_STREAM,
 };
 use bytes::Bytes;
 use http::{HeaderMap, Request, Response, StatusCode};
@@ -758,6 +758,9 @@ fn a_message_over_the_limit_fails_the_call_and_resets_its_stream() {
     wire.settle();
     // RESOURCE_EXHAUSTED to the far end, naming the limit; core hears the reset.
     assert_eq!(call.header("grpc-status").as_deref(), Some("8"));
+    assert!(call
+        .header("grpc-message")
+        .is_some_and(|m| m.contains("limits.request_body_max_bytes")));
     let told = wire.take();
     assert!(told.iter().any(|(tg, rec)| {
         *tg == tag::STREAM_RESET
@@ -1012,9 +1015,10 @@ fn a_revoked_close_ends_a_held_call_unauthenticated_with_a_reason() {
 
 #[test]
 fn a_drain_close_leaves_a_held_call_to_finish() {
+    // Guards: a drain does not end a held call; it still carries its reply to the far end afterwards.
     let mut wire = ServerWire::new(posture());
     let call = wire.peer.call("POST", "/svc.Echo/Call", GRPC);
-    wire.stream();
+    let stream = wire.stream();
     wire.take();
 
     let answer = wire.emit(0, E_CLOSE, CR_DRAIN, b"").unwrap();
@@ -1024,6 +1028,22 @@ fn a_drain_close_leaves_a_held_call_to_finish() {
     wire.settle();
     assert_eq!(call.header("grpc-status"), None);
     assert!(!call.ended(), "a drain leaves the held call open");
+
+    wire.emit(stream, E_HEAD, 0, &status_head(200, &[]))
+        .unwrap();
+    wire.emit(stream, E_BODY, 0, &frame(b"pong")).unwrap();
+    wire.emit(
+        stream,
+        E_TRAILERS,
+        0,
+        &trailers_bytes(&[("grpc-status", "0")]),
+    )
+    .unwrap();
+    wire.settle();
+    assert_eq!(call.data(), frame(b"pong"));
+    assert_eq!(call.trailer("grpc-status").as_deref(), Some("0"));
+    assert!(call.ended());
+    assert_eq!(call.error(), None);
 }
 
 // ---- deadlines ----
@@ -1080,6 +1100,12 @@ enum Answer {
     Open,
     /// A head with no status, this data, then OK trailers.
     Message(Vec<u8>),
+    /// A head with no status, this data, then trailers that state no grpc-status.
+    Unstated(Vec<u8>),
+    /// A plain HTTP error: this status, no content type, no grpc-status, no body.
+    Http(u16),
+    /// Status 200 with a text/plain content type, no grpc-status, no body.
+    PlainText,
 }
 
 /// A gRPC response head over `chan`'s body.
@@ -1144,6 +1170,31 @@ impl PeerServer {
                         chan.push(Frame::trailers(trailers));
                         chan.end();
                         Box::pin(std::future::ready(Ok(grpc_response(&chan))))
+                    }
+                    Answer::Unstated(data) => {
+                        let chan = Chan::default();
+                        chan.push(Frame::data(Bytes::from(data.clone())));
+                        let mut trailers = HeaderMap::new();
+                        trailers.insert("x-meta", "1".parse().unwrap());
+                        chan.push(Frame::trailers(trailers));
+                        chan.end();
+                        Box::pin(std::future::ready(Ok(grpc_response(&chan))))
+                    }
+                    Answer::Http(code) => {
+                        let chan = Chan::default();
+                        chan.end();
+                        let mut response = Response::new(chan.body());
+                        *response.status_mut() = StatusCode::from_u16(*code).unwrap();
+                        Box::pin(std::future::ready(Ok(response)))
+                    }
+                    Answer::PlainText => {
+                        let chan = Chan::default();
+                        chan.end();
+                        let mut response = Response::new(chan.body());
+                        response
+                            .headers_mut()
+                            .insert("content-type", "text/plain".parse().unwrap());
+                        Box::pin(std::future::ready(Ok(response)))
                     }
                 };
             fut
@@ -1610,4 +1661,398 @@ fn a_dialled_answer_with_a_message_then_trailers_reaches_core_whole_or_failed() 
     wire.send(stream, E_END, b"");
     wire.settle();
     assert_eq!(status_told(&wire.core, stream).as_deref(), Some("13"));
+}
+
+// ---- coverage of the round's fixes ----
+
+/// Like [`settle`], but also keeps every WIRE_END the session wrote, as (stream, how).
+fn settle_ends(
+    session: &mut Session,
+    peer: &mut MemIo,
+    now: u64,
+    core: &mut Vec<Raw>,
+    ends: &mut Vec<(u64, u32)>,
+) {
+    let mut idle = 0;
+    for _ in 0..400 {
+        peer.run(now, 256);
+        let mut from_peer = Reply::new();
+        let _ = peer.flush(&mut from_peer, &mut Output::new());
+        let mut bytes = Vec::new();
+        for (tg, body) in read(&from_peer) {
+            if tg == WRITE {
+                bytes.extend(body);
+            }
+        }
+        let mut out = Reply::new();
+        let mut moved = !bytes.is_empty();
+        if bytes.is_empty() {
+            session.timer(now, &mut out).expect("timer");
+        } else {
+            session.ingest(&bytes, now, &mut out).expect("ingest");
+        }
+        for (tg, body) in recs(out.as_bytes()) {
+            if tg == tag::WIRE_END {
+                // WireEnd: stream (u64), how (u32), arg (u32), little endian.
+                let stream = u64::from_le_bytes(body[..8].try_into().unwrap());
+                let how = u32::from_le_bytes(body[8..12].try_into().unwrap());
+                ends.push((stream, how));
+                moved = true;
+            }
+        }
+        for (tg, body) in read(&out) {
+            if tg == WRITE {
+                if !body.is_empty() {
+                    peer.feed(&body);
+                }
+                moved = true;
+            } else if tg != tag::WAKE_AT {
+                core.push((tg, body));
+                moved = true;
+            }
+        }
+        idle = if moved { 0 } else { idle + 1 };
+        if idle >= 4 {
+            return;
+        }
+    }
+    panic!("the session and its peer never settled");
+}
+
+/// The far end's EOF: the session is ingested no bytes, and what it says is kept.
+fn eof(session: &mut Session, peer: &mut MemIo, now: u64, core: &mut Vec<Raw>) {
+    let mut out = Reply::new();
+    session.ingest(&[], now, &mut out).expect("ingest");
+    for (tg, body) in read(&out) {
+        if tg == WRITE {
+            if !body.is_empty() {
+                peer.feed(&body);
+            }
+        } else if tg != tag::WAKE_AT {
+            core.push((tg, body));
+        }
+    }
+}
+
+#[test]
+fn a_reply_head_that_states_its_status_and_ends_the_stream_keeps_it() {
+    // Guards: a head ending the stream with its own grpc-status is closed as stated, not overwritten with OK.
+    let mut wire = ServerWire::new(posture());
+    let call = wire.peer.call("POST", "/svc.Echo/Call", GRPC);
+    call.request.end();
+    let stream = wire.stream();
+    wire.emit(
+        stream,
+        E_HEAD,
+        SH_END_STREAM,
+        &status_head(200, &[("grpc-status", "5"), ("grpc-message", "gone")]),
+    )
+    .unwrap();
+    wire.settle();
+    wire.peer.read(&call);
+    wire.settle();
+    assert_eq!(call.header("grpc-status").as_deref(), Some("5"));
+}
+
+#[test]
+fn a_dialled_answer_whose_trailers_carry_no_status_fails_internal() {
+    // Guards: trailers with no grpc-status are no gRPC answer; the call ends INTERNAL, not as success.
+    let mut wire = ClientWire::with(posture(), Answer::Unstated(frame(b"pong")));
+    let stream = wire.open(&dial_head(None));
+    wire.send(stream, E_END, b"");
+    wire.settle();
+    assert_eq!(status_told(&wire.core, stream).as_deref(), Some("13"));
+}
+
+#[test]
+fn a_call_the_framer_fails_itself_ends_its_output_failed_then() {
+    // Guards: a reply the framer ended itself states WIRE_END failed when it fails, not at the session's end.
+    let mut wire = ServerWire::new(posture());
+    let mut headers = GRPC.to_vec();
+    headers.push(("grpc-timeout", "1m"));
+    let call = wire.peer.call("POST", "/svc.Echo/Call", &headers);
+    call.request.end();
+    let stream = wire.stream();
+    wire.take();
+    let mut ends = Vec::new();
+    wire.advance(2_000_000);
+    settle_ends(
+        &mut wire.session,
+        &mut wire.peer.io,
+        wire.now,
+        &mut wire.core,
+        &mut ends,
+    );
+    wire.peer.read(&call);
+    settle_ends(
+        &mut wire.session,
+        &mut wire.peer.io,
+        wire.now,
+        &mut wire.core,
+        &mut ends,
+    );
+    assert_eq!(call.header("grpc-status").as_deref(), Some("4"));
+    // END_FAILED = 3, labelled with the stream core knows the call by.
+    assert!(ends.contains(&(stream, 3)), "{ends:?}");
+}
+
+#[test]
+fn a_plain_http_error_answer_reaches_core_as_unavailable() {
+    // Guards: an HTTP 503 with no grpc-status is told as a head, UNAVAILABLE trailers and an end.
+    let mut wire = ClientWire::with(posture(), Answer::Http(503));
+    let stream = wire.open(&dial_head(None));
+    wire.send(stream, E_END, b"");
+    wire.settle();
+    assert_eq!(
+        tags(&wire.core),
+        [tag::STREAM_HEAD, tag::STREAM_TRAILERS, tag::STREAM_END]
+    );
+    assert_eq!(status_told(&wire.core, stream).as_deref(), Some("14"));
+}
+
+#[test]
+fn a_dialled_answer_that_is_not_grpc_ends_unknown() {
+    // Guards: a 200 answer with a text/plain content type and no grpc-status is UNKNOWN.
+    let mut wire = ClientWire::with(posture(), Answer::PlainText);
+    let stream = wire.open(&dial_head(None));
+    wire.send(stream, E_END, b"");
+    wire.settle();
+    assert_eq!(status_told(&wire.core, stream).as_deref(), Some("2"));
+}
+
+#[test]
+fn a_dialled_answer_message_over_the_limit_ends_resource_exhausted() {
+    // Guards: the far end's message is judged against the posture's limit.
+    let mut p = posture();
+    p.max_message_bytes = 16;
+    let mut wire = ClientWire::with(p, Answer::Message(frame(&[7; 100])));
+    let stream = wire.open(&dial_head(None));
+    wire.send(stream, E_END, b"");
+    wire.settle();
+    assert_eq!(status_told(&wire.core, stream).as_deref(), Some("8"));
+}
+
+#[test]
+fn a_dialled_set_of_head_body_and_end_reaches_the_far_end_and_is_answered() {
+    // Guards: E_HEAD|E_BODY|E_END in one emit opens the call, sends its message and ends the request.
+    let mut wire = ClientWire::with(posture(), Answer::Status);
+    let head = dial_head(None);
+    let body = frame(b"ping");
+    let mut out = Reply::new();
+    wire.session
+        .emit(
+            0,
+            E_HEAD | E_BODY | E_END,
+            0,
+            &[head.as_slice(), body.as_slice(), b""],
+            wire.now,
+            &mut out,
+        )
+        .expect("the set");
+    let mut stream = None;
+    for (tg, rec) in read(&out) {
+        if tg == WRITE && !rec.is_empty() {
+            wire.peer.io.feed(&rec);
+        } else if tg == tag::STREAM_OPENED {
+            stream = Some(stream_of(&rec));
+        }
+    }
+    let stream = stream.expect("STREAM_OPENED");
+    wire.settle();
+    assert!(!lock(&wire.peer.seen).is_empty());
+    assert_eq!(status_told(&wire.core, stream).as_deref(), Some("0"));
+}
+
+#[test]
+fn an_accepted_set_of_head_body_trailers_and_end_is_answered_whole() {
+    // Guards: E_HEAD|E_BODY|E_TRAILERS|E_END in one emit carries the whole reply.
+    let mut wire = ServerWire::new(posture());
+    let call = wire.peer.call("POST", "/svc.Echo/Call", GRPC);
+    call.request.end();
+    let stream = wire.stream();
+    let head = status_head(200, &[]);
+    let body = frame(b"pong");
+    let trailers = trailers_bytes(&[("grpc-status", "0")]);
+    let mut out = Reply::new();
+    wire.session
+        .emit(
+            stream,
+            E_HEAD | E_BODY | E_TRAILERS | E_END,
+            0,
+            &[head.as_slice(), body.as_slice(), trailers.as_slice(), b""],
+            wire.now,
+            &mut out,
+        )
+        .expect("the set");
+    for (tg, rec) in read(&out) {
+        if tg == WRITE && !rec.is_empty() {
+            wire.peer.io.feed(&rec);
+        }
+    }
+    wire.peer.read(&call);
+    wire.settle();
+    assert_eq!(call.data(), frame(b"pong"));
+    assert_eq!(call.trailer("grpc-status").as_deref(), Some("0"));
+}
+
+#[test]
+fn a_dialled_head_loses_the_fields_the_framer_owns() {
+    // Guards: content-length, connection, te other than trailers and a stated grpc-timeout are not sent on.
+    let mut wire = ClientWire::new(true);
+    let head = head_bytes(|w| {
+        w.put_text(generic::H_METHOD, "POST").unwrap();
+        w.put_text(generic::H_PATH, "/svc.Echo/Call").unwrap();
+        w.put_text(generic::H_AUTHORITY, "peer.test:80").unwrap();
+        w.put_pair(generic::PAIR, "content-type", b"application/grpc")
+            .unwrap();
+        w.put_pair(generic::PAIR, "te", b"trailers").unwrap();
+        w.put_pair(generic::PAIR, "te", b"gzip").unwrap();
+        w.put_pair(generic::PAIR, "content-length", b"5").unwrap();
+        w.put_pair(generic::PAIR, "connection", b"close").unwrap();
+        w.put_pair(generic::PAIR, "grpc-timeout", b"99S").unwrap();
+        w.put_pod(
+            generic::H_BUDGET_NS,
+            &U64Rec {
+                value: 2_000_000_000,
+            },
+        )
+        .unwrap();
+    });
+    let stream = wire.open(&head);
+    wire.send(stream, E_END, b"");
+    wire.settle();
+    let seen = lock(&wire.peer.seen).clone();
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].get("content-length").is_none());
+    assert!(seen[0].get("connection").is_none());
+    assert!(seen[0]
+        .get_all("te")
+        .iter()
+        .all(|v| v.to_str().unwrap() == "trailers"));
+    assert_eq!(seen[0].get_all("grpc-timeout").iter().count(), 1);
+}
+
+#[test]
+fn a_reply_head_cannot_state_its_content_type_or_connection_fields() {
+    // Guards: the reply's content-type is the framer's own and a connection field is never sent.
+    let mut wire = ServerWire::new(posture());
+    let call = wire.peer.call("POST", "/svc.Echo/Call", GRPC);
+    call.request.end();
+    let stream = wire.stream();
+    wire.emit(
+        stream,
+        E_HEAD,
+        0,
+        &status_head(
+            200,
+            &[("content-type", "text/plain"), ("connection", "close")],
+        ),
+    )
+    .unwrap();
+    wire.emit(
+        stream,
+        E_TRAILERS,
+        0,
+        &trailers_bytes(&[("grpc-status", "0")]),
+    )
+    .unwrap();
+    wire.peer.read(&call);
+    wire.settle();
+    assert_eq!(
+        call.header("content-type").as_deref(),
+        Some("application/grpc")
+    );
+    assert_eq!(call.header("connection"), None);
+}
+
+#[test]
+fn a_large_request_frame_reaches_core_byte_for_byte_in_pieces() {
+    // Guards: a STREAM_BODY carries any run of the stream's bytes; the pieces rejoin the frame exactly.
+    let mut wire = ServerWire::new(posture());
+    let call = wire.peer.call("POST", "/svc.Echo/Call", GRPC);
+    let whole = frame(&vec![9u8; 100 * 1024]);
+    call.request.push(Frame::data(Bytes::from(whole.clone())));
+    call.request.end();
+    let stream = wire.stream();
+    wire.settle();
+    let mut got = Vec::new();
+    for (tg, rec) in wire.core.iter().filter(|(tg, _)| *tg == tag::STREAM_BODY) {
+        let (b, tail) = Rec {
+            tag: *tg,
+            body: rec,
+        }
+        .pod_tail::<StreamBody>()
+        .unwrap();
+        if b.stream == stream {
+            got.extend_from_slice(tail);
+        }
+    }
+    assert_eq!(got, whole);
+}
+
+#[test]
+fn an_eof_on_an_accepted_call_resets_it_for_core() {
+    // Guards: the far end's connection ending under an open accepted call tells core a reset.
+    let mut wire = ServerWire::new(posture());
+    let _call = wire.peer.call("POST", "/svc.Echo/Call", GRPC);
+    let stream = wire.stream();
+    wire.take();
+    eof(
+        &mut wire.session,
+        &mut wire.peer.io,
+        wire.now,
+        &mut wire.core,
+    );
+    wire.settle();
+    assert!(count_of(&wire.core, tag::STREAM_RESET, stream) >= 1);
+}
+
+#[test]
+fn an_eof_on_a_dialled_call_ends_it_unavailable() {
+    // Guards: the connection ending under an unanswered dialled call fails it. hyper reports the lost
+    // connection with no h2 reason, which wire_failure maps to UNAVAILABLE (14).
+    let mut wire = ClientWire::new(false);
+    let stream = wire.open(&dial_head(None));
+    wire.send(stream, E_END, b"");
+    wire.settle();
+    eof(
+        &mut wire.session,
+        &mut wire.peer.io,
+        wire.now,
+        &mut wire.core,
+    );
+    wire.settle();
+    assert_eq!(status_told(&wire.core, stream).as_deref(), Some("14"));
+}
+
+#[test]
+fn a_body_after_the_reply_ended_is_taken_and_a_refusal_status_edge_is_accepted() {
+    // Guards: a late E_BODY on an ended reply is ignored with Ok, and E_REFUSE takes 400 and 599.
+    let mut wire = ServerWire::new(posture());
+    let call = wire.peer.call("POST", "/svc.Echo/Call", GRPC);
+    call.request.end();
+    let stream = wire.stream();
+    wire.emit(stream, E_HEAD, 0, &status_head(200, &[]))
+        .unwrap();
+    wire.emit(
+        stream,
+        E_TRAILERS,
+        0,
+        &trailers_bytes(&[("grpc-status", "0")]),
+    )
+    .unwrap();
+    assert!(wire.emit(stream, E_BODY, 0, &frame(b"late")).is_ok());
+    wire.settle();
+    assert!(wire.emit(stream, E_BODY, 0, &frame(b"later")).is_ok());
+
+    for status in [400, 599] {
+        let mut wire = ServerWire::new(posture());
+        let call = wire.peer.call("POST", "/svc.Echo/Call", GRPC);
+        call.request.end();
+        let stream = wire.stream();
+        assert!(
+            wire.emit(stream, E_REFUSE, status, b"x").is_ok(),
+            "{status}"
+        );
+    }
 }

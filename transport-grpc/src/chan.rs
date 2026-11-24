@@ -146,6 +146,13 @@ impl Chan {
         full
     }
 
+    /// Whether an outstanding STREAM_FULL has drained to the low-water mark ([`Chan::take_writable`]
+    /// would answer Ready), without consuming it.
+    pub(crate) fn writable_ready(&self) -> bool {
+        let s = self.state();
+        s.announced && s.waiting() <= STREAM_LOW_WATER
+    }
+
     /// Check an outstanding STREAM_FULL and consume it once the stream drains.
     pub(crate) fn take_writable(&self) -> Writability {
         let mut s = self.state();

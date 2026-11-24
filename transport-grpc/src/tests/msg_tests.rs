@@ -292,3 +292,25 @@ fn grpc_timeout_defaults_floor_to_the_finest_wire_unit_without_extending_the_bud
         assert!(timeout_ns(encoded.as_bytes()).unwrap() <= remaining);
     }
 }
+
+#[test]
+fn a_reset_code_maps_to_the_status_it_stands_for() {
+    assert_eq!(status_of_reset(7), 14);
+    assert_eq!(status_of_reset(8), 1);
+    assert_eq!(status_of_reset(11), 8);
+    assert_eq!(status_of_reset(12), 7);
+    assert_eq!(status_of_reset(1), 13);
+}
+
+#[test]
+fn a_reset_code_has_a_name_or_its_number() {
+    assert_eq!(reset_name(8), "CANCEL");
+    assert_eq!(reset_name(0x1f), "error code 0x1f");
+}
+
+#[test]
+fn a_refusal_status_maps_to_a_grpc_status() {
+    assert_eq!(status_of_refusal(413), 8);
+    assert_eq!(status_of_refusal(429), 8);
+    assert_eq!(status_of_refusal(404), 12);
+}

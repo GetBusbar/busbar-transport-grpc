@@ -8,8 +8,8 @@
 //! compressed; this transport negotiates no compression, and a call whose `grpc-encoding` names one
 //! is answered `UNIMPLEMENTED` with the `grpc-accept-encoding` it takes, [`unsupported_encoding`]),
 //! a four-byte big-endian length, the payload. The transport's streams carry these frames as a byte
-//! stream (`STREAM_BODY` flags 0, IF §8.7): each `STREAM_BODY` it hands core is one whole frame, and
-//! the frames core emits are checked against the same cutter.
+//! stream (`STREAM_BODY` flags 0, IF §8.7): a `STREAM_BODY` carries any run of the stream's bytes, not
+//! one whole frame, and the frames both ends send are checked as they pass by the same cutter.
 
 use std::borrow::Cow;
 
