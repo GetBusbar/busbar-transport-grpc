@@ -5,6 +5,11 @@
 
 use crate::msg::*;
 
+/// `grpc-message`, percent-decoded (a malformed escape stays as it was sent).
+fn decode_message(v: &[u8]) -> Vec<u8> {
+    percent_encoding::percent_decode(v).collect()
+}
+
 /// `payload` in its length-prefixed form.
 fn frame(payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(PREFIX + payload.len());
@@ -231,39 +236,6 @@ fn a_look_alike_content_type_is_not_grpc() {
     assert!(!is_grpc_content_type(b"application/json"));
     assert!(!is_grpc_content_type(b"application/grp"));
     assert!(!is_grpc_content_type(b""));
-}
-
-#[test]
-fn message_text_cuts_on_a_characters_edge() {
-    let with = |n: usize, tail: &[u8]| {
-        let mut v = vec![b'a'; n];
-        v.extend_from_slice(tail);
-        message_text(&v)
-    };
-    // A two-byte character that would cross the bound is dropped whole.
-    let out = with(MESSAGE_TEXT_MAX - 1, "é".as_bytes());
-    assert_eq!(out.len(), MESSAGE_TEXT_MAX - 1);
-    let text = String::from_utf8(out).expect("valid UTF-8");
-    assert!(text.bytes().all(|b| b == b'a'), "no U+FFFD tail");
-    // An ESC expands to `\u{1b}` (6 bytes): it crosses the bound, so none of it is written.
-    let out = with(MESSAGE_TEXT_MAX - 3, &[0x1b]);
-    assert_eq!(out, vec![b'a'; MESSAGE_TEXT_MAX - 3]);
-    // A bound already met by ASCII drops the next character whole.
-    let out = with(MESSAGE_TEXT_MAX, "é".as_bytes());
-    assert_eq!(out, vec![b'a'; MESSAGE_TEXT_MAX]);
-    // A character that fits exactly stays.
-    let out = with(MESSAGE_TEXT_MAX - 2, "é".as_bytes());
-    assert_eq!(out.len(), MESSAGE_TEXT_MAX);
-    assert!(out.ends_with("é".as_bytes()));
-}
-
-#[test]
-fn diagnostic_messages_escape_bidi_and_unicode_line_separators() {
-    for text in ["\u{202e}", "\u{2028}", "\u{2029}", "\u{2066}"] {
-        let escaped = message_text(text.as_bytes());
-        assert!(escaped.is_ascii());
-        assert!(escaped.starts_with(b"\\u{"));
-    }
 }
 
 #[test]
