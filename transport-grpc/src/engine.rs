@@ -331,11 +331,18 @@ impl Inner {
 /// What the tasks and the synchronous calls share.
 pub(crate) struct Shared {
     inner: Mutex<Inner>,
+    dropped_reply: AtomicBool,
 }
 
 impl Shared {
+    /// Called with the channel locked, including during call retirement while Inner is locked.
+    pub(crate) fn reply_dropped(&self) {
+        self.dropped_reply.store(true, Ordering::Release);
+    }
+
     fn new() -> Self {
         Self {
+            dropped_reply: AtomicBool::new(false),
             inner: Mutex::new(Inner {
                 out: Output::translating(),
                 ..Inner::default()
@@ -1223,32 +1230,41 @@ impl Session {
     /// connection that ended with calls still open.
     fn reap(&mut self, ran: Ran) {
         let mut g = self.shared.lock();
-        let gone: Vec<u64> = g
-            .servers
-            .iter()
-            .filter(|(_, call)| !(call.over && call.req_done) && call.chan.gone())
-            .map(|(id, _)| *id)
-            .collect();
-        for id in gone {
-            // hyper let the reply go before it was whole: nothing more of it will be encoded. Said here,
-            // at this point of the encoding order, so the end mark follows every byte already encoded.
-            if let Some(label) = g.out.dropped(id) {
-                self.labels.end(label, Ended::Failed(0));
+        // A clean body drop leaves no cancelled call. Keep the table's reset order when several
+        // replies were abandoned in the same pump.
+        if self.shared.dropped_reply.load(Ordering::Acquire)
+            && self.shared.dropped_reply.swap(false, Ordering::Acquire)
+        {
+            let gone: Vec<u64> = g
+                .servers
+                .iter()
+                .filter(|(_, call)| !(call.over && call.req_done) && call.chan.gone())
+                .map(|(id, _)| *id)
+                .collect();
+            for id in gone {
+                // hyper let the reply go before it was whole: nothing more of it will be encoded. Said here,
+                // at this point of the encoding order, so the end mark follows every byte already encoded.
+                if let Some(label) = g.out.dropped(id) {
+                    self.labels.end(label, Ended::Failed(0));
+                }
+                g.lose_call(id, H2_CANCEL);
             }
-            g.lose_call(id, H2_CANCEL);
         }
         if g.finished.is_none() || ran == Ran::BudgetLeft {
             // Tasks still owed a poll may yet end their own calls.
+            return;
+        }
+        let open: Vec<u64> = g.servers.keys().copied().collect();
+        for id in open {
+            g.lose_call(id, H2_CANCEL);
+        }
+        if g.clients.is_empty() {
             return;
         }
         let why = match &g.finished {
             Some(Finish::Failed(why)) => why.clone(),
             _ => "the connection to the far end ended".to_owned(),
         };
-        let open: Vec<u64> = g.servers.keys().copied().collect();
-        for id in open {
-            g.lose_call(id, H2_CANCEL);
-        }
         let dialled: Vec<u64> = g.clients.keys().copied().collect();
         for id in dialled {
             // A call whose task already ended it has gone from the table; the rest never got an
@@ -1344,7 +1360,7 @@ struct Ctx {
 impl Ctx {
     /// An accepted request: refused here when it is no gRPC call, else handed to core as a stream.
     fn accept_call(&self, req: Request<Incoming>) -> ReplyFut {
-        let chan = Chan::default();
+        let chan = Chan::accepted(&self.shared);
         let answer = ReplyFut {
             chan: chan.clone(),
             answered: false,
