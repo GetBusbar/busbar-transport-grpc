@@ -64,10 +64,9 @@ pub enum Bad {
 
 impl Bad {
     /// The `grpc-status` a call fails with for it: `RESOURCE_EXHAUSTED` for an oversize message, on
-    /// the dial and both accept paths (gRPC's status codes: "received message larger than max");
-    /// `UNIMPLEMENTED` for
-    /// a compression the door does not take (gRPC's compression rules, `compression.md`);
-    /// `INTERNAL` else.
+    /// every path a message is judged on, both ways and both roles (gRPC's status codes: "received
+    /// message larger than max"); `UNIMPLEMENTED` for a compression the door does not take (gRPC's
+    /// compression rules, `compression.md`); `INTERNAL` else.
     #[must_use]
     pub fn status(&self) -> u16 {
         match self {
