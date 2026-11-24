@@ -8,12 +8,12 @@
 //! compressed; this transport negotiates no compression, and a call whose `grpc-encoding` names one
 //! is answered `UNIMPLEMENTED` with the `grpc-accept-encoding` it takes, [`unsupported_encoding`]),
 //! a four-byte big-endian length, the payload. The transport's streams carry these frames as a byte
-//! stream (`STREAM_BODY` flags 0, IF §8.7): each `STREAM_BODY` it hands core is one whole frame, and
-//! the frames core emits are checked against the same cutter.
+//! stream (`STREAM_BODY` flags 0, IF §8.7): a `STREAM_BODY` carries any run of the stream's bytes, not
+//! one whole frame, and the frames both ends send are checked as they pass by the same cutter.
 
 use std::borrow::Cow;
 
-use percent_encoding::{percent_decode, percent_encode, AsciiSet, CONTROLS};
+use percent_encoding::{percent_encode, AsciiSet, CONTROLS};
 
 /// The prefix of a length-prefixed message.
 pub const PREFIX: usize = 5;
@@ -64,10 +64,9 @@ pub enum Bad {
 
 impl Bad {
     /// The `grpc-status` a call fails with for it: `RESOURCE_EXHAUSTED` for an oversize message, on
-    /// the dial and both accept paths (gRPC's status codes: "received message larger than max");
-    /// `UNIMPLEMENTED` for
-    /// a compression the door does not take (gRPC's compression rules, `compression.md`);
-    /// `INTERNAL` else.
+    /// every path a message is judged on, both ways and both roles (gRPC's status codes: "received
+    /// message larger than max"); `UNIMPLEMENTED` for a compression the door does not take (gRPC's
+    /// compression rules, `compression.md`); `INTERNAL` else.
     #[must_use]
     pub fn status(&self) -> u16 {
         match self {
@@ -92,9 +91,18 @@ pub fn unsupported_encoding(v: &[u8]) -> Option<Bad> {
     if v == ACCEPT_ENCODING.as_bytes() {
         return None;
     }
-    // TODO(cold): a refused call names the encoding it asked for, as text.
-    Some(Bad::Encoding(v.escape_ascii().to_string()))
+    // TODO(cold): a refused call names the encoding it asked for, as text: its first
+    // `ENCODING_NAME_MAX` bytes, so the refusal is never much larger than a sane request's name.
+    let shown = &v[..v.len().min(ENCODING_NAME_MAX)];
+    let mut name = shown.escape_ascii().to_string();
+    if shown.len() < v.len() {
+        name.push_str("...");
+    }
+    Some(Bad::Encoding(name))
 }
+
+/// The most bytes of a refused `grpc-encoding` value its refusal names.
+const ENCODING_NAME_MAX: usize = 64;
 
 impl std::fmt::Display for Bad {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -270,7 +278,7 @@ pub(crate) fn timeout_value(remaining_ns: u64) -> String {
 /// The longest `grpc-timeout` value: eight digits and the unit.
 pub(crate) const TIMEOUT_TEXT_MAX: usize = 9;
 
-/// [`timeout_value`]'s text, written into `text` (no allocation): what `locate` declares.
+/// [`timeout_value`]'s text, written into `text` (no allocation).
 pub(crate) fn timeout_text(remaining_ns: u64, text: &mut [u8; TIMEOUT_TEXT_MAX]) -> &[u8] {
     for (unit, scale) in [
         (b'n', 1_u64),
@@ -428,49 +436,8 @@ pub fn parse_status(v: &[u8]) -> u16 {
     }
 }
 
-/// The most bytes of a far end's `grpc-message` handed to the host as a failure's text.
+/// The most bytes of the text core writes for a refusal (`emit(E_REFUSE)`) that its `grpc-message` carries.
 pub const MESSAGE_TEXT_MAX: usize = 4096;
-
-/// `grpc-message`, percent-decoded (a malformed escape stays as it was sent).
-#[must_use]
-pub fn decode_message(v: &[u8]) -> Vec<u8> {
-    // TODO(cold): the far end's grpc-message, read once on the failure that carries it.
-    percent_decode(v).collect()
-}
-
-/// A far end's `grpc-message` value as the text the host is handed for the call's failure:
-/// percent-decoded ([`decode_message`]), read as UTF-8 with every invalid sequence replaced (U+FFFD),
-/// every control character escaped as Rust writes it (`\n`, `\u{1b}`), so no terminal escape or
-/// forged log line passes through, and cut to at most [`MESSAGE_TEXT_MAX`] bytes on a character's
-/// edge.
-#[must_use]
-pub fn message_text(v: &[u8]) -> Vec<u8> {
-    let decoded = decode_message(v);
-    let mut out = String::with_capacity(decoded.len().min(MESSAGE_TEXT_MAX));
-    for c in String::from_utf8_lossy(&decoded).chars() {
-        let before = out.len();
-        if c.is_control()
-            || matches!(c,
-                '\u{061C}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{2069}'
-                | '\u{FEFF}'
-                | '\u{FFF9}'..='\u{FFFB}'
-                | '\u{E0001}'..='\u{E007F}'
-            )
-        {
-            out.extend(c.escape_debug());
-        } else {
-            out.push(c);
-        }
-        if out.len() > MESSAGE_TEXT_MAX {
-            out.truncate(before);
-            break;
-        }
-    }
-    out.into_bytes()
-}
 
 /// The bytes a `grpc-message` this door writes escapes: every control, space, every non-ASCII byte
 /// and `"#%<>` `` ` `` `?{}` (a stricter set than gRPC's `%` plus outside `0x20..=0x7e`, so the

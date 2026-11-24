@@ -122,6 +122,18 @@ impl Chan {
         if let Some(waker) = s.waker.take() {
             waker.wake();
         }
+        // An accepted reply whose head never went out: its answer fails, and the stream is reset.
+        if let Some(waker) = s.head_waker.take() {
+            waker.wake();
+        }
+    }
+
+    /// Reset the stream unless its body was already ended: a request core finished is left to go out
+    /// whole.
+    pub(crate) fn cancel_if_open(&self) {
+        if !self.state().ended {
+            self.reset();
+        }
     }
 
     /// Whether the queued and in-hand bytes reach the high-water mark; if so, core is
@@ -132,6 +144,13 @@ impl Chan {
         let full = s.waiting() >= STREAM_HIGH_WATER;
         s.announced |= full;
         full
+    }
+
+    /// Whether an outstanding STREAM_FULL has drained to the low-water mark ([`Chan::take_writable`]
+    /// would answer Ready), without consuming it.
+    pub(crate) fn writable_ready(&self) -> bool {
+        let s = self.state();
+        s.announced && s.waiting() <= STREAM_LOW_WATER
     }
 
     /// Check an outstanding STREAM_FULL and consume it once the stream drains.
@@ -225,7 +244,8 @@ impl Body for ChanBody {
 
     fn is_end_stream(&self) -> bool {
         let s = self.0.state();
-        s.ended && s.frames.is_empty()
+        // A reset body is never at its end: it fails when polled, so the stream is reset, not ended.
+        !s.reset && s.ended && s.frames.is_empty()
     }
 }
 
@@ -245,11 +265,16 @@ pub(crate) struct ReplyFut {
 }
 
 impl std::future::Future for ReplyFut {
-    type Output = Result<http::Response<ChanBody>, std::convert::Infallible>;
+    // A reply reset before its head went out fails here: `hyper` resets the stream with the reason
+    // it finds in the error (CANCEL), as it does a failed body's.
+    type Output = Result<http::Response<ChanBody>, h2::Error>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut s = self.chan.state();
         let Some((status, fields)) = s.head.take() else {
+            if s.reset {
+                return Poll::Ready(Err(h2::Error::from(h2::Reason::CANCEL)));
+            }
             s.head_waker = Some(cx.waker().clone());
             return Poll::Pending;
         };

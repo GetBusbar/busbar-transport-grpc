@@ -5,6 +5,11 @@
 
 use crate::msg::*;
 
+/// `grpc-message`, percent-decoded (a malformed escape stays as it was sent).
+fn decode_message(v: &[u8]) -> Vec<u8> {
+    percent_encoding::percent_decode(v).collect()
+}
+
 /// `payload` in its length-prefixed form.
 fn frame(payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(PREFIX + payload.len());
@@ -234,39 +239,6 @@ fn a_look_alike_content_type_is_not_grpc() {
 }
 
 #[test]
-fn message_text_cuts_on_a_characters_edge() {
-    let with = |n: usize, tail: &[u8]| {
-        let mut v = vec![b'a'; n];
-        v.extend_from_slice(tail);
-        message_text(&v)
-    };
-    // A two-byte character that would cross the bound is dropped whole.
-    let out = with(MESSAGE_TEXT_MAX - 1, "é".as_bytes());
-    assert_eq!(out.len(), MESSAGE_TEXT_MAX - 1);
-    let text = String::from_utf8(out).expect("valid UTF-8");
-    assert!(text.bytes().all(|b| b == b'a'), "no U+FFFD tail");
-    // An ESC expands to `\u{1b}` (6 bytes): it crosses the bound, so none of it is written.
-    let out = with(MESSAGE_TEXT_MAX - 3, &[0x1b]);
-    assert_eq!(out, vec![b'a'; MESSAGE_TEXT_MAX - 3]);
-    // A bound already met by ASCII drops the next character whole.
-    let out = with(MESSAGE_TEXT_MAX, "é".as_bytes());
-    assert_eq!(out, vec![b'a'; MESSAGE_TEXT_MAX]);
-    // A character that fits exactly stays.
-    let out = with(MESSAGE_TEXT_MAX - 2, "é".as_bytes());
-    assert_eq!(out.len(), MESSAGE_TEXT_MAX);
-    assert!(out.ends_with("é".as_bytes()));
-}
-
-#[test]
-fn diagnostic_messages_escape_bidi_and_unicode_line_separators() {
-    for text in ["\u{202e}", "\u{2028}", "\u{2029}", "\u{2066}"] {
-        let escaped = message_text(text.as_bytes());
-        assert!(escaped.is_ascii());
-        assert!(escaped.starts_with(b"\\u{"));
-    }
-}
-
-#[test]
 fn status_signs_never_turn_a_malformed_status_into_success() {
     for value in [b"+0".as_slice(), b"+00", b"-0", b"00", b"013"] {
         assert_eq!(parse_status(value), UNKNOWN);
@@ -319,4 +291,40 @@ fn grpc_timeout_defaults_floor_to_the_finest_wire_unit_without_extending_the_bud
         assert_eq!(encoded, expected);
         assert!(timeout_ns(encoded.as_bytes()).unwrap() <= remaining);
     }
+}
+
+#[test]
+fn a_reset_code_maps_to_the_status_it_stands_for() {
+    assert_eq!(status_of_reset(7), 14);
+    assert_eq!(status_of_reset(8), 1);
+    assert_eq!(status_of_reset(11), 8);
+    assert_eq!(status_of_reset(12), 7);
+    assert_eq!(status_of_reset(1), 13);
+}
+
+#[test]
+fn a_reset_code_has_a_name_or_its_number() {
+    assert_eq!(reset_name(8), "CANCEL");
+    assert_eq!(reset_name(0x1f), "error code 0x1f");
+}
+
+#[test]
+fn a_refusal_status_maps_to_a_grpc_status() {
+    assert_eq!(status_of_refusal(413), 8);
+    assert_eq!(status_of_refusal(429), 8);
+    assert_eq!(status_of_refusal(404), 12);
+}
+
+#[test]
+fn a_refused_encoding_is_named_in_at_most_64_bytes() {
+    // Guards: the refusal names a long grpc-encoding cut to 64 bytes and "...", a short one whole.
+    let Some(Bad::Encoding(n)) = unsupported_encoding(&[b'x'; 100]) else {
+        panic!("a long encoding is refused");
+    };
+    assert_eq!(n, format!("{}...", "x".repeat(64)));
+    let Some(Bad::Encoding(n)) = unsupported_encoding(b"gzip") else {
+        panic!("gzip is refused");
+    };
+    assert_eq!(n, "gzip");
+    assert!(unsupported_encoding(b"identity").is_none());
 }
