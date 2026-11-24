@@ -270,7 +270,7 @@ pub(crate) fn timeout_value(remaining_ns: u64) -> String {
 /// The longest `grpc-timeout` value: eight digits and the unit.
 pub(crate) const TIMEOUT_TEXT_MAX: usize = 9;
 
-/// [`timeout_value`]'s text, written into `text` (no allocation): what `locate` declares.
+/// [`timeout_value`]'s text, written into `text` (no allocation).
 pub(crate) fn timeout_text(remaining_ns: u64, text: &mut [u8; TIMEOUT_TEXT_MAX]) -> &[u8] {
     for (unit, scale) in [
         (b'n', 1_u64),
