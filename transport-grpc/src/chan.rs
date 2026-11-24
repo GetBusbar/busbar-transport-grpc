@@ -113,12 +113,12 @@ impl Chan {
         }
     }
 
-    /// Whether `held` more bytes beside what is waiting stand at the high-water mark; if so, core is
+    /// Whether the queued and in-hand bytes reach the high-water mark; if so, core is
     /// being told (the stream is answered full) and hears when the queue drains
     /// ([`Chan::take_writable`]).
-    pub(crate) fn announce_full(&self, held: usize) -> bool {
+    pub(crate) fn announce_full(&self) -> bool {
         let mut s = self.state();
-        let full = s.waiting().saturating_add(held) >= STREAM_HIGH_WATER;
+        let full = s.waiting() >= STREAM_HIGH_WATER;
         s.announced |= full;
         full
     }

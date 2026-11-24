@@ -132,8 +132,8 @@ pub struct FrameCheck {
     have: usize,
     /// Payload bytes the current message still owes.
     owed: usize,
-    /// The stream is not one: every later push answers this.
-    failed: Option<Bad>,
+    /// The saved prefix was rejected and must yield the same error on every later call.
+    failed: bool,
 }
 
 impl FrameCheck {
@@ -145,7 +145,7 @@ impl FrameCheck {
             prefix: [0; PREFIX],
             have: 0,
             owed: 0,
-            failed: None,
+            failed: false,
         }
     }
 
@@ -156,8 +156,8 @@ impl FrameCheck {
     /// The stream is not a message stream: a compressed or invalid flag, or a message over the
     /// limit. The checker keeps that answer for every later push.
     pub fn push(&mut self, mut bytes: &[u8]) -> Result<(), Bad> {
-        if let Some(bad) = &self.failed {
-            return Err(bad.clone());
+        if self.failed {
+            return self.end();
         }
         while !bytes.is_empty() {
             if self.owed > 0 {
@@ -166,33 +166,46 @@ impl FrameCheck {
                 bytes = &bytes[n..];
                 continue;
             }
-            let take = (PREFIX - self.have).min(bytes.len());
-            self.prefix[self.have..self.have + take].copy_from_slice(&bytes[..take]);
-            self.have += take;
-            bytes = &bytes[take..];
-            if self.have < PREFIX {
-                continue;
-            }
-            self.have = 0;
-            let bad = match self.prefix[0] {
-                0 => None,
-                1 => Some(Bad::Compressed),
-                flag => Some(Bad::InvalidFlag(flag)),
+            let prefix = match (self.have, bytes.split_first_chunk::<PREFIX>()) {
+                (0, Some((prefix, rest))) => {
+                    bytes = rest;
+                    *prefix
+                }
+                _ => {
+                    let take = (PREFIX - self.have).min(bytes.len());
+                    self.prefix[self.have..self.have + take].copy_from_slice(&bytes[..take]);
+                    self.have += take;
+                    bytes = &bytes[take..];
+                    if self.have < PREFIX {
+                        break;
+                    }
+                    self.have = 0;
+                    self.prefix
+                }
             };
-            let n = u32::from_be_bytes([
-                self.prefix[1],
-                self.prefix[2],
-                self.prefix[3],
-                self.prefix[4],
-            ]) as usize;
-            let bad = bad.or_else(|| (n > self.max).then_some(Bad::TooLarge(n, self.max)));
-            if let Some(bad) = bad {
-                self.failed = Some(bad.clone());
-                return Err(bad);
+            match self.payload_len(prefix) {
+                Ok(n) => self.owed = n,
+                Err(bad) => {
+                    self.prefix = prefix;
+                    self.failed = true;
+                    return Err(bad);
+                }
             }
-            self.owed = n;
         }
         Ok(())
+    }
+
+    fn payload_len(&self, [flag, length @ ..]: [u8; PREFIX]) -> Result<usize, Bad> {
+        match flag {
+            0 => {}
+            1 => return Err(Bad::Compressed),
+            other => return Err(Bad::InvalidFlag(other)),
+        }
+        let len = u32::from_be_bytes(length) as usize;
+        if len > self.max {
+            return Err(Bad::TooLarge(len, self.max));
+        }
+        Ok(len)
     }
 
     /// Whether the bytes judged so far end between messages.
@@ -207,10 +220,12 @@ impl FrameCheck {
     ///
     /// [`Bad::Truncated`] when it ended inside a message.
     pub fn end(&self) -> Result<(), Bad> {
-        match &self.failed {
-            Some(bad) => Err(bad.clone()),
-            None if self.at_boundary() => Ok(()),
-            None => Err(Bad::Truncated),
+        if self.failed {
+            self.payload_len(self.prefix).map(|_| ())
+        } else if self.at_boundary() {
+            Ok(())
+        } else {
+            Err(Bad::Truncated)
         }
     }
 }
@@ -403,25 +418,13 @@ pub fn status_of_refusal(status: u32) -> u16 {
     }
 }
 
-/// The `grpc-message` a refusal's neutral status ends a call with when its trailer block states
-/// no `grpc-status`.
-#[must_use]
-#[cfg(test)]
-pub fn refusal_message(status: u32) -> String {
-    words(format_args!("busbar answered HTTP {status}"))
-}
-
 /// A `grpc-status` value, read: the canonical codes are `0..=16`; anything else is `UNKNOWN`.
 #[must_use]
 pub fn parse_status(v: &[u8]) -> u16 {
-    canonical_status(v).unwrap_or(UNKNOWN)
-}
-
-pub(crate) fn canonical_status(v: &[u8]) -> Option<u16> {
     match v.trim_ascii() {
-        [digit @ b'0'..=b'9'] => Some(u16::from(*digit - b'0')),
-        [b'1', digit @ b'0'..=b'6'] => Some(10 + u16::from(*digit - b'0')),
-        _ => None,
+        [digit @ b'0'..=b'9'] => u16::from(*digit - b'0'),
+        [b'1', digit @ b'0'..=b'6'] => 10 + u16::from(*digit - b'0'),
+        _ => UNKNOWN,
     }
 }
 
