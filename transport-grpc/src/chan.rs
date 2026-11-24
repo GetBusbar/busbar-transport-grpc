@@ -23,6 +23,15 @@ pub(crate) const STREAM_HIGH_WATER: usize = 1 << 20;
 /// (STREAM_WRITABLE).
 pub(crate) const STREAM_LOW_WATER: usize = 256 * 1024;
 
+pub(crate) enum Writability {
+    /// Core has not been told this stream is full.
+    Unannounced,
+    /// An announced stream is still above its low-water mark.
+    Waiting,
+    /// The stream drained and its announcement has been consumed.
+    Ready,
+}
+
 #[derive(Default)]
 struct State {
     frames: VecDeque<Frame<Bytes>>,
@@ -114,14 +123,17 @@ impl Chan {
         full
     }
 
-    /// Whether a stream answered full has drained to its low-water mark: once per announcement.
-    pub(crate) fn take_writable(&self) -> bool {
+    /// Check an outstanding STREAM_FULL and consume it once the stream drains.
+    pub(crate) fn take_writable(&self) -> Writability {
         let mut s = self.state();
-        let writable = s.announced && s.waiting() <= STREAM_LOW_WATER;
-        if writable {
-            s.announced = false;
+        if !s.announced {
+            return Writability::Unannounced;
         }
-        writable
+        if s.waiting() > STREAM_LOW_WATER {
+            return Writability::Waiting;
+        }
+        s.announced = false;
+        Writability::Ready
     }
 
     /// The body ends after the frames queued.
