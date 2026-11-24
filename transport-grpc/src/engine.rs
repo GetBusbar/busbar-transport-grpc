@@ -1597,6 +1597,26 @@ fn status_trailers(code: u16, why: &str) -> HeaderMap {
     fields
 }
 
+/// The field a status's details (a `google.rpc.Status`, its message included) travel in.
+const GRPC_STATUS_DETAILS: &str = "grpc-status-details-bin";
+
+/// A dialled answer's `fields` (a head, or trailers) as core is told them: the far end's
+/// `grpc-message` and `grpc-status-details-bin` are dropped, and a `grpc-status` it states is read
+/// as its code and stated again with this framer's fixed sentence for it
+/// ([`msg::far_status_text`]). No text a far end wrote as its status reaches core, so none reaches
+/// another kind or a client (S-GRPC-MSG).
+fn fixed_status(fields: &mut HeaderMap) {
+    let code = fields
+        .get(msg::GRPC_STATUS)
+        .map(|v| msg::parse_status(v.as_bytes()));
+    fields.remove(msg::GRPC_MESSAGE);
+    fields.remove(GRPC_STATUS_DETAILS);
+    if let Some(code) = code {
+        fields.remove(msg::GRPC_STATUS);
+        fields.extend(status_trailers(code, msg::far_status_text(code)));
+    }
+}
+
 const ANSWER_HEAD_TOO_LARGE: &str = "the answer's head is too large";
 const DEADLINE_TEXT: &str = "deadline exceeded";
 const OVER_BOUND: &str = "the stream's queue is past its bound: the far end is not reading";
@@ -2048,6 +2068,10 @@ async fn run_call(
     };
     let (mut parts, mut body) = response.into_parts();
     let stated = parts.headers.contains_key(msg::GRPC_STATUS);
+    if !stated {
+        // A head that states no status carries none of the far end's status text either.
+        fixed_status(&mut parts.headers);
+    }
     if !stated && parts.status != StatusCode::OK {
         // A far end (or a proxy or auth wall in front of it) answering with an HTTP status and no
         // `grpc-status`: its head, then the status that HTTP status stands for.
@@ -2096,6 +2120,7 @@ async fn run_call(
                 status.insert(HeaderName::from_static(name), value);
             }
         }
+        fixed_status(&mut status);
         status
     });
     let Ok(tail) = status_head(parts.status, Some(&parts.headers)) else {
@@ -2158,7 +2183,7 @@ async fn run_call(
                     }
                 }
                 Err(other) => {
-                    let Ok(trailers) = other.into_trailers() else {
+                    let Ok(mut trailers) = other.into_trailers() else {
                         continue;
                     };
                     if !trailers.contains_key(msg::GRPC_STATUS) {
@@ -2188,6 +2213,7 @@ async fn run_call(
                             return;
                         }
                     }
+                    fixed_status(&mut trailers);
                     let tail = pairs_of(&trailers).unwrap_or_default();
                     shared.dialled(
                         id,
