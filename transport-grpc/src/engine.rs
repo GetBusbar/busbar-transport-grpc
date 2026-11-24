@@ -151,6 +151,8 @@ struct Srv {
     watch: Option<Waker>,
     /// The trailers core stated, kept until its E_END.
     trailers: Option<HeaderMap>,
+    /// The wire stream hyper labels the reply by, where it states one.
+    wire: Option<u32>,
 }
 
 impl Srv {
@@ -218,6 +220,9 @@ struct Inner {
     /// The output state of every call (transport 2.0): which stream each labelled run leaves under, and
     /// every end mark. hyper labels by wire stream; this framer numbers its calls itself on both sides.
     out: Output,
+    /// Wire streams whose reply the framer ended itself (core was told a reset, so it states no E_END):
+    /// hyper's end for each is stated failed, and the stream leaves `out` there, not at the session's end.
+    failed: foldhash::HashSet<u64>,
 }
 
 impl Inner {
@@ -234,6 +239,17 @@ impl Inner {
         self.clients
             .get(&stream)
             .is_some_and(|call| call.chan.announce_full())
+    }
+
+    /// Whether a stream answered full has drained to its low-water mark: the streams
+    /// `Session::writable` scans, without consuming the announcement.
+    fn writable_ready(&self) -> bool {
+        self.servers
+            .values()
+            .filter(|call| !call.over)
+            .map(|call| &call.chan)
+            .chain(self.clients.values().map(|call| &call.chan))
+            .any(Chan::writable_ready)
     }
 
     fn alloc(&mut self) -> u64 {
@@ -288,6 +304,9 @@ impl Inner {
         if !call.over {
             call.chan.drop_queued();
             call.close(status_trailers(code, why), false);
+            if let Some(wire) = call.wire {
+                self.failed.insert(u64::from(wire));
+            }
         }
         self.queue(Ev::Reset {
             stream: id,
@@ -508,7 +527,16 @@ impl hyper::serialization::Labels for Sink {
             hyper::serialization::End::Shutdown => Ended::Shutdown,
             hyper::serialization::End::Failed(code) => Ended::Failed(code),
         };
-        self.shared.lock().out.finished(stream);
+        let how = {
+            let mut g = self.shared.lock();
+            g.out.finished(stream);
+            // A reply the framer ended itself is no end core asked for (rule L5): it ends failed.
+            if g.failed.remove(&stream) && !matches!(how, Ended::Failed(_)) {
+                Ended::Failed(0)
+            } else {
+                how
+            }
+        };
         self.labels.end(stream, how);
     }
 }
@@ -979,6 +1007,9 @@ impl Session {
                 if arg == RESET_STALLED && !call.committed {
                     call.chan.drop_queued();
                     call.close(status_trailers(msg::RESOURCE_EXHAUSTED, STALLED), false);
+                    if let Some(wire) = call.wire {
+                        g.failed.insert(u64::from(wire));
+                    }
                 } else {
                     call.chan.reset();
                 }
@@ -1038,7 +1069,18 @@ impl Session {
             call.over = true;
             return;
         }
-        call.close(status_trailers(msg::OK, ""), true);
+        // A head that states its own grpc-status is a trailers-only answer already: it is closed as
+        // stated, not overwritten with OK.
+        let stated = call
+            .staged
+            .as_ref()
+            .is_some_and(|(_, fields)| fields.contains_key(msg::GRPC_STATUS));
+        let trailers = if stated {
+            HeaderMap::new()
+        } else {
+            status_trailers(msg::OK, "")
+        };
+        call.close(trailers, true);
     }
 
     /// Open a dialled call from core's E_HEAD: the request, its body channel, its deadline, and the
@@ -1185,6 +1227,11 @@ impl Session {
                 let g = self.shared.lock();
                 owes = !g.events.is_empty();
                 let full = g.full(stream);
+                // The tasks this emit ran may have drained a stream answered full: STREAM_WRITABLE is
+                // an ingest or timer answer's, so this one asks to be called again at once.
+                if self.waiting_writable && !owes {
+                    owes = g.writable_ready();
+                }
                 drop(g);
                 if full {
                     self.waiting_writable = true;
@@ -1478,6 +1525,7 @@ impl Ctx {
                     frames: FrameCheck::new(self.max),
                     watch: None,
                     trailers: None,
+                    wire,
                 },
             );
             g.queue(Ev::Head { stream: id, tail });
@@ -2084,6 +2132,16 @@ async fn run_call(
                     let Ok(trailers) = other.into_trailers() else {
                         continue;
                     };
+                    if !trailers.contains_key(msg::GRPC_STATUS) {
+                        // As an answer that ends with no trailers at all: no status, no gRPC answer.
+                        shared.lock().fail_dialled(
+                            id,
+                            true,
+                            msg::INTERNAL,
+                            "the answer's trailers carry no grpc-status",
+                        );
+                        return;
+                    }
                     if let Err(bad) = frames.end() {
                         // The far end truncated the message stream. The trailers' own status stands
                         // when it is not OK; a truncated stream that claims success is the framer's
