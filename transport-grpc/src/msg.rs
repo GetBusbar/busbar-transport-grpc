@@ -436,6 +436,32 @@ pub fn parse_status(v: &[u8]) -> u16 {
     }
 }
 
+/// The fixed sentence a dialled far end's status `code` reaches core with as its `grpc-message`, in
+/// place of the far end's own words (empty for `OK`: no message). A far end's `grpc-message` and
+/// `grpc-status-details-bin` are its prose: they never reach core, another kind or a client.
+#[must_use]
+pub fn far_status_text(code: u16) -> &'static str {
+    match code {
+        OK => "",
+        CANCELLED => "the far end cancelled the call",
+        INVALID_ARGUMENT => "the far end refused the call's argument as invalid",
+        DEADLINE_EXCEEDED => "the far end's deadline for the call passed",
+        5 => "the far end found no such entity",
+        6 => "the far end says the entity already exists",
+        PERMISSION_DENIED => "the far end denied permission for the call",
+        RESOURCE_EXHAUSTED => "the far end ran out of a resource for the call",
+        9 => "the far end refused the call in its current state",
+        10 => "the far end aborted the call",
+        11 => "the far end says the call is out of range",
+        UNIMPLEMENTED => "the far end does not implement the call",
+        INTERNAL => "the far end failed the call with an internal error",
+        UNAVAILABLE => "the far end is unavailable",
+        15 => "the far end lost data for the call",
+        UNAUTHENTICATED => "the far end did not authenticate the call",
+        _ => "the far end failed the call for an unknown reason",
+    }
+}
+
 /// The most bytes of the text core writes for a refusal (`emit(E_REFUSE)`) that its `grpc-message` carries.
 pub const MESSAGE_TEXT_MAX: usize = 4096;
 
