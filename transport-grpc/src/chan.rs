@@ -7,12 +7,14 @@
 
 use std::collections::VecDeque;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
 use http_body::{Body, Frame};
+
+use crate::engine::Shared;
 
 /// A STREAM'S OWN BACKPRESSURE (IF §8.7 STREAM_FULL): the payload bytes one stream may queue for the
 /// far end, framer-side, before the `emit` that reaches it is answered STREAM_FULL. An h2 stream whose
@@ -23,6 +25,15 @@ pub(crate) const STREAM_HIGH_WATER: usize = 1 << 20;
 /// (STREAM_WRITABLE).
 pub(crate) const STREAM_LOW_WATER: usize = 256 * 1024;
 
+pub(crate) enum Writability {
+    /// Core has not been told this stream is full.
+    Unannounced,
+    /// An announced stream is still above its low-water mark.
+    Waiting,
+    /// The stream drained and its announcement has been consumed.
+    Ready,
+}
+
 #[derive(Default)]
 struct State {
     frames: VecDeque<Frame<Bytes>>,
@@ -30,6 +41,8 @@ struct State {
     /// The connection let go of the body before its end: the far end reset the stream. Nothing is
     /// queued for it again.
     gone: bool,
+    /// On an accepted reply, notify the session when the reader abandons this channel.
+    session: Weak<Shared>,
     /// The stream was failed: the connection resets it rather than end it, so a far end never takes
     /// a cut-short body for a whole one.
     reset: bool,
@@ -60,6 +73,13 @@ impl State {
 pub(crate) struct Chan(Arc<Mutex<State>>);
 
 impl Chan {
+    pub(crate) fn accepted(session: &Arc<Shared>) -> Self {
+        Self(Arc::new(Mutex::new(State {
+            session: Arc::downgrade(session),
+            ..State::default()
+        })))
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -104,24 +124,27 @@ impl Chan {
         }
     }
 
-    /// Whether `held` more bytes beside what is waiting stand at the high-water mark; if so, core is
+    /// Whether the queued and in-hand bytes reach the high-water mark; if so, core is
     /// being told (the stream is answered full) and hears when the queue drains
     /// ([`Chan::take_writable`]).
-    pub(crate) fn announce_full(&self, held: usize) -> bool {
+    pub(crate) fn announce_full(&self) -> bool {
         let mut s = self.state();
-        let full = s.waiting().saturating_add(held) >= STREAM_HIGH_WATER;
+        let full = s.waiting() >= STREAM_HIGH_WATER;
         s.announced |= full;
         full
     }
 
-    /// Whether a stream answered full has drained to its low-water mark: once per announcement.
-    pub(crate) fn take_writable(&self) -> bool {
+    /// Check an outstanding STREAM_FULL and consume it once the stream drains.
+    pub(crate) fn take_writable(&self) -> Writability {
         let mut s = self.state();
-        let writable = s.announced && s.waiting() <= STREAM_LOW_WATER;
-        if writable {
-            s.announced = false;
+        if !s.announced {
+            return Writability::Unannounced;
         }
-        writable
+        if s.waiting() > STREAM_LOW_WATER {
+            return Writability::Waiting;
+        }
+        s.announced = false;
+        Writability::Ready
     }
 
     /// The body ends after the frames queued.
@@ -143,8 +166,11 @@ impl Chan {
         let mut s = self.state();
         // The connection dropped the body, and with it any frame it held.
         s.in_hand = 0;
-        if !(s.ended && s.frames.is_empty()) {
+        if !(s.gone || s.ended && s.frames.is_empty()) {
             s.gone = true;
+            if let Some(session) = s.session.upgrade() {
+                session.reply_dropped();
+            }
             s.frames.clear();
             s.queued = 0;
         }
