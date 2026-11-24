@@ -13,7 +13,7 @@
 
 use std::borrow::Cow;
 
-use percent_encoding::{percent_decode, percent_encode, AsciiSet, CONTROLS};
+use percent_encoding::{percent_encode, AsciiSet, CONTROLS};
 
 /// The prefix of a length-prefixed message.
 pub const PREFIX: usize = 5;
@@ -430,47 +430,6 @@ pub fn parse_status(v: &[u8]) -> u16 {
 
 /// The most bytes of a far end's `grpc-message` handed to the host as a failure's text.
 pub const MESSAGE_TEXT_MAX: usize = 4096;
-
-/// `grpc-message`, percent-decoded (a malformed escape stays as it was sent).
-#[must_use]
-pub fn decode_message(v: &[u8]) -> Vec<u8> {
-    // TODO(cold): the far end's grpc-message, read once on the failure that carries it.
-    percent_decode(v).collect()
-}
-
-/// A far end's `grpc-message` value as the text the host is handed for the call's failure:
-/// percent-decoded ([`decode_message`]), read as UTF-8 with every invalid sequence replaced (U+FFFD),
-/// every control character escaped as Rust writes it (`\n`, `\u{1b}`), so no terminal escape or
-/// forged log line passes through, and cut to at most [`MESSAGE_TEXT_MAX`] bytes on a character's
-/// edge.
-#[must_use]
-pub fn message_text(v: &[u8]) -> Vec<u8> {
-    let decoded = decode_message(v);
-    let mut out = String::with_capacity(decoded.len().min(MESSAGE_TEXT_MAX));
-    for c in String::from_utf8_lossy(&decoded).chars() {
-        let before = out.len();
-        if c.is_control()
-            || matches!(c,
-                '\u{061C}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{2069}'
-                | '\u{FEFF}'
-                | '\u{FFF9}'..='\u{FFFB}'
-                | '\u{E0001}'..='\u{E007F}'
-            )
-        {
-            out.extend(c.escape_debug());
-        } else {
-            out.push(c);
-        }
-        if out.len() > MESSAGE_TEXT_MAX {
-            out.truncate(before);
-            break;
-        }
-    }
-    out.into_bytes()
-}
 
 /// The bytes a `grpc-message` this door writes escapes: every control, space, every non-ASCII byte
 /// and `"#%<>` `` ` `` `?{}` (a stricter set than gRPC's `%` plus outside `0x20..=0x7e`, so the
