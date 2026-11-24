@@ -418,15 +418,11 @@ pub fn parse_status(v: &[u8]) -> u16 {
 }
 
 pub(crate) fn canonical_status(v: &[u8]) -> Option<u16> {
-    let v = v.trim_ascii();
-    if v.is_empty() || (v.len() > 1 && v[0] == b'0') || !v.iter().all(u8::is_ascii_digit) {
-        return None;
+    match v.trim_ascii() {
+        [digit @ b'0'..=b'9'] => Some(u16::from(*digit - b'0')),
+        [b'1', digit @ b'0'..=b'6'] => Some(10 + u16::from(*digit - b'0')),
+        _ => None,
     }
-    std::str::from_utf8(v)
-        .ok()?
-        .parse::<u16>()
-        .ok()
-        .filter(|code| *code <= UNAUTHENTICATED)
 }
 
 /// The most bytes of a far end's `grpc-message` handed to the host as a failure's text.

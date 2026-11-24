@@ -34,7 +34,7 @@ use hyper::client::conn::http2 as client;
 use hyper::rt::{Executor, Sleep, Timer};
 use hyper::server::conn::http2 as server;
 
-use crate::chan::{Chan, ChanBody, ReplyFut, STREAM_HIGH_WATER};
+use crate::chan::{Chan, ChanBody, ReplyFut, Writability, STREAM_HIGH_WATER};
 use crate::msg::{self, FrameCheck};
 
 /// HTTP/2 flow-control windows a connection declares, in bytes: `SETTINGS_INITIAL_WINDOW_SIZE` per
@@ -217,6 +217,16 @@ impl Inner {
     fn queue(&mut self, ev: Ev) {
         self.held += ev.cost();
         self.events.push_back(ev);
+    }
+
+    /// Whether `stream` now stands at its high-water mark, after the piece just taken.
+    fn full(&self, stream: u64) -> bool {
+        if let Some(call) = self.servers.get(&stream) {
+            return !call.over && call.chan.announce_full(0);
+        }
+        self.clients
+            .get(&stream)
+            .is_some_and(|call| call.chan.announce_full(0))
     }
 
     fn alloc(&mut self) -> u64 {
@@ -592,6 +602,8 @@ pub struct Session {
     /// The connection's label queue: where this session states that a reply hyper let go of will not be
     /// completed, at that point of the encoding order.
     labels: MemLabels,
+    /// Some stream reported STREAM_FULL and may still owe a STREAM_WRITABLE.
+    waiting_writable: bool,
     /// CLOSE was written.
     closed: bool,
 }
@@ -643,6 +655,7 @@ impl Session {
             exec,
             timer,
             labels,
+            waiting_writable: false,
             closed: false,
         }
     }
@@ -698,6 +711,7 @@ impl Session {
             exec,
             timer,
             labels,
+            waiting_writable: false,
             closed: false,
         }
     }
@@ -1140,8 +1154,12 @@ impl Session {
                 self.writable(out)?;
             }
             Flow::Emit(stream) => {
-                owes = !self.shared.lock().events.is_empty();
-                if self.full(stream) {
+                let g = self.shared.lock();
+                owes = !g.events.is_empty();
+                let full = g.full(stream);
+                drop(g);
+                if full {
+                    self.waiting_writable = true;
                     out.put_pod(tag::STREAM_FULL, &StreamFlow { stream })?;
                 }
             }
@@ -1294,16 +1312,23 @@ impl Session {
 
     /// STREAM_WRITABLE for every stream whose queue drained since it was answered full.
     fn writable<W: Writer>(&mut self, out: &mut W) -> Result<(), Fail> {
-        let g = self.shared.lock();
-        let mut ids: Vec<u64> = Vec::new();
-        for (id, call) in &g.servers {
-            if !call.over && call.chan.take_writable() {
-                ids.push(*id);
-            }
+        if !self.waiting_writable {
+            return Ok(());
         }
-        for (id, call) in &g.clients {
-            if call.chan.take_writable() {
-                ids.push(*id);
+        let g = self.shared.lock();
+        let mut ids = Vec::new();
+        self.waiting_writable = false;
+        let servers = g
+            .servers
+            .iter()
+            .filter(|(_, call)| !call.over)
+            .map(|(id, call)| (id, &call.chan));
+        let clients = g.clients.iter().map(|(id, call)| (id, &call.chan));
+        for (id, chan) in servers.chain(clients) {
+            match chan.take_writable() {
+                Writability::Ready => ids.push(*id),
+                Writability::Waiting => self.waiting_writable = true,
+                Writability::Unannounced => {}
             }
         }
         drop(g);
@@ -1311,17 +1336,6 @@ impl Session {
             out.put_pod(tag::STREAM_WRITABLE, &StreamFlow { stream })?;
         }
         Ok(())
-    }
-
-    /// Whether `stream` now stands at its high-water mark, after the piece just taken.
-    fn full(&self, stream: u64) -> bool {
-        let g = self.shared.lock();
-        if let Some(call) = g.servers.get(&stream) {
-            return !call.over && call.chan.announce_full(0);
-        }
-        g.clients
-            .get(&stream)
-            .is_some_and(|call| call.chan.announce_full(0))
     }
 }
 
@@ -1903,22 +1917,13 @@ async fn run_call(
         }
         Some(Ok(response)) => response,
     };
-    let (parts, mut body) = response.into_parts();
+    let (mut parts, mut body) = response.into_parts();
     let stated = parts.headers.contains_key(msg::GRPC_STATUS);
-    let head_fields = |strip: bool| {
-        let mut fields = parts.headers.clone();
-        if strip {
-            fields.remove(msg::GRPC_STATUS);
-            fields.remove(msg::GRPC_MESSAGE);
-            fields.remove("grpc-status-details-bin");
-        }
-        fields
-    };
     if !stated && parts.status != StatusCode::OK {
         // A far end (or a proxy or auth wall in front of it) answering with an HTTP status and no
         // `grpc-status`: its head, then the status that HTTP status stands for.
         let code = parts.status.as_u16();
-        let Ok(tail) = status_head(parts.status, Some(&head_fields(false))) else {
+        let Ok(tail) = status_head(parts.status, Some(&parts.headers)) else {
             shared
                 .lock()
                 .fail_dialled(id, false, msg::INTERNAL, "the answer's head is too large");
@@ -1951,16 +1956,30 @@ async fn run_call(
             .fail_dialled(id, false, msg::UNKNOWN, "the answer is not gRPC");
         return;
     }
-    let Ok(tail) = status_head(parts.status, Some(&head_fields(stated))) else {
+    let status = stated.then(|| {
+        let mut status = HeaderMap::new();
+        for name in [
+            msg::GRPC_STATUS,
+            msg::GRPC_MESSAGE,
+            "grpc-status-details-bin",
+        ] {
+            if let Some(value) = parts.headers.remove(name) {
+                status.insert(HeaderName::from_static(name), value);
+            }
+        }
+        status
+    });
+    let Ok(tail) = status_head(parts.status, Some(&parts.headers)) else {
         shared
             .lock()
             .fail_dialled(id, false, msg::INTERNAL, "the answer's head is too large");
         return;
     };
+    drop(parts.headers);
     if !shared.dialled(id, [Ev::Head { stream: id, tail }]) {
         return;
     }
-    if stated {
+    if let Some(status) = status {
         // Trailers-only: the status travels in the head's own fields.
         if !body.is_end_stream() {
             shared.lock().fail_dialled(
@@ -1970,16 +1989,6 @@ async fn run_call(
                 "the answer states grpc-status before its body ended",
             );
             return;
-        }
-        let mut status = HeaderMap::new();
-        for name in [
-            msg::GRPC_STATUS,
-            msg::GRPC_MESSAGE,
-            "grpc-status-details-bin",
-        ] {
-            if let Some(value) = parts.headers.get(name) {
-                status.insert(HeaderName::from_static(name), value.clone());
-            }
         }
         let trailers = pairs_of(&status).unwrap_or_default();
         shared.dialled(
