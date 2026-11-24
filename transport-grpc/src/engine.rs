@@ -222,11 +222,11 @@ impl Inner {
     /// Whether `stream` now stands at its high-water mark, after the piece just taken.
     fn full(&self, stream: u64) -> bool {
         if let Some(call) = self.servers.get(&stream) {
-            return !call.over && call.chan.announce_full(0);
+            return !call.over && call.chan.announce_full();
         }
         self.clients
             .get(&stream)
-            .is_some_and(|call| call.chan.announce_full(0))
+            .is_some_and(|call| call.chan.announce_full())
     }
 
     fn alloc(&mut self) -> u64 {
@@ -258,16 +258,14 @@ impl Inner {
     /// the reason, so the far end can tell it from a drain, which lets a call finish. Core is closing the
     /// connection and is told nothing per call.
     fn revoke_calls(&mut self) {
-        let open: Vec<u64> = self.servers.keys().copied().collect();
-        for id in open {
-            if let Some(call) = self.servers.get_mut(&id) {
-                if !call.over {
-                    call.chan.drop_queued();
-                    call.close(status_trailers(msg::UNAUTHENTICATED, REVOKED), false);
-                }
-                call.req_done = true;
+        for (_, mut call) in self.servers.drain() {
+            if !call.over {
+                call.chan.drop_queued();
+                call.close(status_trailers(msg::UNAUTHENTICATED, REVOKED), false);
             }
-            self.retire(id);
+            if let Some(waker) = call.watch {
+                waker.wake();
+            }
         }
     }
 
@@ -284,7 +282,6 @@ impl Inner {
             call.chan.drop_queued();
             call.close(status_trailers(code, why), false);
         }
-        call.req_done = true;
         self.queue(Ev::Reset {
             stream: id,
             code: reset,
@@ -964,9 +961,7 @@ impl Session {
                     call.close(status_trailers(msg::RESOURCE_EXHAUSTED, STALLED), false);
                 } else {
                     call.chan.reset();
-                    call.over = true;
                 }
-                call.req_done = true;
                 g.retire(stream);
                 Ok(())
             }
@@ -978,15 +973,13 @@ impl Session {
                         "emit: a refusal's status is outside 400..=599",
                     ));
                 }
-                let code = msg::status_of_refusal(status);
-                let text = core_text(bytes);
                 // Before any head is out this is a trailers-only frame, after it trailers: whatever
                 // core believes (`E_REFUSE_HEAD_SENT`), the wire is judged by what went out.
                 if !call.over {
                     call.chan.drop_queued();
-                    call.close(status_trailers(code, &text), false);
+                    let code = msg::status_of_refusal(status);
+                    call.close(status_trailers(code, &core_text(bytes)), false);
                 }
-                call.req_done = true;
                 g.retire(stream);
                 Ok(())
             }
@@ -1479,6 +1472,8 @@ fn status_trailers(code: u16, why: &str) -> HeaderMap {
     fields
 }
 
+const ANSWER_HEAD_TOO_LARGE: &str = "the answer's head is too large";
+const DEADLINE_TEXT: &str = "deadline exceeded";
 const OVER_BOUND: &str = "the stream's queue is past its bound: the far end is not reading";
 const REVOKED: &str = "the connection's credential was revoked";
 const STALLED: &str = "the stream stalled: the far end is not reading";
@@ -1896,7 +1891,7 @@ async fn deadline(shared: Arc<Shared>, id: u64, mut sleep: Pin<Box<dyn Sleep>>) 
     if expired {
         shared
             .lock()
-            .fail_call(id, msg::DEADLINE_EXCEEDED, "deadline exceeded", H2_CANCEL);
+            .fail_call(id, msg::DEADLINE_EXCEEDED, DEADLINE_TEXT, H2_CANCEL);
     }
 }
 
@@ -1926,7 +1921,7 @@ async fn run_call(
         let Ok(tail) = status_head(parts.status, Some(&parts.headers)) else {
             shared
                 .lock()
-                .fail_dialled(id, false, msg::INTERNAL, "the answer's head is too large");
+                .fail_dialled(id, false, msg::INTERNAL, ANSWER_HEAD_TOO_LARGE);
             return;
         };
         let why = msg::words(format_args!("HTTP status {code}"));
@@ -1972,7 +1967,7 @@ async fn run_call(
     let Ok(tail) = status_head(parts.status, Some(&parts.headers)) else {
         shared
             .lock()
-            .fail_dialled(id, false, msg::INTERNAL, "the answer's head is too large");
+            .fail_dialled(id, false, msg::INTERNAL, ANSWER_HEAD_TOO_LARGE);
         return;
     };
     drop(parts.headers);
@@ -2032,13 +2027,13 @@ async fn run_call(
                     let Ok(trailers) = other.into_trailers() else {
                         continue;
                     };
-                    let code = trailers
-                        .get(msg::GRPC_STATUS)
-                        .map_or(msg::UNKNOWN, |v| msg::parse_status(v.as_bytes()));
                     if let Err(bad) = frames.end() {
                         // The far end truncated the message stream. The trailers' own status stands
                         // when it is not OK; a truncated stream that claims success is the framer's
                         // INTERNAL, not the far end's OK.
+                        let code = trailers
+                            .get(msg::GRPC_STATUS)
+                            .map_or(msg::UNKNOWN, |v| msg::parse_status(v.as_bytes()));
                         if code == msg::OK {
                             shared.lock().fail_dialled(
                                 id,
@@ -2080,7 +2075,7 @@ async fn run_call(
 fn give_up(shared: &Shared, id: u64, head_sent: bool) {
     shared
         .lock()
-        .fail_dialled(id, head_sent, msg::DEADLINE_EXCEEDED, "deadline exceeded");
+        .fail_dialled(id, head_sent, msg::DEADLINE_EXCEEDED, DEADLINE_TEXT);
 }
 
 /// Wait for the connection, then send `request` and wait for the answer's head.

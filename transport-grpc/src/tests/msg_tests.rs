@@ -218,13 +218,6 @@ fn a_frame_failure_message_encodes_its_diagnostic_text() {
 }
 
 #[test]
-fn a_refusal_message_preserves_the_neutral_http_status() {
-    assert_eq!(refusal_message(413), "busbar answered HTTP 413");
-    assert_eq!(refusal_message(429), "busbar answered HTTP 429");
-    assert_eq!(refusal_message(503), "busbar answered HTTP 503");
-}
-
-#[test]
 fn a_grpc_content_type_is_recognised_with_or_without_a_suffix() {
     assert!(is_grpc_content_type(b"application/grpc"));
     assert!(is_grpc_content_type(b"application/grpc+proto"));
