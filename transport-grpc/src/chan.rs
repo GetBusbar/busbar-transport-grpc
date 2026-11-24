@@ -7,12 +7,14 @@
 
 use std::collections::VecDeque;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
 use http_body::{Body, Frame};
+
+use crate::engine::Shared;
 
 /// A STREAM'S OWN BACKPRESSURE (IF §8.7 STREAM_FULL): the payload bytes one stream may queue for the
 /// far end, framer-side, before the `emit` that reaches it is answered STREAM_FULL. An h2 stream whose
@@ -39,6 +41,8 @@ struct State {
     /// The connection let go of the body before its end: the far end reset the stream. Nothing is
     /// queued for it again.
     gone: bool,
+    /// On an accepted reply, notify the session when the reader abandons this channel.
+    session: Weak<Shared>,
     /// The stream was failed: the connection resets it rather than end it, so a far end never takes
     /// a cut-short body for a whole one.
     reset: bool,
@@ -69,6 +73,13 @@ impl State {
 pub(crate) struct Chan(Arc<Mutex<State>>);
 
 impl Chan {
+    pub(crate) fn accepted(session: &Arc<Shared>) -> Self {
+        Self(Arc::new(Mutex::new(State {
+            session: Arc::downgrade(session),
+            ..State::default()
+        })))
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -155,8 +166,11 @@ impl Chan {
         let mut s = self.state();
         // The connection dropped the body, and with it any frame it held.
         s.in_hand = 0;
-        if !(s.ended && s.frames.is_empty()) {
+        if !(s.gone || s.ended && s.frames.is_empty()) {
             s.gone = true;
+            if let Some(session) = s.session.upgrade() {
+                session.reply_dropped();
+            }
             s.frames.clear();
             s.queued = 0;
         }
