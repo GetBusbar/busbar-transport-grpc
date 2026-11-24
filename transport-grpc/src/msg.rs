@@ -92,9 +92,18 @@ pub fn unsupported_encoding(v: &[u8]) -> Option<Bad> {
     if v == ACCEPT_ENCODING.as_bytes() {
         return None;
     }
-    // TODO(cold): a refused call names the encoding it asked for, as text.
-    Some(Bad::Encoding(v.escape_ascii().to_string()))
+    // TODO(cold): a refused call names the encoding it asked for, as text: its first
+    // `ENCODING_NAME_MAX` bytes, so the refusal is never much larger than a sane request's name.
+    let shown = &v[..v.len().min(ENCODING_NAME_MAX)];
+    let mut name = shown.escape_ascii().to_string();
+    if shown.len() < v.len() {
+        name.push_str("...");
+    }
+    Some(Bad::Encoding(name))
 }
+
+/// The most bytes of a refused `grpc-encoding` value its refusal names.
+const ENCODING_NAME_MAX: usize = 64;
 
 impl std::fmt::Display for Bad {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -428,7 +437,7 @@ pub fn parse_status(v: &[u8]) -> u16 {
     }
 }
 
-/// The most bytes of a far end's `grpc-message` handed to the host as a failure's text.
+/// The most bytes of the text core writes for a refusal (`emit(E_REFUSE)`) that its `grpc-message` carries.
 pub const MESSAGE_TEXT_MAX: usize = 4096;
 
 /// The bytes a `grpc-message` this door writes escapes: every control, space, every non-ASCII byte

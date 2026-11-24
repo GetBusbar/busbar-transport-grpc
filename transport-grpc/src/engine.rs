@@ -153,6 +153,9 @@ struct Srv {
     trailers: Option<HeaderMap>,
     /// The wire stream hyper labels the reply by, where it states one.
     wire: Option<u32>,
+    /// The head that went to `hyper`: its status, and the status fields it states (`status_fields`),
+    /// which an end with no trailers of core's repeats as the trailers.
+    sent: Option<(StatusCode, HeaderMap)>,
 }
 
 impl Srv {
@@ -165,6 +168,7 @@ impl Srv {
             .staged
             .take()
             .unwrap_or_else(|| (StatusCode::OK, HeaderMap::new()));
+        self.sent = Some((status, status_fields(&fields)));
         fields.insert(http::header::CONTENT_TYPE, self.content_type.clone());
         self.chan.head(status, fields);
         self.committed = true;
@@ -1059,24 +1063,24 @@ impl Session {
         // No trailers: a gRPC answer without a status is one the far end cannot read, so an orderly
         // end states OK; a head that states another HTTP status is no gRPC answer and is left as it
         // is.
-        let plain = call
-            .staged
-            .as_ref()
-            .is_some_and(|(status, _)| *status != StatusCode::OK);
-        if plain {
+        // The head is read where it is: still staged, or already sent with a body.
+        let (status, stated) = match &call.staged {
+            Some((status, fields)) => (*status, status_fields(fields)),
+            None => call
+                .sent
+                .clone()
+                .unwrap_or_else(|| (StatusCode::OK, HeaderMap::new())),
+        };
+        if status != StatusCode::OK {
             call.commit();
             call.chan.end();
             call.over = true;
             return;
         }
-        // A head that states its own grpc-status is a trailers-only answer already: it is closed as
-        // stated, not overwritten with OK.
-        let stated = call
-            .staged
-            .as_ref()
-            .is_some_and(|(_, fields)| fields.contains_key(msg::GRPC_STATUS));
-        let trailers = if stated {
-            HeaderMap::new()
+        // A head that states its own grpc-status keeps it: a staged head closes as the trailers-only
+        // answer it is, and a sent one has its status repeated as the trailers, not overwritten with OK.
+        let trailers = if stated.contains_key(msg::GRPC_STATUS) {
+            stated
         } else {
             status_trailers(msg::OK, "")
         };
@@ -1305,8 +1309,8 @@ impl Session {
     /// connection that ended with calls still open.
     fn reap(&mut self, ran: Ran) {
         let mut g = self.shared.lock();
-        // A clean body drop leaves no cancelled call. Keep the table's reset order when several
-        // replies were abandoned in the same pump.
+        // A clean body drop leaves no cancelled call. Every reply abandoned in this pump is reset,
+        // in whatever order the table yields them.
         if self.shared.dropped_reply.load(Ordering::Acquire)
             && self.shared.dropped_reply.swap(false, Ordering::Acquire)
         {
@@ -1492,6 +1496,12 @@ impl Ctx {
             },
             None => None,
         };
+        // Core has not taken what this session holds for it: a new call is refused here, before its head
+        // adds to that, so a far end that opens calls faster than core takes them cannot grow it.
+        if self.shared.lock().held >= INBOUND_HIGH_WATER {
+            refuse_with(StatusCode::OK, closed_fields(msg::UNAVAILABLE, BACKLOGGED));
+            return answer;
+        }
         let tail = match request_head(&req) {
             Ok(tail) => tail,
             Err(Full) => {
@@ -1526,6 +1536,7 @@ impl Ctx {
                     watch: None,
                     trailers: None,
                     wire,
+                    sent: None,
                 },
             );
             g.queue(Ev::Head { stream: id, tail });
@@ -1557,6 +1568,22 @@ fn closed_fields(code: u16, why: &str) -> HeaderMap {
     fields
 }
 
+/// The fields of `fields` that carry a call's status: `grpc-status`, `grpc-message` and
+/// `grpc-status-details-bin`.
+fn status_fields(fields: &HeaderMap) -> HeaderMap {
+    let mut status = HeaderMap::new();
+    for name in [
+        msg::GRPC_STATUS,
+        msg::GRPC_MESSAGE,
+        "grpc-status-details-bin",
+    ] {
+        for value in fields.get_all(name) {
+            status.append(HeaderName::from_static(name), value.clone());
+        }
+    }
+    status
+}
+
 /// `grpc-status` and `grpc-message` for `code` and `why`, in tonic 0.14's order.
 fn status_trailers(code: u16, why: &str) -> HeaderMap {
     let mut fields = HeaderMap::new();
@@ -1574,6 +1601,7 @@ const DEADLINE_TEXT: &str = "deadline exceeded";
 const OVER_BOUND: &str = "the stream's queue is past its bound: the far end is not reading";
 const REVOKED: &str = "the connection's credential was revoked";
 const STALLED: &str = "the stream stalled: the far end is not reading";
+const BACKLOGGED: &str = "the server is not keeping up with the calls on this connection";
 const REPLY_TRUNCATED: &str = "the reply ended inside a message";
 
 /// `text` core wrote for a refusal, cut to what a `grpc-message` should carry.

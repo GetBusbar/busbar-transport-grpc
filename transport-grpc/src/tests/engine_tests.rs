@@ -81,7 +81,7 @@ const WRITE: u16 = 0x0100;
 
 /// An answer's records, with each WIRE_PART read as its bytes (`WRITE`) and the records that only say
 /// what the session is or how a stream's output ended (SESSION, WIRE_END) left out: the tests below are
-/// about the events and the wire. The output model itself is proven by `output_model` at the end.
+/// about the events and the wire. The output model itself is the SDK's (`memio::Output`) and tested there.
 fn read(reply: &Reply) -> Vec<Raw> {
     recs(reply.as_bytes())
         .into_iter()
@@ -1754,6 +1754,69 @@ fn a_reply_head_that_states_its_status_and_ends_the_stream_keeps_it() {
     assert_eq!(call.header("grpc-status").as_deref(), Some("5"));
 }
 
+/// An accepted call, request ended, whose reply core sends as `head`, then `body`, then E_END alone;
+/// the far end's call, read to its end.
+fn reply_ended_without_trailers(head: &[u8], body: &[u8]) -> Call {
+    let mut wire = ServerWire::new(posture());
+    let call = wire.peer.call("POST", "/svc.Echo/Call", GRPC);
+    call.request.end();
+    let stream = wire.stream();
+    wire.emit(stream, E_HEAD, 0, head).unwrap();
+    wire.emit(stream, E_BODY, 0, body).unwrap();
+    wire.emit(stream, E_END, 0, b"").unwrap();
+    wire.settle();
+    wire.peer.read(&call);
+    wire.settle();
+    call
+}
+
+#[test]
+fn a_sent_head_that_states_a_status_keeps_it_when_the_reply_ends_with_no_trailers() {
+    // Guards: the status a sent head stated is repeated as the trailers at an end with none, never OK.
+    let head = status_head(200, &[("grpc-status", "5"), ("grpc-message", "gone")]);
+    for body in [frame(b"x"), Vec::new()] {
+        let call = reply_ended_without_trailers(&head, &body);
+        assert!(call.ended());
+        let status = call
+            .trailer("grpc-status")
+            .or_else(|| call.header("grpc-status"));
+        assert_eq!(status.as_deref(), Some("5"));
+    }
+}
+
+#[test]
+fn a_non_grpc_head_with_a_body_and_no_trailers_is_left_as_it_is() {
+    // Guards: a sent head with another HTTP status ends as it is, with no grpc-status trailer added.
+    let call = reply_ended_without_trailers(&status_head(503, &[]), &frame(b"x"));
+    assert!(call.ended());
+    assert_eq!(call.status(), Some(StatusCode::SERVICE_UNAVAILABLE));
+    assert_eq!(call.trailer("grpc-status"), None);
+    assert_eq!(call.header("grpc-status"), None);
+}
+
+#[test]
+fn a_committed_reply_that_then_fails_sends_trailers_after_its_data() {
+    // Guards: a reply failed after its head went out ends in trailers with the status, once, after its data.
+    let mut wire = ServerWire::new(posture());
+    let call = wire.peer.call("POST", "/svc.Echo/Call", GRPC);
+    let stream = wire.stream();
+    wire.take();
+    wire.emit(stream, E_HEAD, 0, &status_head(200, &[]))
+        .unwrap();
+    wire.emit(stream, E_BODY, 0, &frame(b"ok")).unwrap();
+    wire.settle();
+    wire.peer.read(&call);
+    wire.settle();
+    let mut told = wire.take();
+    told.extend(wire.emit(stream, E_BODY, 0, &[2, 0, 0, 0, 0]).unwrap());
+    wire.settle();
+    told.extend(wire.take());
+    assert_eq!(call.data(), frame(b"ok"));
+    assert_eq!(call.trailer("grpc-status").as_deref(), Some("13"));
+    assert_eq!(call.header("grpc-status"), None);
+    assert_eq!(count_of(&told, tag::STREAM_RESET, stream), 1);
+}
+
 #[test]
 fn a_dialled_answer_whose_trailers_carry_no_status_fails_internal() {
     // Guards: trailers with no grpc-status are no gRPC answer; the call ends INTERNAL, not as success.
@@ -1930,6 +1993,8 @@ fn a_dialled_head_loses_the_fields_the_framer_owns() {
         .iter()
         .all(|v| v.to_str().unwrap() == "trailers"));
     assert_eq!(seen[0].get_all("grpc-timeout").iter().count(), 1);
+    // The line is the budget core computed (2 s, in the finest unit within eight digits), not the 99S it stated.
+    assert_eq!(seen[0].get("grpc-timeout").unwrap(), "2000000u");
 }
 
 #[test]
