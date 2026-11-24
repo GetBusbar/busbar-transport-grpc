@@ -314,3 +314,17 @@ fn a_refusal_status_maps_to_a_grpc_status() {
     assert_eq!(status_of_refusal(429), 8);
     assert_eq!(status_of_refusal(404), 12);
 }
+
+#[test]
+fn a_refused_encoding_is_named_in_at_most_64_bytes() {
+    // Guards: the refusal names a long grpc-encoding cut to 64 bytes and "...", a short one whole.
+    let Some(Bad::Encoding(n)) = unsupported_encoding(&[b'x'; 100]) else {
+        panic!("a long encoding is refused");
+    };
+    assert_eq!(n, format!("{}...", "x".repeat(64)));
+    let Some(Bad::Encoding(n)) = unsupported_encoding(b"gzip") else {
+        panic!("gzip is refused");
+    };
+    assert_eq!(n, "gzip");
+    assert!(unsupported_encoding(b"identity").is_none());
+}

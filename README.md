@@ -31,6 +31,8 @@ opens no socket of its own.
 * `emit(E_TRAILERS)` before any message is one trailers-only frame; `emit(E_CLOSE)` is an h2 GOAWAY.
 * STREAM_FULL / STREAM_WRITABLE follow each stream's flow window; past core's stall limit
   (`E_RESET(RESET_STALLED)`) a call whose head is unsent ends `RESOURCE_EXHAUSTED`.
+* A call accepted while the events held for core are past their high-water mark (core is not taking
+  them) is answered `UNAVAILABLE` here and never reaches core.
 * A valid `grpc-timeout` on an accepted call bounds it on the host monotonic clock; expiry ends it
   `DEADLINE_EXCEEDED` and resets its stream for core.
 
