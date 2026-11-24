@@ -122,6 +122,18 @@ impl Chan {
         if let Some(waker) = s.waker.take() {
             waker.wake();
         }
+        // An accepted reply whose head never went out: its answer fails, and the stream is reset.
+        if let Some(waker) = s.head_waker.take() {
+            waker.wake();
+        }
+    }
+
+    /// Reset the stream unless its body was already ended: a request core finished is left to go out
+    /// whole.
+    pub(crate) fn cancel_if_open(&self) {
+        if !self.state().ended {
+            self.reset();
+        }
     }
 
     /// Whether the queued and in-hand bytes reach the high-water mark; if so, core is
@@ -245,11 +257,16 @@ pub(crate) struct ReplyFut {
 }
 
 impl std::future::Future for ReplyFut {
-    type Output = Result<http::Response<ChanBody>, std::convert::Infallible>;
+    // A reply reset before its head went out fails here: `hyper` resets the stream with the reason
+    // it finds in the error (CANCEL), as it does a failed body's.
+    type Output = Result<http::Response<ChanBody>, h2::Error>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut s = self.chan.state();
         let Some((status, fields)) = s.head.take() else {
+            if s.reset {
+                return Poll::Ready(Err(h2::Error::from(h2::Reason::CANCEL)));
+            }
             s.head_waker = Some(cx.waker().clone());
             return Poll::Pending;
         };
