@@ -60,8 +60,8 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "a9d848999c7ecb8f191811a6ad4dc6dbaddebeb6" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "a9d848999c7ecb8f191811a6ad4dc6dbaddebeb6" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "36c9c5245b46e0209751fa0fb572ef393cc67367" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "36c9c5245b46e0209751fa0fb572ef393cc67367" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -165,7 +165,7 @@ ulid = "1"
 # busbar fleet/deps.toml [git-sources], at 767e236d8b98e04805366b11dac31446d7723dba: the crates.io crates this repo
 # takes from reviewed forks, each at a pinned commit (the row's reason is reviewed there).
 [patch.crates-io]
-# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar c7d7883cd987e0611ae46d14ce8242a9f06325e0 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
+# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 0b0ac7f9e75c7328d0bf524a80b6ed851ee0d543 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
 # Adopted funded TLS output/ticket storage and actual wire provenance.
 rustls = { git = "https://github.com/MattJackson/rustls", rev = "02181ad51e81f9cb33a0648117b03039274716a3" }
 # Native HTTP allocation projection and serializer provenance (adopted transport cohort).
@@ -183,4 +183,4 @@ sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "1241c129cef
 # END RENDERED by `busbar-release plugin heal`
 # The one crypto backend: busbar-crypto names it by the GitHub URL; point it at the pinned core's tree.
 [patch.'https://github.com/GetBusbar/busbar']
-busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "a9d848999c7ecb8f191811a6ad4dc6dbaddebeb6", version = "=1.6.0" }
+busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "36c9c5245b46e0209751fa0fb572ef393cc67367", version = "=1.6.0" }
