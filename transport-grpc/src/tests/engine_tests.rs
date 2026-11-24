@@ -590,6 +590,30 @@ fn a_reply_with_no_message_is_one_trailers_only_frame() {
 }
 
 #[test]
+fn a_hostile_encoded_grpc_message_is_relayed_byte_for_byte() {
+    // A proxy hands `grpc-message` on exactly as it came: still percent-encoded, never decoded,
+    // never escaped. Nothing in this plugin may turn a far end's message into text of its own.
+    let hostile = "%1b%5b31m%e2%80%aebad";
+    let mut wire = ServerWire::new(posture());
+    let call = wire.peer.call("POST", "/svc.Echo/Call", GRPC);
+    call.request.end();
+    let stream = wire.stream();
+    wire.emit(stream, E_HEAD, 0, &status_head(200, &[]))
+        .unwrap();
+    wire.emit(
+        stream,
+        E_TRAILERS,
+        0,
+        &trailers_bytes(&[("grpc-status", "3"), ("grpc-message", hostile)]),
+    )
+    .unwrap();
+    wire.peer.read(&call);
+    wire.settle();
+    assert_eq!(call.header("grpc-status").as_deref(), Some("3"));
+    assert_eq!(call.header("grpc-message").as_deref(), Some(hostile));
+}
+
+#[test]
 fn a_call_that_is_not_grpc_is_answered_here_and_never_reaches_core() {
     let mut wire = ServerWire::new(posture());
     let get = wire.peer.call("GET", "/svc.Echo/Call", GRPC);
