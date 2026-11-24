@@ -244,7 +244,8 @@ impl Body for ChanBody {
 
     fn is_end_stream(&self) -> bool {
         let s = self.0.state();
-        s.ended && s.frames.is_empty()
+        // A reset body is never at its end: it fails when polled, so the stream is reset, not ended.
+        !s.reset && s.ended && s.frames.is_empty()
     }
 }
 

@@ -2121,3 +2121,46 @@ fn a_body_after_the_reply_ended_is_taken_and_a_refusal_status_edge_is_accepted()
         );
     }
 }
+
+#[test]
+fn a_reply_ending_inside_a_message_sends_none_of_it() {
+    // Guards: the half message a reply ends inside is dropped, not sent ahead of the INTERNAL trailers.
+    let mut wire = ServerWire::new(posture());
+    let call = wire.peer.call("POST", "/svc.Echo/Call", GRPC);
+    call.request.end();
+    let stream = wire.stream();
+    let head = status_head(200, &[]);
+    let whole = frame(b"0123456789");
+    let half = &whole[..8];
+    let mut out = Reply::new();
+    wire.session
+        .emit(
+            stream,
+            E_HEAD | E_BODY | E_END,
+            0,
+            &[head.as_slice(), half, b""],
+            wire.now,
+            &mut out,
+        )
+        .expect("the set");
+    for (tg, rec) in read(&out) {
+        if tg == WRITE && !rec.is_empty() {
+            wire.peer.io.feed(&rec);
+        }
+    }
+    wire.peer.read(&call);
+    wire.settle();
+    assert!(call.data().is_empty(), "no byte of the half message");
+    assert_eq!(call.trailer("grpc-status").as_deref(), Some("13"));
+}
+
+#[test]
+fn a_reset_body_is_never_at_its_end() {
+    // Guards: a body that was ended and then reset fails when polled; hyper must not take it as whole.
+    let chan = Chan::default();
+    chan.push(Frame::data(Bytes::from_static(b"x")));
+    chan.end();
+    let body = chan.body();
+    chan.reset();
+    assert!(!body.is_end_stream());
+}

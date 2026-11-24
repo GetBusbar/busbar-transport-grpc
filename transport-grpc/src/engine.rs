@@ -1053,6 +1053,7 @@ impl Session {
         if call.frames.end().is_err() {
             // The reply ended inside a message: the half message is dropped and the call closes
             // INTERNAL in the transport's words, whatever status core stated.
+            call.chan.drop_queued();
             call.close(status_trailers(msg::INTERNAL, REPLY_TRUNCATED), false);
             return;
         }
