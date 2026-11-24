@@ -52,7 +52,7 @@ deny = [
     { crate = "ed25519-compact", reason = "ONE Ed25519: ed25519-dalek 2" },
     { crate = "ed25519-zebra", reason = "ONE Ed25519: ed25519-dalek 2" },
     { crate = "ed25519-consensus", reason = "ONE Ed25519: ed25519-dalek 2" },
-    # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 0b0ac7f9e75c7328d0bf524a80b6ed851ee0d543 deny.toml [bans] deny: the dynamic-library loader rows (LR-123), as core bans them; a hand edit inside is overwritten
+    # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar dea1fdd801876ed70cea2cd198c06117755b4c81 deny.toml [bans] deny: the dynamic-library loader rows (LR-123), as core bans them; a hand edit inside is overwritten
     { crate = "libloading", wrappers = ["busbar-ffi", "busbar-plugin-loader"], reason = "dynamic libraries load only through busbar-plugin-loader's stage and the busbar-ffi host boundary" },
     { crate = "dlopen", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
     { crate = "dlopen2", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
@@ -238,7 +238,7 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
-    # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 0b0ac7f9e75c7328d0bf524a80b6ed851ee0d543 deny.toml: core and the fork of each [patch.crates-io] row heal renders into Cargo.toml; a hand edit inside is overwritten
+    # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar dea1fdd801876ed70cea2cd198c06117755b4c81 deny.toml: core and the fork of each [patch.crates-io] row heal renders into Cargo.toml; a hand edit inside is overwritten
     "https://github.com/GetBusbar/busbar",
     # The forge copy of core, where Cargo.toml must name it: a [patch.'https://github.com/GetBusbar/busbar']
     # row (cargo refuses a patch of its own URL), or a git dependency that names core on the forge.
