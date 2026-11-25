@@ -2396,3 +2396,41 @@ fn a_dialled_http_error_head_never_relays_a_grpc_message_it_carries() {
         assert_no_far_text(&told);
     }
 }
+
+// ROW 18 (interface move): the one TAKEN of an `ingest` or `timer` answer is written by the trait methods in
+// lib.rs (`crate::taken`), never by `Session`: the tests above that call `Session::ingest` and
+// `Session::timer` directly see no TAKEN.
+
+#[test]
+fn the_session_writes_no_taken() {
+    let mut session = Session::accept(posture(), origin());
+    let mut out = Reply::new();
+    session.open(&[], 1_000, &mut out).expect("the preface");
+    let mut out = Reply::new();
+    session.timer(1_001, &mut out).expect("timer");
+    session.ingest(&[], 1_002, &mut out).expect("eof");
+    assert!(recs(out.as_bytes()).iter().all(|(tg, _)| *tg != tag::TAKEN));
+}
+
+#[test]
+fn taken_states_the_input_length_as_one_record() {
+    let mut out = Reply::new();
+    crate::taken(&mut out, 4321).expect("fits");
+    let all = recs(out.as_bytes());
+    assert_eq!(all.len(), 1);
+    let rec = Rec {
+        tag: tag::TAKEN,
+        body: &all[0].1,
+    }
+    .pod::<U32Rec>()
+    .expect("TAKEN is a U32Rec");
+    assert_eq!((all[0].0, rec.value, rec._r), (tag::TAKEN, 4321, 0));
+}
+
+#[test]
+fn taken_refuses_an_input_it_cannot_state() {
+    let mut out = Reply::new();
+    let fail = crate::taken(&mut out, u32::MAX as usize + 1).expect_err("too long");
+    assert_eq!(fail.code(), busbar_plugin_abi::fail::failed::F_LIMIT);
+    assert!(out.as_bytes().is_empty(), "an error owes no TAKEN");
+}
