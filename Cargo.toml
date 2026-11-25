@@ -60,8 +60,8 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "17c2073051e522c5eb789031e52c4cce0bbbf3c5" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "17c2073051e522c5eb789031e52c4cce0bbbf3c5" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "31d346d0e0a2918949b7809b1285650700585698" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "31d346d0e0a2918949b7809b1285650700585698" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -165,7 +165,7 @@ ulid = "1"
 # busbar fleet/deps.toml [git-sources], at 767e236d8b98e04805366b11dac31446d7723dba: the crates.io crates this repo
 # takes from reviewed forks, each at a pinned commit (the row's reason is reviewed there).
 [patch.crates-io]
-# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar c1eac6b93269b3addd677b0b8cc49865e616c4ec Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
+# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar df8d8bb429f10400cb30c0cfa9123e08ecb45adb Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
 # Adopted funded TLS output/ticket storage and actual wire provenance.
 rustls = { git = "https://github.com/MattJackson/rustls", rev = "2530617844d44178c1cdf68b7e856146d7cd9eef" }
 # Native HTTP allocation projection and serializer provenance (adopted transport cohort).
@@ -175,7 +175,7 @@ hyper = { git = "https://github.com/MattJackson/hyper", rev = "9847bcc20dd22134c
 # YAML: serde-saphyr and granit-parser carry busbar's opt-in serde_yaml-compatibility options
 # (null_scalars_as_text, lowercase_radix_prefixes_only, bom_inside_document_as_content), offered
 # upstream; forks of the exact published versions (2.2.0) plus those commits.
-serde-saphyr = { git = "https://github.com/MattJackson/serde-saphyr", rev = "34461cdf00e17aea91654dc744aa6ae585458411" }
+serde-saphyr = { git = "https://github.com/MattJackson/serde-saphyr", rev = "cda48920bb6a79b12fb9bc92164da5defe598782" }
 granit-parser = { git = "https://github.com/MattJackson/granit-parser", rev = "6597ae7f5622872c6e242af590342de05300d601" }
 # JSON (SERDE-NUMBERS r17 P0-P3): sonic-rs 0.5.11 plus exact numbers through foreign deserializers
 # (serde buffering, YAML) and an authenticated Value hand-off, offered upstream (cloudwego/sonic-rs).
@@ -186,7 +186,7 @@ sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "1241c129cef
 # row heal does not render, so this workspace takes that crate from core's tree at the core commit (plugin-checks
 # check 3: a path patch resolves from core at the pin's tree). No published dimpl carries the change (0.9.0 newest).
 # Drop when heal renders core's dimpl row in the block above (a second key fails the manifest) or a release has it.
-dimpl = { git = "https://github.com/GetBusbar/busbar", rev = "17c2073051e522c5eb789031e52c4cce0bbbf3c5" }
+dimpl = { git = "https://github.com/GetBusbar/busbar", rev = "31d346d0e0a2918949b7809b1285650700585698" }
 # The one crypto backend: busbar-crypto names it by the GitHub URL; point it at the pinned core's tree.
 [patch.'https://github.com/GetBusbar/busbar']
-busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "17c2073051e522c5eb789031e52c4cce0bbbf3c5", version = "=1.6.0" }
+busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "31d346d0e0a2918949b7809b1285650700585698", version = "=1.6.0" }
