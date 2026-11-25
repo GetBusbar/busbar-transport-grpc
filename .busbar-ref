@@ -1,1 +1,2 @@
-green 1.6.0
+98cbe3f7698440f0255aac9b81447e7fb1a804cc 1.6.0
+# MOVE-PIN: line 1 = engine interface move head zero/interface-move-2 98cbe3f769 (LOCAL, not yet on the forge). The plugin coordinator replaces line 1 with the green-tag pin (`green 1.6.0`, ENFORCE-5: dev takes only green) once the move is on engine dev, and deletes this line.

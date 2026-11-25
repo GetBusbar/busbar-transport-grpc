@@ -644,6 +644,19 @@ impl<C: Future<Output = hyper::Result<()>>> Future for Serving<C> {
     }
 }
 
+/// Row 18 (interface move): the one TAKEN of an `ingest` or `timer` answer, the bytes of the call's input the
+/// session consumed. Every byte of an `ingest` goes to `MemIo` and from there to hyper's HTTP/2 connection,
+/// which keeps what it has not yet framed: the session takes its whole input and leaves core nothing to offer
+/// again. Stated before the call changes anything, so an answer with no room for it fails whole with the
+/// session as it was.
+fn taken<W: Writer>(out: &mut W, n: usize) -> Result<(), Fail> {
+    let value = u32::try_from(n).map_err(|_| {
+        Fail::failed_because(failed::F_LIMIT, "an input longer than TAKEN can state")
+    })?;
+    out.put_pod(tag::TAKEN, &U32Rec { value, _r: 0 })?;
+    Ok(())
+}
+
 /// One connection's gRPC machine.
 pub struct Session {
     io: MemIo,
@@ -795,22 +808,25 @@ impl Session {
         self.pump(now, out, Flow::Events)
     }
 
-    /// Bytes read from the connection (empty = EOF).
+    /// Bytes read from the connection (empty = EOF). Row 18: the answer states TAKEN of all of them, first
+    /// (`taken`): every byte goes to hyper's HTTP/2 connection, which frames all of them.
     ///
     /// # Errors
     ///
     /// The answer does not fit the output buffer.
     pub fn ingest<W: Writer>(&mut self, bytes: &[u8], now: u64, out: &mut W) -> Result<(), Fail> {
+        taken(out, bytes.len())?;
         self.io.feed(bytes);
         self.pump(now, out, Flow::Events)
     }
 
-    /// The WAKE_AT time passed.
+    /// The WAKE_AT time passed. Row 18: a timer has no input; its answer states TAKEN 0, first.
     ///
     /// # Errors
     ///
     /// The answer does not fit the output buffer.
     pub fn timer<W: Writer>(&mut self, now: u64, out: &mut W) -> Result<(), Fail> {
+        taken(out, 0)?;
         self.pump(now, out, Flow::Events)
     }
 

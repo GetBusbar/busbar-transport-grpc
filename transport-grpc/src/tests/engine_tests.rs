@@ -80,14 +80,15 @@ fn recs(bytes: &[u8]) -> Vec<Raw> {
 const WRITE: u16 = 0x0100;
 
 /// An answer's records, with each WIRE_PART read as its bytes (`WRITE`) and the records that only say
-/// what the session is or how a stream's output ended (SESSION, WIRE_END) left out: the tests below are
-/// about the events and the wire. The output model itself is the SDK's (`memio::Output`) and tested there.
+/// what the session is or how a stream's output ended (SESSION, WIRE_END), or what it consumed of its input
+/// (TAKEN, row 18: its own tests read it with `recs`), left out: the tests below are about the events and the
+/// wire. The output model itself is the SDK's (`memio::Output`) and tested there.
 fn read(reply: &Reply) -> Vec<Raw> {
     recs(reply.as_bytes())
         .into_iter()
         .filter_map(|(tg, body)| match tg {
             tag::WIRE_PART => Some((WRITE, body.get(16..).unwrap_or_default().to_vec())),
-            tag::SESSION | tag::WIRE_END => None,
+            tag::SESSION | tag::WIRE_END | tag::TAKEN => None,
             _ => Some((tg, body)),
         })
         .collect()
@@ -2395,4 +2396,97 @@ fn a_dialled_http_error_head_never_relays_a_grpc_message_it_carries() {
         });
         assert_no_far_text(&told);
     }
+}
+
+// ROW 18 (interface move): every `ingest` and `timer` answer states exactly one TAKEN, the bytes of its input
+// the session consumed. Every byte goes to hyper's HTTP/2 connection, so an `ingest` takes its whole input and
+// a `timer` (no input) takes 0.
+
+/// The TAKEN values an answer states, in order.
+fn taken_of(out: &Reply) -> Vec<u32> {
+    recs(out.as_bytes())
+        .into_iter()
+        .filter(|(tg, _)| *tg == tag::TAKEN)
+        .map(|(_, body)| {
+            let rec = Rec {
+                tag: tag::TAKEN,
+                body: &body,
+            }
+            .pod::<U32Rec>()
+            .expect("TAKEN is a U32Rec");
+            assert_eq!(rec._r, 0, "TAKEN's reserved word is 0");
+            rec.value
+        })
+        .collect()
+}
+
+/// The client connection preface and an empty SETTINGS frame (RFC 9113 §3.4, §6.5).
+const H2_OPENING: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+/// A PING frame on stream 0 (RFC 9113 §6.7).
+const H2_PING: &[u8] = b"\x00\x00\x08\x06\x00\x00\x00\x00\x00pingpong";
+
+fn opened() -> Session {
+    let mut session = Session::accept(posture(), origin());
+    let mut out = Reply::new();
+    session.open(&[], 1_000, &mut out).expect("the preface");
+    assert!(taken_of(&out).is_empty(), "begin states no TAKEN");
+    session
+}
+
+fn len32(bytes: &[u8]) -> u32 {
+    u32::try_from(bytes.len()).expect("a test input fits")
+}
+
+#[test]
+fn an_ingest_takes_a_whole_message_once() {
+    let mut session = opened();
+    let mut out = Reply::new();
+    session.ingest(H2_OPENING, 1_001, &mut out).expect("ingest");
+    assert_eq!(taken_of(&out), [len32(H2_OPENING)]);
+}
+
+#[test]
+fn an_ingest_takes_a_pipelined_pair_whole() {
+    let mut session = opened();
+    let mut both = H2_OPENING.to_vec();
+    both.extend_from_slice(H2_PING);
+    let mut out = Reply::new();
+    session.ingest(&both, 1_001, &mut out).expect("ingest");
+    assert_eq!(
+        taken_of(&out),
+        [len32(&both)],
+        "nothing is left to offer again"
+    );
+    // The second frame was framed from what the session holds: its ack leaves with no further input.
+    let mut wrote = Vec::new();
+    for (tg, body) in read(&out) {
+        if tg == WRITE {
+            wrote.extend(body);
+        }
+    }
+    for _ in 0..4 {
+        let mut out = Reply::new();
+        session.timer(1_002, &mut out).expect("timer");
+        assert_eq!(taken_of(&out), [0], "a timer takes nothing");
+        for (tg, body) in read(&out) {
+            if tg == WRITE {
+                wrote.extend(body);
+            }
+        }
+    }
+    assert!(
+        wrote.windows(8).any(|w| w == b"pingpong"),
+        "the PING behind the opening was framed"
+    );
+}
+
+#[test]
+fn a_timer_and_an_eof_take_nothing_once() {
+    let mut session = opened();
+    let mut out = Reply::new();
+    session.timer(1_001, &mut out).expect("timer");
+    assert_eq!(taken_of(&out), [0]);
+    let mut out = Reply::new();
+    session.ingest(&[], 1_002, &mut out).expect("eof");
+    assert_eq!(taken_of(&out), [0]);
 }
