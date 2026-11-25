@@ -13,11 +13,11 @@ mod engine;
 mod meta;
 pub mod msg;
 
-use busbar_plugin_abi::fail::{refused, Fail};
+use busbar_plugin_abi::fail::{failed, refused, Fail};
 use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::need::ChainBytes;
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{tag as generic, Out, Writer};
+use busbar_plugin_abi::records::{tag as generic, Out, U32Rec, Writer};
 use busbar_plugin_abi::transport::{
     self as t, tag, ConnInfo, FB_CLIENT, FB_SERVER, M_BEGIN, M_EMIT, M_INGEST, M_OFFER, M_TIMER,
     ROLE_CLIENT, ROLE_SERVER,
@@ -95,6 +95,9 @@ impl Transport for Grpc {
         bytes: Bytes<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        // Row 18: every byte goes to hyper's HTTP/2 connection, which keeps what it has not yet framed, so the
+        // session takes its whole input. The one TAKEN of the answer, its first record (an error owes none).
+        taken(out, bytes.get().len())?;
         s.ingest(bytes.get(), h.mono_ns(), out)
     }
 
@@ -119,12 +122,28 @@ impl Transport for Grpc {
     }
 
     fn timer(&self, h: &Host, s: &mut Session, out: &mut Out<'_>) -> Result<(), Fail> {
+        // Row 18: a timer has no input: TAKEN 0, the answer's first record.
+        taken(out, 0)?;
         s.timer(h.mono_ns(), out)
     }
 
     fn offer(&self, _h: &Host, role: u32, out: &mut Out<'_>) -> Result<(), Fail> {
         offer(role, out)
     }
+}
+
+/// Row 18: the one TAKEN of an `ingest` or `timer` answer, the bytes of the call's input the session consumed.
+/// Written by the trait methods only, first, before the session writes anything.
+///
+/// # Errors
+///
+/// F_LIMIT for an input longer than TAKEN can state; the answer does not fit the output buffer.
+fn taken<W: Writer>(out: &mut W, n: usize) -> Result<(), Fail> {
+    let value = u32::try_from(n).map_err(|_| {
+        Fail::failed_because(failed::F_LIMIT, "an input longer than TAKEN can state")
+    })?;
+    out.put_pod(tag::TAKEN, &U32Rec { value, _r: 0 })?;
+    Ok(())
 }
 
 /// The offer on `role` (IF §8.7 `offer`): ALPN `h2` alone, the protocol a gRPC client negotiates over

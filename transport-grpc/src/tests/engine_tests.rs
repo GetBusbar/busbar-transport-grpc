@@ -80,15 +80,14 @@ fn recs(bytes: &[u8]) -> Vec<Raw> {
 const WRITE: u16 = 0x0100;
 
 /// An answer's records, with each WIRE_PART read as its bytes (`WRITE`) and the records that only say
-/// what the session is or how a stream's output ended (SESSION, WIRE_END), or what it consumed of its input
-/// (TAKEN, row 18: its own tests read it with `recs`), left out: the tests below are about the events and the
-/// wire. The output model itself is the SDK's (`memio::Output`) and tested there.
+/// what the session is or how a stream's output ended (SESSION, WIRE_END) left out: the tests below are
+/// about the events and the wire. The output model itself is the SDK's (`memio::Output`) and tested there.
 fn read(reply: &Reply) -> Vec<Raw> {
     recs(reply.as_bytes())
         .into_iter()
         .filter_map(|(tg, body)| match tg {
             tag::WIRE_PART => Some((WRITE, body.get(16..).unwrap_or_default().to_vec())),
-            tag::SESSION | tag::WIRE_END | tag::TAKEN => None,
+            tag::SESSION | tag::WIRE_END => None,
             _ => Some((tg, body)),
         })
         .collect()
@@ -2398,95 +2397,40 @@ fn a_dialled_http_error_head_never_relays_a_grpc_message_it_carries() {
     }
 }
 
-// ROW 18 (interface move): every `ingest` and `timer` answer states exactly one TAKEN, the bytes of its input
-// the session consumed. Every byte goes to hyper's HTTP/2 connection, so an `ingest` takes its whole input and
-// a `timer` (no input) takes 0.
+// ROW 18 (interface move): the one TAKEN of an `ingest` or `timer` answer is written by the trait methods in
+// lib.rs (`crate::taken`), never by `Session`: the tests above that call `Session::ingest` and
+// `Session::timer` directly see no TAKEN.
 
-/// The TAKEN values an answer states, in order.
-fn taken_of(out: &Reply) -> Vec<u32> {
-    recs(out.as_bytes())
-        .into_iter()
-        .filter(|(tg, _)| *tg == tag::TAKEN)
-        .map(|(_, body)| {
-            let rec = Rec {
-                tag: tag::TAKEN,
-                body: &body,
-            }
-            .pod::<U32Rec>()
-            .expect("TAKEN is a U32Rec");
-            assert_eq!(rec._r, 0, "TAKEN's reserved word is 0");
-            rec.value
-        })
-        .collect()
-}
-
-/// The client connection preface and an empty SETTINGS frame (RFC 9113 §3.4, §6.5).
-const H2_OPENING: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00";
-/// A PING frame on stream 0 (RFC 9113 §6.7).
-const H2_PING: &[u8] = b"\x00\x00\x08\x06\x00\x00\x00\x00\x00pingpong";
-
-fn opened() -> Session {
+#[test]
+fn the_session_writes_no_taken() {
     let mut session = Session::accept(posture(), origin());
     let mut out = Reply::new();
     session.open(&[], 1_000, &mut out).expect("the preface");
-    assert!(taken_of(&out).is_empty(), "begin states no TAKEN");
-    session
-}
-
-fn len32(bytes: &[u8]) -> u32 {
-    u32::try_from(bytes.len()).expect("a test input fits")
-}
-
-#[test]
-fn an_ingest_takes_a_whole_message_once() {
-    let mut session = opened();
-    let mut out = Reply::new();
-    session.ingest(H2_OPENING, 1_001, &mut out).expect("ingest");
-    assert_eq!(taken_of(&out), [len32(H2_OPENING)]);
-}
-
-#[test]
-fn an_ingest_takes_a_pipelined_pair_whole() {
-    let mut session = opened();
-    let mut both = H2_OPENING.to_vec();
-    both.extend_from_slice(H2_PING);
-    let mut out = Reply::new();
-    session.ingest(&both, 1_001, &mut out).expect("ingest");
-    assert_eq!(
-        taken_of(&out),
-        [len32(&both)],
-        "nothing is left to offer again"
-    );
-    // The second frame was framed from what the session holds: its ack leaves with no further input.
-    let mut wrote = Vec::new();
-    for (tg, body) in read(&out) {
-        if tg == WRITE {
-            wrote.extend(body);
-        }
-    }
-    for _ in 0..4 {
-        let mut out = Reply::new();
-        session.timer(1_002, &mut out).expect("timer");
-        assert_eq!(taken_of(&out), [0], "a timer takes nothing");
-        for (tg, body) in read(&out) {
-            if tg == WRITE {
-                wrote.extend(body);
-            }
-        }
-    }
-    assert!(
-        wrote.windows(8).any(|w| w == b"pingpong"),
-        "the PING behind the opening was framed"
-    );
-}
-
-#[test]
-fn a_timer_and_an_eof_take_nothing_once() {
-    let mut session = opened();
     let mut out = Reply::new();
     session.timer(1_001, &mut out).expect("timer");
-    assert_eq!(taken_of(&out), [0]);
-    let mut out = Reply::new();
     session.ingest(&[], 1_002, &mut out).expect("eof");
-    assert_eq!(taken_of(&out), [0]);
+    assert!(recs(out.as_bytes()).iter().all(|(tg, _)| *tg != tag::TAKEN));
+}
+
+#[test]
+fn taken_states_the_input_length_as_one_record() {
+    let mut out = Reply::new();
+    crate::taken(&mut out, 4321).expect("fits");
+    let all = recs(out.as_bytes());
+    assert_eq!(all.len(), 1);
+    let rec = Rec {
+        tag: tag::TAKEN,
+        body: &all[0].1,
+    }
+    .pod::<U32Rec>()
+    .expect("TAKEN is a U32Rec");
+    assert_eq!((all[0].0, rec.value, rec._r), (tag::TAKEN, 4321, 0));
+}
+
+#[test]
+fn taken_refuses_an_input_it_cannot_state() {
+    let mut out = Reply::new();
+    let fail = crate::taken(&mut out, u32::MAX as usize + 1).expect_err("too long");
+    assert_eq!(fail.code(), busbar_plugin_abi::fail::failed::F_LIMIT);
+    assert!(out.as_bytes().is_empty(), "an error owes no TAKEN");
 }
