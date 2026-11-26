@@ -60,8 +60,8 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "f4b7ae5b26598406ec0119a8c90232ffa1175418" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "f4b7ae5b26598406ec0119a8c90232ffa1175418" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "9f1bd5d624447b8ea0c55ac01ee54f52ef148172" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "9f1bd5d624447b8ea0c55ac01ee54f52ef148172" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -73,7 +73,7 @@ bytes = "1"
 core_affinity = "0.8"
 crc32fast = "1"
 criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }
-dimpl = { version = "=0.7.4", default-features = false }
+dimpl = { version = "=0.9.0", default-features = false }
 ed25519-dalek = { version = "3", default-features = false }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 foldhash = "0.2"
@@ -165,7 +165,7 @@ ulid = "1"
 # busbar fleet/deps.toml [git-sources], at 767e236d8b98e04805366b11dac31446d7723dba: the crates.io crates this repo
 # takes from reviewed forks, each at a pinned commit (the row's reason is reviewed there).
 [patch.crates-io]
-# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar df8d8bb429f10400cb30c0cfa9123e08ecb45adb Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
+# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar fc1365840f6f814550ecff6a214e1554c469b5ad Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
 # Adopted funded TLS output/ticket storage and actual wire provenance.
 rustls = { git = "https://github.com/MattJackson/rustls", rev = "2530617844d44178c1cdf68b7e856146d7cd9eef" }
 # Native HTTP allocation projection and serializer provenance (adopted transport cohort).
@@ -186,7 +186,7 @@ sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "1241c129cef
 # row heal does not render, so this workspace takes that crate from core's tree at the core commit (plugin-checks
 # check 3: a path patch resolves from core at the pin's tree). No published dimpl carries the change (0.9.0 newest).
 # Drop when heal renders core's dimpl row in the block above (a second key fails the manifest) or a release has it.
-dimpl = { git = "https://github.com/GetBusbar/busbar", rev = "f4b7ae5b26598406ec0119a8c90232ffa1175418" }
+dimpl = { git = "https://github.com/GetBusbar/busbar", rev = "9f1bd5d624447b8ea0c55ac01ee54f52ef148172" }
 # The one crypto backend: busbar-crypto names it by the GitHub URL; point it at the pinned core's tree.
 [patch.'https://github.com/GetBusbar/busbar']
-busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "f4b7ae5b26598406ec0119a8c90232ffa1175418", version = "=1.6.0" }
+busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "9f1bd5d624447b8ea0c55ac01ee54f52ef148172", version = "=1.6.0" }
