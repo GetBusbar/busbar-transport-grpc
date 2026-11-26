@@ -60,8 +60,8 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "2a28ca6ccd47b92a09c6089c2b8a58a484e6b422" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "2a28ca6ccd47b92a09c6089c2b8a58a484e6b422" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "a61c8d9bc3e750c9d541a8ec6001f943de1705ee" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "a61c8d9bc3e750c9d541a8ec6001f943de1705ee" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -165,7 +165,7 @@ ulid = "1"
 # busbar fleet/deps.toml [git-sources], at 767e236d8b98e04805366b11dac31446d7723dba: the crates.io crates this repo
 # takes from reviewed forks, each at a pinned commit (the row's reason is reviewed there).
 [patch.crates-io]
-# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 2a28ca6ccd47b92a09c6089c2b8a58a484e6b422 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
+# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 95cf37d98519700d9ec164a5cb556804dea0454d Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
 # Adopted funded TLS output/ticket storage and actual wire provenance.
 rustls = { git = "https://github.com/MattJackson/rustls", rev = "2530617844d44178c1cdf68b7e856146d7cd9eef" }
 # Native HTTP allocation projection and serializer provenance (adopted transport cohort).
@@ -186,7 +186,7 @@ sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "1241c129cef
 # row heal does not render, so this workspace takes that crate from core's tree at the core commit (plugin-checks
 # check 3: a path patch resolves from core at the pin's tree). No published dimpl carries the change (0.9.0 newest).
 # Drop when heal renders core's dimpl row in the block above (a second key fails the manifest) or a release has it.
-dimpl = { git = "https://github.com/GetBusbar/busbar", rev = "2a28ca6ccd47b92a09c6089c2b8a58a484e6b422" }
+dimpl = { git = "https://github.com/GetBusbar/busbar", rev = "a61c8d9bc3e750c9d541a8ec6001f943de1705ee" }
 # The one crypto backend: busbar-crypto names it by the GitHub URL; point it at the pinned core's tree.
 [patch.'https://github.com/GetBusbar/busbar']
-busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "2a28ca6ccd47b92a09c6089c2b8a58a484e6b422", version = "=1.6.0" }
+busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "a61c8d9bc3e750c9d541a8ec6001f943de1705ee", version = "=1.6.0" }
