@@ -6,6 +6,10 @@
 format = "busbar.conformance.cases/1"
 kind = "transport"
 
+# R131: the engine scan of every test-reachable file in this repository (replaces tests/abi_scan.rs).
+[source]
+dir = "../.."
+
 # H2_CALL (the same bytes in each case below): the h2 client preface, an empty SETTINGS frame, then HEADERS on
 # stream 1 (END_HEADERS | END_STREAM) holding `:method POST`, `:scheme http`, `:path /s.S/M`, `:authority test`,
 # `content-type: application/grpc` and `te: trailers`.
