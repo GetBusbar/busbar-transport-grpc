@@ -13,17 +13,17 @@ mod engine;
 mod meta;
 pub mod msg;
 
-use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::host::{Host, HostExt};
-use busbar_plugin_abi::need::ChainBytes;
-use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{tag as generic, Out, U32Rec, Writer};
-use busbar_plugin_abi::transport::{
+use busbar_plugin_sdk::fail::{failed, refused, Fail};
+use busbar_plugin_sdk::host::{Host, HostExt};
+use busbar_plugin_sdk::need::ChainBytes;
+use busbar_plugin_sdk::plugin::{Describe, Endpoints, Open};
+use busbar_plugin_sdk::records::{tag as generic, Out, U32Rec, Writer};
+use busbar_plugin_sdk::transport::{
     self as t, tag, ConnInfo, FB_CLIENT, FB_SERVER, M_BEGIN, M_EMIT, M_INGEST, M_OFFER, M_TIMER,
     ROLE_CLIENT, ROLE_SERVER,
 };
-use busbar_plugin_abi::types::{Bytes, Slice};
-use busbar_plugin_abi::Transport;
+use busbar_plugin_sdk::types::{Bytes, Slice};
+use busbar_plugin_sdk::Transport;
 
 pub use engine::{H2Windows, Origin, Posture, Role, Session};
 pub use meta::{setting, KEY};
@@ -168,7 +168,7 @@ pub fn offer<W: Writer>(role: u32, out: &mut W) -> Result<(), Fail> {
 
 // The one `plugin!` line: this plugin's header, its stamp and its kind table. `former_names` is the
 // 1.5.5 `module:` word `grpc` (IF §12.10 item 2).
-busbar_plugin_abi::plugin!(Transport, Grpc, former_names: "grpc");
+busbar_plugin_sdk::plugin!(Transport, Grpc, former_names: "grpc");
 
 #[cfg(test)]
 mod tests;
