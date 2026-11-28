@@ -26,12 +26,7 @@ workspace = true
 [dependencies]
 # THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
 busbar-transport-grpc = { path = "../transport-grpc" }
-busbar-plugin-abi = { workspace = true }
-
-[dev-dependencies]
-# The one busbar dev-dependency (rule 1b): the safe test host, FakeNeeds, the kind suites, and R131's scan
-# (`tests/abi_scan.rs`).
-busbar-plugin-test = { workspace = true }
+busbar-plugin-sdk = { workspace = true }
 
 [package.metadata.busbar.test-artifacts]
 cdylib = ["BUSBAR_PLUGIN_CDYLIB"]

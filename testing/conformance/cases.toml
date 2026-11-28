@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: Apache-2.0
+# Cases for `busbar-plugin-conformance` (format busbar.conformance.cases/1), run in CI against the built
+# `busbar-transport-grpc-plugin` image (kind transport). They replace the former busbar-plugin-test conformance.rs.
+# The plugin-specific arms (C-GRPC-DEADLINE, C-TRANSPORT-DEFAULTS, ...) run against a real HTTP/2 peer in the logic
+# crate's own unit tests.
+format = "busbar.conformance.cases/1"
+kind = "transport"
+
+# H2_CALL (the same bytes in each case below): the h2 client preface, an empty SETTINGS frame, then HEADERS on
+# stream 1 (END_HEADERS | END_STREAM) holding `:method POST`, `:scheme http`, `:path /s.S/M`, `:authority test`,
+# `content-type: application/grpc` and `te: trailers`.
+
+# The transport suite over the empty bag (the defaults): one gRPC call, one stream.
+[[transport]]
+name = "the transport suite passes"
+settings = {}
+
+[[transport.cases]]
+role = "server"
+alpn = "h2"
+input = [{ hex = "50 52 49 20 2a 20 48 54 54 50 2f 32 2e 30 0d 0a 0d 0a 53 4d 0d 0a 0d 0a 00 00 00 04 00 00 00 00 00 00 00 3c 01 05 00 00 00 01 83 86 44 06 2f 73 2e 53 2f 4d 41 04 74 65 73 74 40 0c 63 6f 6e 74 65 6e 74 2d 74 79 70 65 10 61 70 70 6c 69 63 61 74 69 6f 6e 2f 67 72 70 63 40 02 74 65 08 74 72 61 69 6c 65 72 73" }]
+streams = 1
+
+# The suite over a bag that sets every key, and over cleartext prior knowledge (no ALPN).
+[[transport]]
+name = "the transport suite passes with every key set"
+settings = { "limits.upstream_request_timeout_secs" = 30, "limits.request_body_max_bytes" = 1048576 }
+
+[[transport.cases]]
+role = "server"
+alpn = "h2"
+input = [{ hex = "50 52 49 20 2a 20 48 54 54 50 2f 32 2e 30 0d 0a 0d 0a 53 4d 0d 0a 0d 0a 00 00 00 04 00 00 00 00 00 00 00 3c 01 05 00 00 00 01 83 86 44 06 2f 73 2e 53 2f 4d 41 04 74 65 73 74 40 0c 63 6f 6e 74 65 6e 74 2d 74 79 70 65 10 61 70 70 6c 69 63 61 74 69 6f 6e 2f 67 72 70 63 40 02 74 65 08 74 72 61 69 6c 65 72 73" }]
+streams = 1
+
+[[transport.cases]]
+role = "server"
+alpn = ""
+input = [{ hex = "50 52 49 20 2a 20 48 54 54 50 2f 32 2e 30 0d 0a 0d 0a 53 4d 0d 0a 0d 0a 00 00 00 04 00 00 00 00 00 00 00 3c 01 05 00 00 00 01 83 86 44 06 2f 73 2e 53 2f 4d 41 04 74 65 73 74 40 0c 63 6f 6e 74 65 6e 74 2d 74 79 70 65 10 61 70 70 6c 69 63 61 74 69 6f 6e 2f 67 72 70 63 40 02 74 65 08 74 72 61 69 6c 65 72 73" }]
+streams = 1
+
+# A current bag is canonical already: `open` writes nothing back (no 1.5.5 config can hold a transport instance).
+[[migrate]]
+name = "an empty bag settles nothing"
+bag = {}
+expect = { settled = {} }
+
+[[migrate]]
+name = "a bag with the upstream timeout settles nothing"
+bag = { "limits.upstream_request_timeout_secs" = 30 }
+expect = { settled = {} }
+
+[[migrate]]
+name = "a bag with the body ceiling settles nothing"
+bag = { "limits.request_body_max_bytes" = 4096 }
+expect = { settled = {} }
+
+# A key this plugin does not know is an unknown setting (REFUSED R_CONFIG), never a newer one to convert.
+[[migrate]]
+name = "an unknown key is refused"
+bag = { policy = "cheapest" }
+expect = { refused = "R_CONFIG" }

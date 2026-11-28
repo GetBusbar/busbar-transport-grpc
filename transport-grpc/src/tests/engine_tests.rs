@@ -14,11 +14,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
 
-use busbar_plugin_abi::fail::refused::{R_INVALID, R_UNSUPPORTED};
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::memio::{MemIo, Output};
-use busbar_plugin_abi::records::{tag as generic, Rec, Records, Reply, U32Rec, U64Rec, Writer};
-use busbar_plugin_abi::transport::{
+use busbar_plugin_sdk::fail::refused::{R_INVALID, R_UNSUPPORTED};
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::memio::{MemIo, Output};
+use busbar_plugin_sdk::records::{tag as generic, Rec, Records, Reply, U32Rec, U64Rec, Writer};
+use busbar_plugin_sdk::transport::{
     tag, StreamBody, StreamFlow, StreamHead, StreamReset, WakeAt, CR_DRAIN, CR_REVOKED, E_BODY,
     E_CLOSE, E_END, E_HEAD, E_REFUSE, E_REFUSE_HEAD_SENT, E_RESET, E_TRAILERS, RESET_STALLED,
     ROLE_CLIENT, ROLE_DATAGRAM, ROLE_SERVER, SH_END_STREAM,
@@ -2431,6 +2431,6 @@ fn taken_states_the_input_length_as_one_record() {
 fn taken_refuses_an_input_it_cannot_state() {
     let mut out = Reply::new();
     let fail = crate::taken(&mut out, u32::MAX as usize + 1).expect_err("too long");
-    assert_eq!(fail.code(), busbar_plugin_abi::fail::failed::F_LIMIT);
+    assert_eq!(fail.code(), busbar_plugin_sdk::fail::failed::F_LIMIT);
     assert!(out.as_bytes().is_empty(), "an error owes no TAKEN");
 }
