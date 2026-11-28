@@ -5,9 +5,8 @@
 #
 # One repo per plugin, every repo a twin: this workspace is exactly two crates, the logic (the rlib a
 # busbar build links) and the thin cdylib that packages it as a droppable `kind: transport` plugin
-# (crate `busbar-transport-grpc-plugin`). Its runtime busbar dependency is busbar-plugin-abi; busbar-plugin-test
-# is dev-only for ordinary linked and dropped-in tests. All Git dependencies on
-# GetBusbar/busbar at the pin in `.busbar-ref`; no sibling-checkout path dependency ships in any manifest.
+# (crate `busbar-transport-grpc-plugin`). Its only busbar dependency is busbar-plugin-sdk (feature `memio`), at the pin in
+# `.busbar-ref`; no busbar dev-dependency; no sibling-checkout path dependency ships in any manifest.
 #
 # THIRD-PARTY VERSIONS ARE THE FLEET'S, NOT THIS REPO'S. The table below is busbar's own root
 # `[workspace.dependencies]` (third-party rows) at busbar 767e236d8b98e04805366b11dac31446d7723dba, followed by the plugin-only rows
@@ -24,8 +23,7 @@ members = [
     "transport-grpc-plugin",
 ]
 
-# Member features that only a test build may enable (ci/plugin-checks check 4): none. The test-only
-# busbar edge is a dev-dependency (busbar-plugin-test); the plugin crate's `dropped-in` feature is the shipped export.
+# Member features that only a test build may enable (ci/plugin-checks check 4): none. The plugin crate's `dropped-in` feature is the shipped export.
 [workspace.metadata.busbar]
 test-only-features = []
 
