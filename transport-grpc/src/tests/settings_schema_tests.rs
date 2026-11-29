@@ -92,7 +92,7 @@ fn the_declared_defaults_are_what_an_empty_bag_reads() {
 #[test]
 fn a_refused_key_is_named_with_its_unit() {
     let refused = read_settings(br#"{"limits.request_body_max_bytes":0}"#).unwrap_err();
-    assert_eq!(refused.code(), busbar_plugin_abi::fail::refused::R_CONFIG);
+    assert_eq!(refused.code(), busbar_plugin_sdk::fail::refused::R_CONFIG);
     assert!(refused
         .text()
         .contains("limits.request_body_max_bytes must be a count of bytes above 0"));

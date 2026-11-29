@@ -14,14 +14,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
 
-use busbar_plugin_abi::fail::refused::{R_INVALID, R_UNSUPPORTED};
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::memio::{MemIo, Output};
-use busbar_plugin_abi::records::{tag as generic, Rec, Records, Reply, U32Rec, U64Rec, Writer};
-use busbar_plugin_abi::transport::{
+use busbar_plugin_sdk::fail::refused::{R_INVALID, R_UNSUPPORTED};
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::memio::{MemIo, Output};
+use busbar_plugin_sdk::records::{tag as generic, Rec, Records, Reply, U32Rec, U64Rec, Writer};
+use busbar_plugin_sdk::transport::{
     tag, StreamBody, StreamFlow, StreamHead, StreamReset, WakeAt, CR_DRAIN, CR_REVOKED, E_BODY,
     E_CLOSE, E_END, E_HEAD, E_REFUSE, E_REFUSE_HEAD_SENT, E_RESET, E_TRAILERS, RESET_STALLED,
-    ROLE_CLIENT, ROLE_DATAGRAM, ROLE_SERVER, SH_END_STREAM,
+    SH_END_STREAM,
 };
 use bytes::Bytes;
 use http::{HeaderMap, Request, Response, StatusCode};
@@ -546,13 +546,13 @@ fn tags(records: &[Raw]) -> Vec<u16> {
 #[test]
 fn offer_states_h2_and_on_a_dial_the_default_head_lines() {
     let mut w = Reply::new();
-    crate::offer(ROLE_SERVER, &mut w).unwrap();
+    crate::offer(busbar_plugin_sdk::typed::transport::Role::Server, &mut w).unwrap();
     let got = read(&w);
     assert_eq!(tags(&got), [tag::ALPN]);
     assert_eq!(got[0].1, b"h2");
 
     let mut w = Reply::new();
-    crate::offer(ROLE_CLIENT, &mut w).unwrap();
+    crate::offer(busbar_plugin_sdk::typed::transport::Role::Client, &mut w).unwrap();
     let got = read(&w);
     assert_eq!(tags(&got), [tag::ALPN, generic::PAIR, generic::PAIR]);
     assert_eq!(got[0].1, b"h2");
@@ -579,7 +579,11 @@ fn offer_states_h2_and_on_a_dial_the_default_head_lines() {
 
 #[test]
 fn offer_on_a_datagram_session_is_unsupported() {
-    let e = crate::offer(ROLE_DATAGRAM, &mut Reply::new()).unwrap_err();
+    let e = crate::offer(
+        busbar_plugin_sdk::typed::transport::Role::Datagram,
+        &mut Reply::new(),
+    )
+    .unwrap_err();
     assert_eq!(e.code(), R_UNSUPPORTED);
 }
 
@@ -1132,14 +1136,6 @@ struct PeerServer {
 }
 
 impl PeerServer {
-    fn new(answers: bool) -> Self {
-        Self::with(if answers {
-            Answer::Status
-        } else {
-            Answer::Never
-        })
-    }
-
     fn with(answer: Answer) -> Self {
         let mut io = MemIo::new();
         let (exec, timer, stream) = (io.executor(), io.timer(), io.io());
@@ -2431,6 +2427,6 @@ fn taken_states_the_input_length_as_one_record() {
 fn taken_refuses_an_input_it_cannot_state() {
     let mut out = Reply::new();
     let fail = crate::taken(&mut out, u32::MAX as usize + 1).expect_err("too long");
-    assert_eq!(fail.code(), busbar_plugin_abi::fail::failed::F_LIMIT);
+    assert_eq!(fail.code(), busbar_plugin_sdk::fail::failed::F_LIMIT);
     assert!(out.as_bytes().is_empty(), "an error owes no TAKEN");
 }

@@ -11,7 +11,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use busbar_plugin_abi::fail::{refused::R_CONFIG, Fail};
+use busbar_plugin_sdk::fail::{refused::R_CONFIG, Fail};
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
 
