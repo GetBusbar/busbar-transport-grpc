@@ -7,7 +7,7 @@
 //! and one WAKE_AT (from `MemIo::flush`), and the streams' events (STREAM_HEAD, STREAM_BODY,
 //! STREAM_TRAILERS, STREAM_END, STREAM_RESET) from the shared event queue.
 //!
-//! The engine is generic over the records `Writer`, so the plugin's `Out` and a test's `Reply` drive the
+//! The engine is generic over the typed record sink (`Answer`), so the plugin's `Wire` and a test's `Reply` drive the
 //! same code; it names no host and takes the monotonic time as an argument.
 
 use std::collections::VecDeque;
@@ -19,13 +19,20 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
+use busbar_plugin_sdk::memio::records::RecordPut;
 use busbar_plugin_sdk::memio::{Ended, MemExec, MemIo, MemLabels, MemTimer, Output, Ran};
-use busbar_plugin_sdk::records::{tag as generic, Full, Records, Reply, U32Rec, U64Rec, Writer};
-use busbar_plugin_sdk::transport::{
-    tag, CloseRec, SessionRec, StreamBody, StreamFlow, StreamHead, StreamReset, WakeAt,
-    CLOSE_GRACEFUL, CR_REVOKED, E_BODY, E_CLOSE, E_END, E_HEAD, E_REFUSE, E_RESET, E_TOGETHER,
-    E_TRAILERS, RESET_STALLED, SH_END_STREAM,
+use busbar_plugin_sdk::typed::transport::close::{
+    GRACEFUL as CLOSE_GRACEFUL, REVOKED as CR_REVOKED,
 };
+use busbar_plugin_sdk::typed::transport::piece::{
+    BODY as E_BODY, CLOSE as E_CLOSE, END as E_END, END_STREAM as SH_END_STREAM, HEAD as E_HEAD,
+    REFUSE as E_REFUSE, RESET as E_RESET, RESET_STALLED, TOGETHER as E_TOGETHER,
+    TRAILERS as E_TRAILERS,
+};
+use busbar_plugin_sdk::typed::transport::{
+    Field, Head as HeadView, HeadBuf, HeadWrite, Name, Sink as WireSink,
+};
+use busbar_plugin_sdk::typed::Full;
 use bytes::{Buf, Bytes};
 use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode};
 use http_body::{Body, Frame};
@@ -36,6 +43,10 @@ use hyper::server::conn::http2 as server;
 
 use crate::chan::{Chan, ChanBody, ReplyFut, Writability, STREAM_HIGH_WATER};
 use crate::msg::{self, FrameCheck};
+
+/// What a session answers into: the typed record sink, and the SDK's output state writes into the same answer.
+pub trait Answer: WireSink + RecordPut {}
+impl<T: WireSink + RecordPut> Answer for T {}
 
 /// HTTP/2 flow-control windows a connection declares, in bytes: `SETTINGS_INITIAL_WINDOW_SIZE` per
 /// stream, and the connection window.
@@ -104,11 +115,11 @@ fn stream_bound(max_message_bytes: usize) -> usize {
 /// One thing a task has to tell core, queued until an answer carries it.
 enum Ev {
     /// A request head (accepted) or a response head (dialled): the stream and its nested head records.
-    Head { stream: u64, tail: Vec<u8> },
+    Head { stream: u64, tail: HeadBuf },
     /// Body bytes of a stream, from the far end.
     Body { stream: u64, data: Bytes },
     /// The far end's trailers: nested PAIR records.
-    Trailers { stream: u64, tail: Vec<u8> },
+    Trailers { stream: u64, tail: HeadBuf },
     /// The far end's last byte on a stream.
     End { stream: u64 },
     /// The stream is over without an orderly end: the HTTP/2 error code.
@@ -776,19 +787,11 @@ impl Session {
     /// # Errors
     ///
     /// The answer does not fit the output buffer.
-    pub fn open<W: Writer>(&mut self, bytes: &[u8], now: u64, out: &mut W) -> Result<(), Fail> {
+    pub fn open<W: Answer>(&mut self, bytes: &[u8], now: u64, out: &mut W) -> Result<(), Fail> {
         // SESSION first. No S_MULTIPLEX is stated: core bounds what it holds by not reading the socket,
         // and hyper reopens each window as a body is read. Credit per stream (S_MULTIPLEX with
         // E_CONSUMED, per the transport contract) arrives together or not at all.
-        out.put_pod(
-            tag::SESSION,
-            &SessionRec {
-                flags: 0,
-                stream_window: 0,
-                conn_window: 0,
-                _r: 0,
-            },
-        )?;
+        out.session(false, 0, 0)?;
         if !bytes.is_empty() {
             self.io.feed(bytes);
         }
@@ -800,7 +803,7 @@ impl Session {
     /// # Errors
     ///
     /// The answer does not fit the output buffer.
-    pub fn ingest<W: Writer>(&mut self, bytes: &[u8], now: u64, out: &mut W) -> Result<(), Fail> {
+    pub fn ingest<W: Answer>(&mut self, bytes: &[u8], now: u64, out: &mut W) -> Result<(), Fail> {
         self.io.feed(bytes);
         self.pump(now, out, Flow::Events)
     }
@@ -810,7 +813,7 @@ impl Session {
     /// # Errors
     ///
     /// The answer does not fit the output buffer.
-    pub fn timer<W: Writer>(&mut self, now: u64, out: &mut W) -> Result<(), Fail> {
+    pub fn timer<W: Answer>(&mut self, now: u64, out: &mut W) -> Result<(), Fail> {
         self.pump(now, out, Flow::Events)
     }
 
@@ -825,7 +828,7 @@ impl Session {
     /// # Errors
     ///
     /// A piece or head core's records may not state here, or an answer that does not fit.
-    pub fn emit<W: Writer>(
+    pub fn emit<W: Answer>(
         &mut self,
         stream: u64,
         pieces: u32,
@@ -873,7 +876,7 @@ impl Session {
     }
 
     /// One piece on `stream`. Returns the stream it was for (the one a dialled head opened).
-    fn one<W: Writer>(
+    fn one<W: Answer>(
         &mut self,
         stream: u64,
         piece: u32,
@@ -884,7 +887,7 @@ impl Session {
         let stream = match (self.role, piece, stream) {
             (Role::Client, E_HEAD, 0) => {
                 let id = self.open_call(arg, bytes)?;
-                out.put_pod(tag::STREAM_OPENED, &StreamFlow { stream: id })?;
+                out.opened(id)?;
                 id
             }
             (Role::Server, _, 0) | (Role::Client, _, 0) => {
@@ -912,7 +915,7 @@ impl Session {
 
     /// Core is closing the connection by its own decision (E_CLOSE): the goodbye on the wire is an h2
     /// GOAWAY, written as WRITE*, then CLOSE.
-    fn close<W: Writer>(&mut self, reason: u32, now: u64, out: &mut W) -> Result<(), Fail> {
+    fn close<W: Answer>(&mut self, reason: u32, now: u64, out: &mut W) -> Result<(), Fail> {
         match self.role {
             Role::Server => {
                 if reason == CR_REVOKED {
@@ -1219,7 +1222,7 @@ impl Session {
     }
 
     /// Run the tasks, then write what they produced.
-    fn pump<W: Writer>(&mut self, now: u64, out: &mut W, flow: Flow) -> Result<(), Fail> {
+    fn pump<W: Answer>(&mut self, now: u64, out: &mut W, flow: Flow) -> Result<(), Fail> {
         let ran = self.io.run(now, BUDGET);
         self.reap(ran);
         let mut owes = false;
@@ -1240,7 +1243,7 @@ impl Session {
                 drop(g);
                 if full {
                     self.waiting_writable = true;
-                    out.put_pod(tag::STREAM_FULL, &StreamFlow { stream })?;
+                    out.full(stream)?;
                 }
             }
             Flow::Close => {}
@@ -1279,7 +1282,7 @@ impl Session {
                     self.io.next_wake()
                 };
                 if let Some(mono_ns) = wake {
-                    out.put_pod(tag::WAKE_AT, &WakeAt { mono_ns })?;
+                    out.wake_at(mono_ns)?;
                 }
                 let done = self.shared.lock().finished.is_some();
                 if (done || ran == Ran::Closed) && !owes && !again && left.held == 0 {
@@ -1291,18 +1294,12 @@ impl Session {
     }
 
     /// Write CLOSE once.
-    fn finish_close<W: Writer>(&mut self, out: &mut W) -> Result<(), Fail> {
+    fn finish_close<W: Answer>(&mut self, out: &mut W) -> Result<(), Fail> {
         if self.closed {
             return Ok(());
         }
         self.closed = true;
-        out.put_pod(
-            tag::CLOSE,
-            &CloseRec {
-                how: CLOSE_GRACEFUL,
-                _r: 0,
-            },
-        )?;
+        out.close(CLOSE_GRACEFUL)?;
         Ok(())
     }
 
@@ -1355,7 +1352,7 @@ impl Session {
 
     /// Write the queued events into `out`, as many as fit. `true` when some are left, or when tasks
     /// parked on the high-water gate were woken and still owe a poll.
-    fn drain<W: Writer>(&mut self, out: &mut W) -> Result<bool, Fail> {
+    fn drain<W: Answer>(&mut self, out: &mut W) -> Result<bool, Fail> {
         let mut g = self.shared.lock();
         let mut wrote = false;
         let backlog = loop {
@@ -1405,7 +1402,7 @@ impl Session {
     }
 
     /// STREAM_WRITABLE for every stream whose queue drained since it was answered full.
-    fn writable<W: Writer>(&mut self, out: &mut W) -> Result<(), Fail> {
+    fn writable<W: Answer>(&mut self, out: &mut W) -> Result<(), Fail> {
         if !self.waiting_writable {
             return Ok(());
         }
@@ -1427,7 +1424,7 @@ impl Session {
         }
         drop(g);
         for stream in ids {
-            out.put_pod(tag::STREAM_WRITABLE, &StreamFlow { stream })?;
+            out.writable(stream)?;
         }
         Ok(())
     }
@@ -1708,50 +1705,59 @@ fn bad_head(why: &str) -> Fail {
 
 fn parse_head(bytes: &[u8]) -> Result<Head<'_>, Fail> {
     let mut head = Head::default();
-    for rec in Records::new(bytes) {
-        let rec = rec.map_err(|_| bad_head("the head is not well-formed records"))?;
-        match rec.tag {
-            generic::H_PATH => {
-                head.path = Some(rec.text().map_err(|_| bad_head("the path is not text"))?)
+    for field in HeadView::of(bytes).fields() {
+        let Field { name, value } =
+            field.map_err(|_| bad_head("the head is not well-formed records"))?;
+        match name {
+            Name::Path => {
+                head.path = Some(value.text().map_err(|_| bad_head("the path is not text"))?)
             }
-            generic::H_AUTHORITY => {
+            Name::Authority => {
                 head.authority = Some(
-                    rec.text()
+                    value
+                        .text()
                         .map_err(|_| bad_head("the authority is not text"))?,
                 );
             }
-            generic::H_SCHEME => {
-                head.scheme = Some(rec.text().map_err(|_| bad_head("the scheme is not text"))?);
+            Name::Scheme => {
+                head.scheme = Some(
+                    value
+                        .text()
+                        .map_err(|_| bad_head("the scheme is not text"))?,
+                );
             }
-            generic::H_STATUS => {
+            Name::Status => {
                 head.status = Some(
-                    rec.pod::<U32Rec>()
-                        .map_err(|_| bad_head("the status is not a number"))?
-                        .value,
+                    value
+                        .status()
+                        .map_err(|_| bad_head("the status is not a number"))?,
                 );
             }
-            generic::H_BUDGET_NS => {
+            Name::BudgetNs => {
                 head.budget_ns = Some(
-                    rec.pod::<U64Rec>()
-                        .map_err(|_| bad_head("the budget is not a number"))?
-                        .value,
+                    value
+                        .number()
+                        .map_err(|_| bad_head("the budget is not a number"))?,
                 );
             }
-            generic::H_BODY_LEN => {
+            Name::BodyLen => {
                 head.body_len = Some(
-                    rec.pod::<U64Rec>()
-                        .map_err(|_| bad_head("the body length is not a number"))?
-                        .value,
+                    value
+                        .number()
+                        .map_err(|_| bad_head("the body length is not a number"))?,
                 );
             }
-            generic::PAIR => {
+            Name::Pair => {
                 if head.pairs.len() >= FIELDS_MAX {
                     return Err(bad_head("the head states too many fields"));
                 }
-                head.pairs
-                    .push(rec.pair().map_err(|_| bad_head("a field is not a pair"))?);
+                head.pairs.push(
+                    value
+                        .pair()
+                        .map_err(|_| bad_head("a field is not a pair"))?,
+                );
             }
-            // H_METHOD (a gRPC call is a POST, whatever is stated) and records this transport does not
+            // The method (a gRPC call is a POST, whatever is stated) and fields this transport does not
             // read.
             _ => {}
         }
@@ -1763,16 +1769,17 @@ fn parse_head(bytes: &[u8]) -> Result<Head<'_>, Fail> {
 fn parse_trailers(bytes: &[u8]) -> Result<HeaderMap, Fail> {
     let mut fields = HeaderMap::new();
     let mut count = 0_usize;
-    for rec in Records::new(bytes) {
-        let rec = rec.map_err(|_| bad_head("the trailers are not well-formed records"))?;
-        if rec.tag != generic::PAIR {
+    for item in HeadView::of(bytes).fields() {
+        let item = item.map_err(|_| bad_head("the trailers are not well-formed records"))?;
+        if item.name != Name::Pair {
             return Err(bad_head("the trailers hold a record that is no pair"));
         }
         count += 1;
         if count > FIELDS_MAX {
             return Err(bad_head("the trailers state too many fields"));
         }
-        let (name, value) = rec
+        let (name, value) = item
+            .value
             .pair()
             .map_err(|_| bad_head("a trailer is not a pair"))?;
         if not_the_cores(name) {
@@ -1783,7 +1790,6 @@ fn parse_trailers(bytes: &[u8]) -> Result<HeaderMap, Fail> {
     }
     Ok(fields)
 }
-
 /// A dialled call's request from core's head: POST, the connection's scheme and authority unless the
 /// head states its own, `grpc-timeout` from the budget core wrote.
 fn dialled_request(
@@ -1838,12 +1844,12 @@ fn dialled_request(
         .map_err(|e| msg::words(format_args!("request: {e}")))
 }
 
-/// The request head of an accepted call as nested head records.
-fn request_head(req: &Request<Incoming>) -> Result<Vec<u8>, Full> {
-    let mut w = Reply::new();
-    w.put_text(generic::H_METHOD, "POST")?;
+/// The request head of an accepted call as head fields.
+fn request_head(req: &Request<Incoming>) -> Result<HeadBuf, Full> {
+    let mut w = HeadBuf::new();
+    w.method("POST")?;
     let target = req.uri().path_and_query().map_or("/", |p| p.as_str());
-    w.put_text(generic::H_PATH, target)?;
+    w.path(target)?;
     let authority = req.uri().authority().map_or_else(
         || {
             req.headers()
@@ -1853,67 +1859,46 @@ fn request_head(req: &Request<Incoming>) -> Result<Vec<u8>, Full> {
         },
         http::uri::Authority::as_str,
     );
-    w.put_text(generic::H_AUTHORITY, authority)?;
-    w.put_text(generic::H_SCHEME, req.uri().scheme_str().unwrap_or("http"))?;
+    w.authority(authority)?;
+    w.scheme(req.uri().scheme_str().unwrap_or("http"))?;
     for (name, value) in req.headers() {
-        w.put_pair(generic::PAIR, name.as_str(), value.as_bytes())?;
+        w.pair(name.as_str(), value.as_bytes())?;
     }
-    Ok(w.as_bytes().to_vec())
+    Ok(w)
 }
 
-/// A response head's records: H_STATUS and, where `fields` are stated, each as a PAIR.
-fn status_head(status: StatusCode, fields: Option<&HeaderMap>) -> Result<Vec<u8>, Full> {
-    let mut w = Reply::new();
-    w.put_pod(
-        generic::H_STATUS,
-        &U32Rec {
-            value: u32::from(status.as_u16()),
-            _r: 0,
-        },
-    )?;
+/// A response head's fields: the status and, where `fields` are stated, each as a pair.
+fn status_head(status: StatusCode, fields: Option<&HeaderMap>) -> Result<HeadBuf, Full> {
+    let mut w = HeadBuf::new();
+    w.status(u32::from(status.as_u16()))?;
     if let Some(fields) = fields {
         for (name, value) in fields {
-            w.put_pair(generic::PAIR, name.as_str(), value.as_bytes())?;
+            w.pair(name.as_str(), value.as_bytes())?;
         }
     }
-    Ok(w.as_bytes().to_vec())
+    Ok(w)
 }
 
-/// `fields` as PAIR records.
-fn pairs_of(fields: &HeaderMap) -> Result<Vec<u8>, Full> {
-    let mut w = Reply::new();
+/// `fields` as pairs.
+fn pairs_of(fields: &HeaderMap) -> Result<HeadBuf, Full> {
+    let mut w = HeadBuf::new();
     for (name, value) in fields {
-        w.put_pair(generic::PAIR, name.as_str(), value.as_bytes())?;
+        w.pair(name.as_str(), value.as_bytes())?;
     }
-    Ok(w.as_bytes().to_vec())
+    Ok(w)
 }
-
 /// Write `ev` as its record(s). On a record that does not fit: what is left of the event to try again,
 /// and whether part of it was written.
-fn write_event<W: Writer>(out: &mut W, ev: Ev) -> Result<(), (Ev, bool)> {
+fn write_event<W: Answer>(out: &mut W, ev: Ev) -> Result<(), (Ev, bool)> {
     match ev {
-        Ev::Head { stream, tail } => {
-            let rec = StreamHead {
-                stream,
-                flags: 0,
-                _r: 0,
-            };
-            out.put_pod_tail(tag::STREAM_HEAD, &rec, &tail)
-                .map_err(|Full| (Ev::Head { stream, tail }, false))
-        }
+        Ev::Head { stream, tail } => out
+            .head(stream, false, &tail)
+            .map_err(|Full| (Ev::Head { stream, tail }, false)),
         Ev::Body { stream, mut data } => {
             let mut wrote = false;
             while !data.is_empty() {
                 let n = data.len().min(CHUNK);
-                let rec = StreamBody {
-                    stream,
-                    flags: 0,
-                    _r: 0,
-                };
-                if out
-                    .put_pod_tail(tag::STREAM_BODY, &rec, &data[..n])
-                    .is_err()
-                {
+                if out.body(stream, 0, &data[..n]).is_err() {
                     return Err((Ev::Body { stream, data }, wrote));
                 }
                 wrote = true;
@@ -1922,20 +1907,13 @@ fn write_event<W: Writer>(out: &mut W, ev: Ev) -> Result<(), (Ev, bool)> {
             Ok(())
         }
         Ev::Trailers { stream, tail } => out
-            .put_pod_tail(tag::STREAM_TRAILERS, &StreamFlow { stream }, &tail)
+            .trailers(stream, &tail)
             .map_err(|Full| (Ev::Trailers { stream, tail }, false)),
         Ev::End { stream } => out
-            .put_pod(tag::STREAM_END, &StreamFlow { stream })
+            .stream_end(stream)
             .map_err(|Full| (Ev::End { stream }, false)),
         Ev::Reset { stream, code } => out
-            .put_pod(
-                tag::STREAM_RESET,
-                &StreamReset {
-                    stream,
-                    code,
-                    flags: 0,
-                },
-            )
+            .reset(stream, code, 0)
             .map_err(|Full| (Ev::Reset { stream, code }, false)),
     }
 }

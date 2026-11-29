@@ -546,13 +546,13 @@ fn tags(records: &[Raw]) -> Vec<u16> {
 #[test]
 fn offer_states_h2_and_on_a_dial_the_default_head_lines() {
     let mut w = Reply::new();
-    crate::offer(ROLE_SERVER, &mut w).unwrap();
+    crate::offer(busbar_plugin_sdk::typed::transport::Role::Server, &mut w).unwrap();
     let got = read(&w);
     assert_eq!(tags(&got), [tag::ALPN]);
     assert_eq!(got[0].1, b"h2");
 
     let mut w = Reply::new();
-    crate::offer(ROLE_CLIENT, &mut w).unwrap();
+    crate::offer(busbar_plugin_sdk::typed::transport::Role::Client, &mut w).unwrap();
     let got = read(&w);
     assert_eq!(tags(&got), [tag::ALPN, generic::PAIR, generic::PAIR]);
     assert_eq!(got[0].1, b"h2");
@@ -579,7 +579,11 @@ fn offer_states_h2_and_on_a_dial_the_default_head_lines() {
 
 #[test]
 fn offer_on_a_datagram_session_is_unsupported() {
-    let e = crate::offer(ROLE_DATAGRAM, &mut Reply::new()).unwrap_err();
+    let e = crate::offer(
+        busbar_plugin_sdk::typed::transport::Role::Datagram,
+        &mut Reply::new(),
+    )
+    .unwrap_err();
     assert_eq!(e.code(), R_UNSUPPORTED);
 }
 
