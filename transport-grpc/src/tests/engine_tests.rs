@@ -1132,14 +1132,6 @@ struct PeerServer {
 }
 
 impl PeerServer {
-    fn new(answers: bool) -> Self {
-        Self::with(if answers {
-            Answer::Status
-        } else {
-            Answer::Never
-        })
-    }
-
     fn with(answer: Answer) -> Self {
         let mut io = MemIo::new();
         let (exec, timer, stream) = (io.executor(), io.timer(), io.io());
