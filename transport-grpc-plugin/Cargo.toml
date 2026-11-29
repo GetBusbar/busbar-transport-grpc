@@ -20,6 +20,10 @@ crate-type = ["cdylib", "rlib"]
 # default; CI's release cdylib step turns it on for the shipped artifact.
 dropped-in = []
 
+[dev-dependencies]
+# The wire golden recorder (tests/golden) needs the logic crate's test-only feature golden (the SDK host side).
+busbar-transport-grpc = { path = "../transport-grpc", features = ["golden"] }
+
 [lints]
 workspace = true
 

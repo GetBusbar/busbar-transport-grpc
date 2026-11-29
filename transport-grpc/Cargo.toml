@@ -21,6 +21,12 @@ crate-type = ["rlib"]
 # from the workspace table (`{ workspace = true }`), which is busbar's dependency policy. This plugin opens no
 # socket, dials nothing and does no TLS (core owns every conn and its security), and it states no endpoint
 # (TRANSPORT-SECURITY-POLICY section 5). JSON is sonic-rs (SERDE-JSON-EXIT).
+[features]
+# TEST HARNESS ONLY: the SDK host side, which the wire golden recorder (the plugin crate's tests/golden) drives
+# this image through its real entries with. Enabled by the plugin crate's dev-dependency and listed in
+# `[workspace.metadata.busbar] test-only-features`; no shipped build has it.
+golden = ["busbar-plugin-sdk/host"]
+
 [dependencies]
 # Feature `memio`: the SDK's hyper helper (the in-plugin executor and byte pipes, the label sink, the output
 # state of a session); the plugin's busbar closure stays busbar-plugin-sdk and nothing else.
@@ -46,5 +52,3 @@ sonic-rs = { workspace = true }
 # The settings-schema tests read the published schema and settings as JSON.
 serde_json = { workspace = true }
 jsonschema = { workspace = true }
-# The wire golden recorder (tests/golden): the SDK host side drives this image through its real entries.
-busbar-plugin-sdk = { workspace = true, features = ["host"] }
