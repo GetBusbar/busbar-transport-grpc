@@ -46,3 +46,5 @@ sonic-rs = { workspace = true }
 # The settings-schema tests read the published schema and settings as JSON.
 serde_json = { workspace = true }
 jsonschema = { workspace = true }
+# The wire golden recorder (tests/golden): the SDK host side drives this image through its real entries.
+busbar-plugin-sdk = { workspace = true, features = ["host"] }
