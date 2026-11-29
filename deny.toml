@@ -1,9 +1,9 @@
 # RENDERED by `busbar-release plugin heal`, in part: only the blocks between the BEGIN and END RENDERED
-# markers. [bans] deny: core's dynamic-library loader rows (LR-123). [sources] allow-git: core
-# (GetBusbar/busbar), its forge copy where Cargo.toml names it, and the fork of each
-# [patch.crates-io] row heal renders into Cargo.toml, as core's root deny.toml allows them at the
-# `.busbar-ref` revision. Heal rewrites them on repin, so a hand edit inside is overwritten. Everything
-# else in this file is this repository's own; CI runs `cargo deny check` on it.
+# markers. [bans] deny: core's dynamic-library loader rows (LR-123). [sources] allow-git: the engine on the
+# forge (busbar-plugin-sdk's one source) and the fork of each [patch.crates-io] row heal renders into
+# Cargo.toml, as core's root deny.toml allows them at the `.busbar-ref` revision. Heal rewrites them on repin,
+# so a hand edit inside is overwritten. Everything else in this file is this repository's own; CI runs
+# `cargo deny check` on it.
 [graph]
 all-features = false
 
@@ -52,8 +52,8 @@ deny = [
     { crate = "ed25519-compact", reason = "ONE Ed25519: ed25519-dalek 2" },
     { crate = "ed25519-zebra", reason = "ONE Ed25519: ed25519-dalek 2" },
     { crate = "ed25519-consensus", reason = "ONE Ed25519: ed25519-dalek 2" },
-    # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar d46b4f7af654cb8d290fe43d32c6b074d0599f18 deny.toml [bans] deny: the dynamic-library loader rows (LR-123), as core bans them; a hand edit inside is overwritten
-    { crate = "libloading", wrappers = ["busbar-ffi", "busbar-plugin-loader"], reason = "dynamic libraries load only through busbar-plugin-loader's stage and the busbar-ffi host boundary" },
+    # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 914afe9fc8d8ce59e5b5e1a4f3e72a172827ec1b deny.toml [bans] deny: the dynamic-library loader rows (LR-123), as core bans them; a hand edit inside is overwritten
+    { crate = "libloading", wrappers = ["busbar-ffi"], reason = "dynamic libraries load only through busbar-ffi's door to an image (feature loader), the one unsafe crate, driven by busbar-plugin-loader's stage" },
     { crate = "dlopen", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
     { crate = "dlopen2", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
     { crate = "sharedlib", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
@@ -238,10 +238,7 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
-    # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar d46b4f7af654cb8d290fe43d32c6b074d0599f18 deny.toml: core and the fork of each [patch.crates-io] row heal renders into Cargo.toml; a hand edit inside is overwritten
-    "https://github.com/GetBusbar/busbar",
-    # The forge copy of core, where Cargo.toml must name it: a [patch.'https://github.com/GetBusbar/busbar']
-    # row (cargo refuses a patch of its own URL), or a git dependency that names core on the forge.
+    # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 914afe9fc8d8ce59e5b5e1a4f3e72a172827ec1b deny.toml: the engine (busbar-plugin-sdk) and the fork of each [patch.crates-io] row heal renders into Cargo.toml; a hand edit inside is overwritten
     "https://github.com/GetBusbar/busbar.git",
     # Authorized release-line fixes; exact revisions remain in root/dist manifests and locks.
     # h2 retains upstream sensitive-field fixes plus adopted native serializer provenance.
@@ -249,14 +246,7 @@ allow-git = [
     # Adopted HTTP-PROJECTION-PRODUCER r2 and native serializer cohort; exact revs in locks.
     "https://github.com/MattJackson/http",
     "https://github.com/MattJackson/hyper",
-    # Adopted TLS output/ticket storage r2; immutable revision in consuming locks.
-    "https://github.com/MattJackson/rustls",
-    # YAML: busbar's opt-in serde_yaml-compatibility patches, offered upstream; exact revisions in
-    # the root/dist [patch.crates-io] rows and locks.
-    "https://github.com/MattJackson/serde-saphyr",
-    "https://github.com/MattJackson/granit-parser",
-    # JSON (SERDE-NUMBERS r17, SERDE-JSON-EXIT): exact numbers through foreign deserializers, and the
-    # canonical-JSON formatter with serde_json optional; offered upstream. Exact revisions in the
+    # JSON (SERDE-NUMBERS r17, SERDE-JSON-EXIT): exact numbers through foreign deserializers; offered upstream. Exact revisions in the
     # root/dist [patch.crates-io] rows and locks.
     "https://github.com/MattJackson/sonic-rs",
     # END RENDERED by `busbar-release plugin heal`
