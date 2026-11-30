@@ -97,6 +97,7 @@ impl Transport for Grpc {
         // Row 18: every byte goes to hyper's HTTP/2 connection, which keeps what it has not yet framed, so the
         // session takes its whole input. The one TAKEN of the answer, its first record (an error owes none).
         taken(out, rx.len())?;
+        s.wall(cx.services().now_s());
         s.ingest(rx, cx.services().mono_ns(), out)
     }
 
@@ -109,6 +110,7 @@ impl Transport for Grpc {
     ) -> Result<(), Fail> {
         // At most four entries: one per piece of a set (E_END's is empty). Borrowed, on the stack.
         let (lent, n) = e.lend::<4>();
+        s.wall(cx.services().now_s());
         s.emit(
             e.stream,
             e.pieces,
@@ -122,6 +124,7 @@ impl Transport for Grpc {
     fn timer(&self, cx: Ctx<'_>, s: &mut Session, out: &mut Wire<'_, '_>) -> Result<(), Fail> {
         // Row 18: a timer has no input: TAKEN 0, the answer's first record.
         taken(out, 0)?;
+        s.wall(cx.services().now_s());
         s.timer(cx.services().mono_ns(), out)
     }
 
