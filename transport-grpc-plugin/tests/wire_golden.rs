@@ -5,7 +5,9 @@
 //! image (describe, check, open, offer per side, an accepted connection's begin with its first call in the leftover,
 //! ingest of HTTP/2 frames whole and in pieces, emit of a reply as one set and as separate pieces, a refusal, a reset
 //! and E_CLOSE, timer, EOF, a dial's head, body and end and the far answer, refused begins, a refused open) was
-//! recorded from the image before its port to the typed interface, and the image must answer exactly it.
+//! recorded from the image before its port to the typed interface, and the image must answer exactly it. hyper states
+//! a reply's `date` from the wall clock of the second it ran in, so the recorder writes every `date` value as a fixed
+//! placeholder.
 
 mod golden;
 
