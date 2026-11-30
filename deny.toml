@@ -52,7 +52,7 @@ deny = [
     { crate = "ed25519-compact", reason = "ONE Ed25519: ed25519-dalek 2" },
     { crate = "ed25519-zebra", reason = "ONE Ed25519: ed25519-dalek 2" },
     { crate = "ed25519-consensus", reason = "ONE Ed25519: ed25519-dalek 2" },
-    # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 7d311a5d7f851c7e803d102d69c2e4b26816c1ba deny.toml [bans] deny: the dynamic-library loader rows (LR-123), as core bans them; a hand edit inside is overwritten
+    # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 407f4613352ef2960984e4876fde31ce5a633e15 deny.toml [bans] deny: the dynamic-library loader rows (LR-123), as core bans them; a hand edit inside is overwritten
     { crate = "libloading", wrappers = ["busbar-ffi"], reason = "dynamic libraries load only through busbar-ffi's door to an image (feature loader), the one unsafe crate, driven by busbar-plugin-loader's stage" },
     { crate = "dlopen", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
     { crate = "dlopen2", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
@@ -238,7 +238,7 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
-    # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 7d311a5d7f851c7e803d102d69c2e4b26816c1ba deny.toml: the engine (busbar-plugin-sdk) and the fork of each [patch.crates-io] row heal renders into Cargo.toml; a hand edit inside is overwritten
+    # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 407f4613352ef2960984e4876fde31ce5a633e15 deny.toml: the engine (busbar-plugin-sdk) and the fork of each [patch.crates-io] row heal renders into Cargo.toml; a hand edit inside is overwritten
     "https://github.com/GetBusbar/busbar.git",
     # Authorized release-line fixes; exact revisions remain in root/dist manifests and locks.
     # h2 retains upstream sensitive-field fixes plus adopted native serializer provenance.

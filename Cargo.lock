@@ -94,7 +94,7 @@ checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 [[package]]
 name = "busbar-ffi"
 version = "1.6.0-rc.2"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=f47dae9ce1946aabd43beb2b93236774e30e41ac#f47dae9ce1946aabd43beb2b93236774e30e41ac"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=3e48b10a21676a9bc40f09e44636494895af0568#3e48b10a21676a9bc40f09e44636494895af0568"
 dependencies = [
  "loom",
  "zerocopy",
@@ -103,7 +103,7 @@ dependencies = [
 [[package]]
 name = "busbar-plugin-sdk"
 version = "1.6.0-rc.2"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=f47dae9ce1946aabd43beb2b93236774e30e41ac#f47dae9ce1946aabd43beb2b93236774e30e41ac"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=3e48b10a21676a9bc40f09e44636494895af0568#3e48b10a21676a9bc40f09e44636494895af0568"
 dependencies = [
  "arc-swap",
  "base64",
