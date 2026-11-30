@@ -101,11 +101,38 @@ fn cross(log: &mut String, label: &str, f: impl FnOnce(&mut OutLease) -> Status)
     let status = f(&mut lease);
     let bytes = lease.with_answer(<[u8]>::to_vec);
     let _ = write!(log, "{label} {} ", status.0);
-    for b in &bytes {
+    for b in &recorded(label, &bytes) {
         let _ = write!(log, "{b:02x}");
     }
     log.push('\n');
     bytes
+}
+
+/// The answer as recorded. An `open` answer's INSTANCE record body is the boxed instance's heap address (a per-run
+/// handle), so it is written as a fixed zero placeholder; the records are parsed and every other byte is kept.
+fn recorded(label: &str, answer: &[u8]) -> Vec<u8> {
+    let mut bytes = answer.to_vec();
+    if label != "open" && !label.starts_with("open.") {
+        return bytes;
+    }
+    let mut at = 0;
+    while let Some((rec_tag, len)) = record_head(&bytes, at) {
+        let body = at + 8;
+        if rec_tag == busbar_plugin_sdk::records::tag::INSTANCE && len == 8 {
+            if let Some(inst) = bytes.get_mut(body..body + 8) {
+                inst.fill(0);
+            }
+        }
+        at = body + len.next_multiple_of(8);
+    }
+    bytes
+}
+
+/// The record head at `at` (tag u16, reserved u16, body length u32; native-endian): its tag and body length.
+fn record_head(bytes: &[u8], at: usize) -> Option<(u16, usize)> {
+    let rec_tag = u16::from_ne_bytes(bytes.get(at..at + 2)?.try_into().ok()?);
+    let len = u32::from_ne_bytes(bytes.get(at + 4..at + 8)?.try_into().ok()?);
+    Some((rec_tag, usize::try_from(len).ok()?))
 }
 
 /// The clock a transport transcript reads: fixed, so WAKE_AT and clock-derived bytes never vary between runs.
