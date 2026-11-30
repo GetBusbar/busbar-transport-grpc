@@ -21,7 +21,7 @@ use busbar_plugin_sdk::records::{tag as generic, Rec, Records, Reply, U32Rec, U6
 use busbar_plugin_sdk::transport::{
     tag, StreamBody, StreamFlow, StreamHead, StreamReset, WakeAt, CR_DRAIN, CR_REVOKED, E_BODY,
     E_CLOSE, E_END, E_HEAD, E_REFUSE, E_REFUSE_HEAD_SENT, E_RESET, E_TRAILERS, RESET_STALLED,
-    ROLE_CLIENT, ROLE_DATAGRAM, ROLE_SERVER, SH_END_STREAM,
+    SH_END_STREAM,
 };
 use bytes::Bytes;
 use http::{HeaderMap, Request, Response, StatusCode};
