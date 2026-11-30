@@ -115,12 +115,14 @@ fn cross(
 }
 
 /// The answer as recorded. The records are parsed (tag u16, reserved u16, body length u32, body, padded to 8) and two
-/// per-run values are written as fixed placeholders; every other byte is kept as answered:
+/// per-run values are written as fixed placeholders; every other byte is kept as answered, save HTTP/2 header blocks:
 /// - an `open` answer's INSTANCE record body is the boxed instance's heap address (a per-run handle): zero;
-/// - the value of every `date` header in the session's connection bytes (its WIRE_PART tails) is the wall clock of
-///   the second it ran in (hyper's own `date`, on its connections and its own error answers): [`DATE_MASK`]. Only
-///   that field value changes; when the record's length (or, for HTTP/2, the HEADERS frame's) changes with it, the
-///   length is restated and the record padded again.
+/// - the value of a `date` header the plugin or hyper made, in the session's connection bytes (its WIRE_PART tails),
+///   is the wall clock of the second it ran in: [`DATE_MASK`] ([`date_value`]; a date the steps supplied is kept);
+/// - an HTTP/2 HEADERS frame's header block is recorded in canonical form ([`Conn::canonical`]): its header list,
+///   free of the encoder's dynamic-table state, which a date crossing a second changes.
+///
+/// When a record's length (or a HEADERS frame's) changes, it is restated and the record padded again.
 fn recorded(label: &str, answer: &[u8], conn: &mut Conn) -> Vec<u8> {
     let open = label == "open" || label.starts_with("open.");
     let mut out = Vec::with_capacity(answer.len());
@@ -172,26 +174,41 @@ fn push_record(out: &mut Vec<u8>, head: &[u8], body: &[u8]) {
 /// A WIRE_PART body's fixed head (stream u64, class u32, reserved u32); the connection bytes follow it.
 const WIRE_PART_HEAD: usize = 16;
 
-/// Every recorded `date` header value: a fixed placeholder as long as an IMF-fixdate (29 octets).
+/// Every recorded `date` header value the plugin or hyper made: a fixed placeholder as long as an IMF-fixdate (29
+/// octets).
 const DATE_MASK: &[u8] = b"Thu, 01 Jan 1970 00:00:00 GMT";
+
+/// The `date` a transcript's own steps state on a head they hand the plugin. A head that carries it passes it
+/// through, so it is recorded as answered (never masked): the transcript shows a stated date goes out unchanged.
+pub const SUPPLIED_DATE: &[u8] = b"Sun, 06 Nov 1994 08:49:37 GMT";
+
+/// A `date` field's value as recorded: [`SUPPLIED_DATE`] as answered, any other (the wall clock of the second the
+/// run made it in) as [`DATE_MASK`].
+fn date_value(value: &[u8]) -> &[u8] {
+    if value == SUPPLIED_DATE {
+        value
+    } else {
+        DATE_MASK
+    }
+}
 
 /// The HTTP/2 client connection preface.
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 /// What the recorder has read of the current session's connection bytes (its WIRE_PART tails, in order), to find
-/// every `date` header in them.
+/// every answer head in them.
 struct Conn {
     /// Unknown before the first part: HTTP/1 (heads in text) or HTTP/2 (frames, heads in HPACK).
     h2: Option<bool>,
-    /// The bytes could not be followed (sealed bytes, or an HTTP/2 header block not whole in one part): no mask
-    /// from here, so a `date` that follows stays as answered and the transcript shows it.
+    /// The bytes could not be followed (sealed bytes, or an HTTP/2 header block not whole in one part): nothing is
+    /// rewritten from here, so a `date` that follows stays as answered and the transcript shows it.
     lost: bool,
     /// HTTP/2: the bytes of the current frame (or of the preface) still to pass, which run on into later parts.
     skip: usize,
     /// HTTP/2: the start of a frame header split across parts.
     partial: Vec<u8>,
-    /// HTTP/2: the HPACK dynamic table of these bytes (newest first): each entry's name and size.
-    table: VecDeque<(Vec<u8>, usize)>,
+    /// HTTP/2: the HPACK dynamic table of these bytes as the encoder keeps it (newest first): name and value.
+    table: VecDeque<(Vec<u8>, Vec<u8>)>,
     /// HTTP/2: the dynamic table's size and its maximum.
     size: usize,
     max: usize,
@@ -216,7 +233,7 @@ impl Conn {
         self
     }
 
-    /// One WIRE_PART tail: the same bytes with every `date` value masked, or `None` when none was.
+    /// One WIRE_PART tail as recorded, or `None` when it is recorded as answered.
     fn part(&mut self, tail: &[u8]) -> Option<Vec<u8>> {
         if self.lost {
             return None;
@@ -234,25 +251,25 @@ impl Conn {
             }
         };
         let mut bytes = tail.to_vec();
-        let masked = if h2 {
+        let changed = if h2 {
             self.frames(&mut bytes)
         } else {
             heads(&mut bytes)
         };
-        masked.then_some(bytes)
+        changed.then_some(bytes)
     }
 
-    /// HTTP/2: walks the frames (length u24, type, flags, stream u32, payload); in each HEADERS frame the header
-    /// block is decoded and every `date` field's value masked. True when one was.
+    /// HTTP/2: walks the frames (length u24, type, flags, stream u32, payload) and records each HEADERS frame's
+    /// header block in its canonical form ([`Conn::canonical`]), the frame's length restated. True when one was.
     fn frames(&mut self, bytes: &mut Vec<u8>) -> bool {
         const HEADERS: u8 = 0x1;
         const CONTINUATION: u8 = 0x9;
-        let mut masked = false;
+        let mut changed = false;
         let mut at = 0;
         loop {
             let left = bytes.len() - at;
             if left == 0 {
-                return masked;
+                return changed;
             }
             if self.skip > 0 {
                 let n = self.skip.min(left);
@@ -270,7 +287,7 @@ impl Conn {
                     self.partial.clear();
                     if head[3] == HEADERS || head[3] == CONTINUATION {
                         self.lost = true;
-                        return masked;
+                        return changed;
                     }
                     self.skip = frame_len(&head);
                 }
@@ -280,7 +297,7 @@ impl Conn {
                 .get(at..at + 9)
                 .and_then(|h| <[u8; 9]>::try_from(h).ok())
             else {
-                return masked;
+                return changed;
             };
             let len = frame_len(&head);
             let end = at + 9 + len;
@@ -289,38 +306,33 @@ impl Conn {
                 at += 9;
                 continue;
             }
-            let block = match bytes.get(at + 9..end) {
+            let payload = match bytes.get(at + 9..end) {
                 Some(payload) if head[3] == HEADERS => self.block(head[4], payload),
                 _ => None,
             };
-            let Some(block) = block else {
+            let Some(payload) = payload else {
                 // A header block not whole in this one frame of this one part.
                 self.lost = true;
-                return masked;
+                return changed;
             };
-            if let Some(payload) = block {
-                let new_len = u32::try_from(payload.len())
-                    .unwrap_or(u32::MAX)
-                    .to_be_bytes();
-                let frame: Vec<u8> = new_len[1..]
-                    .iter()
-                    .chain(&head[3..])
-                    .chain(&payload)
-                    .copied()
-                    .collect();
-                at += frame.len();
-                bytes.splice(at - frame.len()..end, frame);
-                masked = true;
-            } else {
-                at = end;
-            }
+            let new_len = u32::try_from(payload.len())
+                .unwrap_or(u32::MAX)
+                .to_be_bytes();
+            let frame: Vec<u8> = new_len[1..]
+                .iter()
+                .chain(&head[3..])
+                .chain(&payload)
+                .copied()
+                .collect();
+            at += frame.len();
+            bytes.splice(at - frame.len()..end, frame);
+            changed = true;
         }
     }
 
-    /// A HEADERS frame's payload (`flags`: PADDED adds a pad length and padding, PRIORITY five bytes): `None` when
-    /// its header block continues in a CONTINUATION frame or cannot be read, else the payload with every `date`
-    /// value masked (`Some(None)`: none was).
-    fn block(&mut self, flags: u8, payload: &[u8]) -> Option<Option<Vec<u8>>> {
+    /// A HEADERS frame's payload (`flags`: PADDED adds a pad length and padding, PRIORITY five bytes) with its header
+    /// block in canonical form; `None` when the block continues in a CONTINUATION frame or cannot be read.
+    fn block(&mut self, flags: u8, payload: &[u8]) -> Option<Vec<u8>> {
         const END_HEADERS: u8 = 0x4;
         const PADDED: u8 = 0x8;
         const PRIORITY: u8 = 0x20;
@@ -336,31 +348,28 @@ impl Conn {
             from += 5;
         }
         let to = payload.len().checked_sub(pad)?;
-        let block = payload.get(from..to)?;
-        let Some(masked) = self.hpack(block)? else {
-            return Some(None);
-        };
-        Some(Some(
-            [payload.get(..from)?, &masked, payload.get(to..)?].concat(),
-        ))
+        let canonical = self.canonical(payload.get(from..to)?)?;
+        Some([payload.get(..from)?, &canonical, payload.get(to..)?].concat())
     }
 
-    /// An HPACK header block (RFC 7541 §6), followed through the dynamic table: the block with every `date` field's
-    /// value restated as a plain literal [`DATE_MASK`] (the field's representation and name kept), or `Some(None)`
-    /// when it holds none; `None` when it cannot be read.
-    fn hpack(&mut self, block: &[u8]) -> Option<Option<Vec<u8>>> {
-        let mut out = Vec::with_capacity(block.len());
-        let mut masked = false;
+    /// An HPACK header block (RFC 7541 §6) in canonical form: decoded through the static and dynamic tables (the
+    /// dynamic one kept as the encoder keeps it), then every field, in order, re-encoded as a literal without
+    /// indexing with a literal name and plain (not Huffman) strings, and no table size update. Why: h2's encoder
+    /// indexes `date` in its dynamic table, so when a run crosses a second between two answers on one connection
+    /// it adds a second entry and every later index moves; the canonical form holds the header list only, the
+    /// same on every run. The `date` value is then recorded by [`date_value`]. `None` when it cannot be read.
+    fn canonical(&mut self, block: &[u8]) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(block.len() * 2);
         let mut at = 0;
         while let Some(&first) = block.get(at) {
-            let start = at;
-            if first & 0x80 != 0 {
-                // An indexed field: no literal value.
-                int(block, &mut at, 7)?;
+            let (name, value) = if first & 0x80 != 0 {
+                // An indexed field.
+                self.entry(int(block, &mut at, 7)?)?
             } else if first & 0xe0 == 0x20 {
                 // A dynamic table size update.
                 self.max = int(block, &mut at, 5)?;
                 self.evict();
+                continue;
             } else {
                 // A literal field: with incremental indexing (01), without indexing (0000) or never indexed (0001).
                 let indexing = first & 0xc0 == 0x40;
@@ -368,51 +377,49 @@ impl Conn {
                 let name = if index == 0 {
                     string(block, &mut at)?
                 } else {
-                    self.name(index)?
+                    self.entry(index)?.0
                 };
-                let value_at = at;
-                let mut value_len = string(block, &mut at)?.len();
-                if name == b"date" {
-                    out.extend_from_slice(block.get(start..value_at)?);
-                    out.push(u8::try_from(DATE_MASK.len()).ok()?);
-                    out.extend_from_slice(DATE_MASK);
-                    value_len = DATE_MASK.len();
-                    masked = true;
-                } else {
-                    out.extend_from_slice(block.get(start..at)?);
-                }
+                let value = string(block, &mut at)?;
                 if indexing {
-                    self.insert(name, value_len);
+                    self.insert(name.clone(), value.clone());
                 }
-                continue;
+                (name, value)
+            };
+            out.push(0);
+            literal(&mut out, &name);
+            if name == b"date" {
+                literal(&mut out, date_value(&value));
+            } else {
+                literal(&mut out, &value);
             }
-            out.extend_from_slice(block.get(start..at)?);
         }
-        Some(masked.then_some(out))
+        Some(out)
     }
 
-    /// The name of table entry `index` (1 to 61 the static table, then the dynamic table, newest first).
-    fn name(&self, index: usize) -> Option<Vec<u8>> {
-        match index.checked_sub(STATIC_NAMES.len() + 1) {
-            None => Some(STATIC_NAMES.get(index.checked_sub(1)?)?.as_bytes().to_vec()),
-            Some(dynamic) => Some(self.table.get(dynamic)?.0.clone()),
+    /// Table entry `index` (1 to 61 the static table, then the dynamic table, newest first): name and value.
+    fn entry(&self, index: usize) -> Option<(Vec<u8>, Vec<u8>)> {
+        match index.checked_sub(STATIC_TABLE.len() + 1) {
+            None => {
+                let (name, value) = STATIC_TABLE.get(index.checked_sub(1)?)?;
+                Some((name.as_bytes().to_vec(), value.as_bytes().to_vec()))
+            }
+            Some(dynamic) => self.table.get(dynamic).cloned(),
         }
     }
 
     /// A field added to the dynamic table (its size: name, value and 32 octets), the oldest evicted to fit.
-    fn insert(&mut self, name: Vec<u8>, value_len: usize) {
-        let size = name.len() + value_len + 32;
-        self.table.push_front((name, size));
-        self.size += size;
+    fn insert(&mut self, name: Vec<u8>, value: Vec<u8>) {
+        self.size += name.len() + value.len() + 32;
+        self.table.push_front((name, value));
         self.evict();
     }
 
     fn evict(&mut self) {
         while self.size > self.max {
-            let Some((_, size)) = self.table.pop_back() else {
+            let Some((name, value)) = self.table.pop_back() else {
                 break;
             };
-            self.size -= size;
+            self.size -= name.len() + value.len() + 32;
         }
     }
 }
@@ -422,8 +429,26 @@ fn frame_len(head: &[u8; 9]) -> usize {
     usize::try_from(u32::from_be_bytes([0, head[0], head[1], head[2]])).unwrap_or(usize::MAX)
 }
 
+/// A plain HPACK string literal (H = 0): its length (7-bit prefix integer, RFC 7541 §5.1) and its octets.
+fn literal(out: &mut Vec<u8>, octets: &[u8]) {
+    let mut len = octets.len();
+    if len < 0x7f {
+        out.push(u8::try_from(len).unwrap_or(0));
+    } else {
+        out.push(0x7f);
+        len -= 0x7f;
+        while len >= 0x80 {
+            out.push(u8::try_from(len % 0x80).unwrap_or(0) | 0x80);
+            len /= 0x80;
+        }
+        out.push(u8::try_from(len).unwrap_or(0));
+    }
+    out.extend_from_slice(octets);
+}
+
 /// HTTP/1: every answer head the part starts with (a status line `HTTP/1.x`, field lines, the empty line; an interim
-/// head may be followed by the final one): its `date` field's value is masked. True when one was.
+/// head may be followed by the final one): its `date` field's value is recorded by [`date_value`]. True when one
+/// was masked.
 fn heads(bytes: &mut Vec<u8>) -> bool {
     let mut masked = false;
     let mut at = 0;
@@ -453,7 +478,8 @@ fn heads(bytes: &mut Vec<u8>) -> bool {
                         .take_while(|b| **b == b' ' || **b == b'\t')
                         .count();
                     line + colon + 1 + blank
-                });
+                })
+                .filter(|from| bytes.get(*from..eol) != Some(SUPPLIED_DATE));
             line = match value {
                 Some(from) => {
                     bytes.splice(from..eol, DATE_MASK.iter().copied());
@@ -529,69 +555,69 @@ fn unhuffman(raw: &[u8]) -> Option<Vec<u8>> {
     (bits <= 7 && code == (1 << bits) - 1).then_some(out)
 }
 
-/// The HPACK static table's names (RFC 7541 Appendix A), entries 1 to 61.
-const STATIC_NAMES: [&str; 61] = [
-    ":authority",
-    ":method",
-    ":method",
-    ":path",
-    ":path",
-    ":scheme",
-    ":scheme",
-    ":status",
-    ":status",
-    ":status",
-    ":status",
-    ":status",
-    ":status",
-    ":status",
-    "accept-charset",
-    "accept-encoding",
-    "accept-language",
-    "accept-ranges",
-    "accept",
-    "access-control-allow-origin",
-    "age",
-    "allow",
-    "authorization",
-    "cache-control",
-    "content-disposition",
-    "content-encoding",
-    "content-language",
-    "content-length",
-    "content-location",
-    "content-range",
-    "content-type",
-    "cookie",
-    "date",
-    "etag",
-    "expect",
-    "expires",
-    "from",
-    "host",
-    "if-match",
-    "if-modified-since",
-    "if-none-match",
-    "if-range",
-    "if-unmodified-since",
-    "last-modified",
-    "link",
-    "location",
-    "max-forwards",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "range",
-    "referer",
-    "refresh",
-    "retry-after",
-    "server",
-    "set-cookie",
-    "strict-transport-security",
-    "transfer-encoding",
-    "user-agent",
-    "vary",
-    "via",
-    "www-authenticate",
+/// The HPACK static table (RFC 7541 Appendix A), entries 1 to 61: name and value.
+const STATIC_TABLE: [(&str, &str); 61] = [
+    (":authority", ""),
+    (":method", "GET"),
+    (":method", "POST"),
+    (":path", "/"),
+    (":path", "/index.html"),
+    (":scheme", "http"),
+    (":scheme", "https"),
+    (":status", "200"),
+    (":status", "204"),
+    (":status", "206"),
+    (":status", "304"),
+    (":status", "400"),
+    (":status", "404"),
+    (":status", "500"),
+    ("accept-charset", ""),
+    ("accept-encoding", "gzip, deflate"),
+    ("accept-language", ""),
+    ("accept-ranges", ""),
+    ("accept", ""),
+    ("access-control-allow-origin", ""),
+    ("age", ""),
+    ("allow", ""),
+    ("authorization", ""),
+    ("cache-control", ""),
+    ("content-disposition", ""),
+    ("content-encoding", ""),
+    ("content-language", ""),
+    ("content-length", ""),
+    ("content-location", ""),
+    ("content-range", ""),
+    ("content-type", ""),
+    ("cookie", ""),
+    ("date", ""),
+    ("etag", ""),
+    ("expect", ""),
+    ("expires", ""),
+    ("from", ""),
+    ("host", ""),
+    ("if-match", ""),
+    ("if-modified-since", ""),
+    ("if-none-match", ""),
+    ("if-range", ""),
+    ("if-unmodified-since", ""),
+    ("last-modified", ""),
+    ("link", ""),
+    ("location", ""),
+    ("max-forwards", ""),
+    ("proxy-authenticate", ""),
+    ("proxy-authorization", ""),
+    ("range", ""),
+    ("referer", ""),
+    ("refresh", ""),
+    ("retry-after", ""),
+    ("server", ""),
+    ("set-cookie", ""),
+    ("strict-transport-security", ""),
+    ("transfer-encoding", ""),
+    ("user-agent", ""),
+    ("vary", ""),
+    ("via", ""),
+    ("www-authenticate", ""),
 ];
 
 /// The HPACK Huffman code (RFC 7541 Appendix B) of octets 0 to 255: (bit length, code).
