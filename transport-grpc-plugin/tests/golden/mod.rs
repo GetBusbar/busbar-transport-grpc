@@ -6,8 +6,6 @@
 //! clock, and records every answer byte for byte, one line per crossing: `<label> <status> <hex>`. Equal
 //! transcripts are identical wire bytes.
 
-#![allow(dead_code)]
-
 use std::fmt::Write as _;
 
 use busbar_plugin_sdk::ffi::header::OPEN_DRY_RUN;
@@ -94,8 +92,6 @@ impl HostCrypto for NoCrypto {
     }
 }
 
-static HOST: Host = host::<NoCrypto>();
-
 /// The answer block every crossing writes into (16 MiB, the reply cap).
 const MAX_OUT: usize = 16 << 20;
 
@@ -143,15 +139,6 @@ pub enum Step<'a> {
         parts: &'a [&'a [u8]],
     },
     Timer,
-    Datagram {
-        path: u32,
-        flags: u32,
-        bytes: &'a [u8],
-    },
-    Event {
-        ev: u32,
-        arg: &'a [u8],
-    },
     /// Drop the session (core's cancel), recorded as its own line.
     Drop,
 }
@@ -225,18 +212,6 @@ pub fn transport(plugin: &'static LinkedPlugin, settings: &[u8], steps: &[Step<'
             }),
             Step::Timer => cross(&mut log, &format!("{n}.timer"), |lease| {
                 tp::pack::timer(NOW, |c| on(&mut session, tp::slot::timer, lease, c))
-            }),
-            Step::Datagram { path, flags, bytes } => {
-                cross(&mut log, &format!("{n}.datagram"), |lease| {
-                    tp::pack::datagram(NOW, *path, *flags, Bytes::new(bytes), |c| {
-                        on(&mut session, tp::slot::datagram, lease, c)
-                    })
-                })
-            }
-            Step::Event { ev, arg } => cross(&mut log, &format!("{n}.event"), |lease| {
-                tp::pack::event(NOW, *ev, Bytes::new(arg), |c| {
-                    on(&mut session, tp::slot::event, lease, c)
-                })
             }),
             Step::Drop => {
                 session = None;

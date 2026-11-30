@@ -132,14 +132,18 @@ fn conn<'a>(role: u32, alpn: &'a str, leftover: &'a [u8]) -> ConnInfo<'a> {
     }
 }
 
-fn emit<'a>(stream: u64, pieces: u32, arg: u32, parts: &'a [&'a [u8]]) -> Step<'a> {
-    Step::Emit {
-        stream,
-        pieces,
-        arg,
-        credit: 0,
-        parts,
-    }
+/// One emit with no credit. A macro, not a fn: it expands to the `Step::Emit` literal in place, so the parts array
+/// it is handed lives as long as the step list holding it (a fn argument's temporary would not).
+macro_rules! emit {
+    ($stream:expr, $pieces:expr, $arg:expr, $parts:expr $(,)?) => {
+        Step::Emit {
+            stream: $stream,
+            pieces: $pieces,
+            arg: $arg,
+            credit: 0,
+            parts: $parts,
+        }
+    };
 }
 
 #[test]
@@ -207,38 +211,38 @@ fn the_wire_is_the_recorded_golden() {
         Step::Ingest(&rest),
         Step::Ingest(&calls),
         // Call 1: a whole answer in one set.
-        emit(
+        emit!(
             1,
             tp::E_HEAD | tp::E_BODY | tp::E_TRAILERS | tp::E_END,
             0,
             &[&reply_head, &reply, &ok, &[]],
         ),
         // Call 2: head, body, then trailers and end, each its own emit.
-        emit(2, tp::E_HEAD, 0, &[&reply_head]),
-        emit(2, tp::E_BODY, 0, &[&reply]),
-        emit(2, tp::E_BODY, 0, &[&reply]),
-        emit(2, tp::E_TRAILERS | tp::E_END, 0, &[&failed, &[]]),
+        emit!(2, tp::E_HEAD, 0, &[&reply_head]),
+        emit!(2, tp::E_BODY, 0, &[&reply]),
+        emit!(2, tp::E_BODY, 0, &[&reply]),
+        emit!(2, tp::E_TRAILERS | tp::E_END, 0, &[&failed, &[]]),
         // Call 3 is refused, call 4 reset, call 5 is an empty answer, call 6 was refused by the framer.
-        emit(3, tp::E_REFUSE, 503, &[b"busy"]),
-        emit(4, tp::E_RESET, tp::RESET_STALLED, &[]),
-        emit(5, tp::E_HEAD, tp::SH_END_STREAM, &[&reply_head]),
+        emit!(3, tp::E_REFUSE, 503, &[b"busy"]),
+        emit!(4, tp::E_RESET, tp::RESET_STALLED, &[]),
+        emit!(5, tp::E_HEAD, tp::SH_END_STREAM, &[&reply_head]),
         // Refused pieces.
-        emit(99, tp::E_BODY, 0, &[&reply]),
-        emit(0, tp::E_BODY, 0, &[&reply]),
-        emit(1, tp::E_HEAD | tp::E_RESET, 0, &[&reply_head, &[]]),
-        emit(6, tp::E_BODY, 1, &[&reply]),
-        emit(6, tp::E_REFUSE, 200, &[b"no"]),
-        emit(6, tp::E_FLUSH, 0, &[]),
-        emit(6, tp::E_BODY, 0, &[half]),
-        emit(6, tp::E_END, 0, &[&[]]),
+        emit!(99, tp::E_BODY, 0, &[&reply]),
+        emit!(0, tp::E_BODY, 0, &[&reply]),
+        emit!(1, tp::E_HEAD | tp::E_RESET, 0, &[&reply_head, &[]]),
+        emit!(6, tp::E_BODY, 1, &[&reply]),
+        emit!(6, tp::E_REFUSE, 200, &[b"no"]),
+        emit!(6, tp::E_FLUSH, 0, &[]),
+        emit!(6, tp::E_BODY, 0, &[half]),
+        emit!(6, tp::E_END, 0, &[&[]]),
         Step::Timer,
         Step::Ingest(&ping),
-        emit(0, tp::E_CLOSE, tp::CR_DRAIN, &[]),
+        emit!(0, tp::E_CLOSE, tp::CR_DRAIN, &[]),
         Step::Ingest(b""),
         Step::Drop,
         // A connection torn down as revoked, with a call open.
         Step::Begin(conn(tp::ROLE_SERVER, "h2", &first)),
-        emit(0, tp::E_CLOSE, tp::CR_REVOKED, &[]),
+        emit!(0, tp::E_CLOSE, tp::CR_REVOKED, &[]),
         Step::Ingest(b""),
         // Cleartext: HTTP/2 by prior knowledge; then garbage that is no HTTP/2.
         Step::Begin(conn(tp::ROLE_SERVER, "", &first)),
@@ -248,30 +252,30 @@ fn the_wire_is_the_recorded_golden() {
         Step::Begin(conn(tp::ROLE_DATAGRAM, "h2", b"")),
         // A dialled connection.
         Step::Begin(conn(tp::ROLE_CLIENT, "h2", b"")),
-        emit(0, tp::E_HEAD, 0, &[&dial]),
-        emit(1, tp::E_BODY, 0, &[&reply]),
-        emit(1, tp::E_END, 0, &[&[]]),
+        emit!(0, tp::E_HEAD, 0, &[&dial]),
+        emit!(1, tp::E_BODY, 0, &[&reply]),
+        emit!(1, tp::E_END, 0, &[&[]]),
         Step::Ingest(&far),
-        emit(
+        emit!(
             0,
             tp::E_HEAD | tp::E_BODY | tp::E_END,
             0,
             &[&dial_budget, &reply, &[]],
         ),
         Step::Ingest(&trailers_only),
-        emit(0, tp::E_HEAD, 0, &[&dial_nopath]),
-        emit(0, tp::E_HEAD, 0, &[&dial_budget]),
-        emit(4, tp::E_BODY, 0, &[half]),
-        emit(4, tp::E_END, 0, &[&[]]),
-        emit(5, tp::E_HEAD, 0, &[&dial]),
-        emit(5, tp::E_RESET, 0, &[]),
+        emit!(0, tp::E_HEAD, 0, &[&dial_nopath]),
+        emit!(0, tp::E_HEAD, 0, &[&dial_budget]),
+        emit!(4, tp::E_BODY, 0, &[half]),
+        emit!(4, tp::E_END, 0, &[&[]]),
+        emit!(5, tp::E_HEAD, 0, &[&dial]),
+        emit!(5, tp::E_RESET, 0, &[]),
         Step::Timer,
         Step::Ingest(&ping),
-        emit(0, tp::E_CLOSE, tp::CR_NORMAL, &[]),
+        emit!(0, tp::E_CLOSE, tp::CR_NORMAL, &[]),
         Step::Ingest(b""),
         // A dialled connection the far end never answers: the connection ends under an open call.
         Step::Begin(conn(tp::ROLE_CLIENT, "", b"")),
-        emit(0, tp::E_HEAD, 0, &[&dial]),
+        emit!(0, tp::E_HEAD, 0, &[&dial]),
         Step::Ingest(b""),
     ];
     let mut wire = transport(plugin, b"{}", &steps);
@@ -282,7 +286,7 @@ fn the_wire_is_the_recorded_golden() {
         small,
         &[
             Step::Begin(conn(tp::ROLE_SERVER, "h2", &first)),
-            emit(1, tp::E_BODY, 0, &[&reply]),
+            emit!(1, tp::E_BODY, 0, &[&reply]),
             Step::Timer,
         ],
     );
