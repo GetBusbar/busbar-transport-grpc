@@ -29,9 +29,8 @@ golden = ["busbar-plugin-sdk/host"]
 
 [dependencies]
 # Feature `memio`: the SDK's hyper helper (the in-plugin executor and byte pipes, the label sink, the output
-# state of a session); feature `date`: its IMF-fixdate of the host's clock (a reply's `date`). The plugin's busbar
-# closure stays busbar-plugin-sdk and nothing else.
-busbar-plugin-sdk = { workspace = true, features = ["memio", "date"] }
+# state of a session); the plugin's busbar closure stays busbar-plugin-sdk and nothing else.
+busbar-plugin-sdk = { workspace = true, features = ["memio"] }
 # HTTP/2 is `hyper`'s (the owner's PLUGIN LIBRARIES ruling: a prebuilt library, driven over the SDK's MemIo, with
 # no `tokio` runtime: the executor, the timer and the byte pipes are MemIo's); gRPC's own layer (the
 # length-prefixed message, grpc-timeout, grpc-status) is this crate's.
