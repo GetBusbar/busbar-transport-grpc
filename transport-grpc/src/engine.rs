@@ -13,7 +13,7 @@
 use std::collections::VecDeque;
 use std::future::{poll_fn, Future};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -373,6 +373,9 @@ impl Inner {
 pub(crate) struct Shared {
     inner: Mutex<Inner>,
     dropped_reply: AtomicBool,
+    /// The host's wall clock (Unix seconds) at the call that runs the tasks: the `date` of an accepted call's
+    /// reply head (hyper's own `date` reads the OS clock, so it is off).
+    wall: AtomicU64,
 }
 
 impl Shared {
@@ -384,6 +387,7 @@ impl Shared {
     fn new() -> Self {
         Self {
             dropped_reply: AtomicBool::new(false),
+            wall: AtomicU64::new(0),
             inner: Mutex::new(Inner {
                 out: Output::translating(),
                 ..Inner::default()
@@ -393,6 +397,11 @@ impl Shared {
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The host's wall clock at the current call (Unix seconds; 0 before the first).
+    pub(crate) fn wall(&self) -> u64 {
+        self.wall.load(Ordering::Relaxed)
     }
 
     /// Ready once core's answers have taken enough of the events held for it.
@@ -701,6 +710,8 @@ impl Session {
         // `adaptive_window(false)` first: `adaptive_window(true)` after the sizes would reset both to
         // 65 535.
         b.timer(timer.clone())
+            // hyper's `date` reads the OS clock: a reply states the host's (`chan::ReplyFut`).
+            .auto_date_header(false)
             .adaptive_window(false)
             .initial_stream_window_size(posture.windows.stream)
             .initial_connection_window_size(posture.windows.conn);
@@ -780,6 +791,12 @@ impl Session {
             waiting_writable: false,
             closed: false,
         }
+    }
+
+    /// The host's wall clock for the call about to run (`HostExt::now_s`, Unix seconds): the `date` of an
+    /// accepted call's reply head. Never the OS clock.
+    pub fn wall(&mut self, second: u64) {
+        self.shared.wall.store(second, Ordering::Relaxed);
     }
 
     /// The session's first answer: the connection preface.

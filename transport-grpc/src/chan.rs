@@ -5,13 +5,14 @@
 //! one stream wait here until `hyper`'s connection takes them, and the stream's backpressure is read
 //! off how many payload bytes are waiting.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
-use http::{HeaderMap, StatusCode};
+use http::{HeaderMap, HeaderValue, StatusCode};
 use http_body::{Body, Frame};
 
 use crate::engine::Shared;
@@ -257,6 +258,28 @@ impl Drop for ChanBody {
     }
 }
 
+thread_local! {
+    /// The `date` value of the second it was made for (one rendering per second, as hyper caches its own).
+    static DATE: RefCell<(u64, HeaderValue)> =
+        const { RefCell::new((u64::MAX, HeaderValue::from_static(""))) };
+}
+
+/// The `date` value of `second`, the host's wall clock in Unix seconds (`HostExt::now_s`, read once at the
+/// entry of the call), as an IMF-fixdate (the SDK's calendar maths). No clock is read here.
+fn date(second: u64) -> HeaderValue {
+    DATE.with(|cached| {
+        let mut cached = cached.borrow_mut();
+        if cached.0 != second {
+            let mut text = String::with_capacity(29);
+            busbar_plugin_sdk::date::push_imf_fixdate(&mut text, second);
+            let value =
+                HeaderValue::from_str(&text).unwrap_or_else(|_| HeaderValue::from_static(""));
+            *cached = (second, value);
+        }
+        cached.1.clone()
+    })
+}
+
 /// The service's answer: ready once core has stated the head.
 pub(crate) struct ReplyFut {
     pub(crate) chan: Chan,
@@ -278,10 +301,18 @@ impl std::future::Future for ReplyFut {
             s.head_waker = Some(cx.waker().clone());
             return Poll::Pending;
         };
+        let wall = s.session.upgrade().map_or(0, |shared| shared.wall());
         drop(s);
         let mut response = http::Response::new(self.chan.body());
         *response.status_mut() = status;
         *response.headers_mut() = fields;
+        // hyper's own `date` is off (it reads the OS clock): a head that states none gets the host's, as the
+        // last line of the map, where hyper put its own.
+        if !response.headers().contains_key(http::header::DATE) {
+            response
+                .headers_mut()
+                .insert(http::header::DATE, date(wall));
+        }
         self.answered = true;
         Poll::Ready(Ok(response))
     }
