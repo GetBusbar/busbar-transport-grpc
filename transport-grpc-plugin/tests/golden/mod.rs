@@ -180,7 +180,7 @@ const DATE_MASK: &[u8] = b"Thu, 01 Jan 1970 00:00:00 GMT";
 
 /// The `date` a transcript's own steps state on a head they hand the plugin. A head that carries it passes it
 /// through, so it is recorded as answered (never masked): the transcript shows a stated date goes out unchanged.
-pub const SUPPLIED_DATE: &[u8] = b"Sun, 06 Nov 1994 08:49:37 GMT";
+const SUPPLIED_DATE: &[u8] = b"Sun, 06 Nov 1994 08:49:37 GMT";
 
 /// A `date` field's value as recorded: [`SUPPLIED_DATE`] as answered, any other (the wall clock of the second the
 /// run made it in) as [`DATE_MASK`].
