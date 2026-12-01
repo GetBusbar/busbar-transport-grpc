@@ -10,6 +10,11 @@ kind = "transport"
 [source]
 dir = "../.."
 
+# The header's former names, as `typed_plugin!(Transport, Grpc, former_names: "grpc")` states them. The runner signs
+# a manifest carrying them; admission refuses an image whose header states other words.
+[image]
+former_names = ["grpc"]
+
 # H2_CALL (the same bytes in each case below): the h2 client preface, an empty SETTINGS frame, then HEADERS on
 # stream 1 (END_HEADERS | END_STREAM) holding `:method POST`, `:scheme http`, `:path /s.S/M`, `:authority test`,
 # `content-type: application/grpc` and `te: trailers`.
