@@ -323,7 +323,7 @@ pub const ACCEPT_ENCODING: &str = "identity";
 /// `OK`.
 pub const OK: u16 = 0;
 /// `CANCELLED`.
-pub const CANCELLED: u16 = 1;
+const CANCELLED: u16 = 1;
 /// `UNKNOWN`.
 pub const UNKNOWN: u16 = 2;
 /// `INVALID_ARGUMENT`.
