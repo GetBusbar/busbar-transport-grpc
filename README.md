@@ -55,8 +55,7 @@ CI builds the release image with the `dropped-in` feature of `busbar-transport-g
 
 ## Tests
 
-The plugin's tests drive it through the SDK's safe test host (`busbar-plugin-test`): the transport and migrate
-suites, plus unit tests of the settings and of the engine against a real HTTP/2 peer (`hyper`'s own client and
+The plugin's plain unit tests cover the settings and the engine; `testing/conformance/cases.toml` (the transport and migrate cases) is run in CI by `busbar-plugin-conformance` against the built image. The engine's unit tests run against a real HTTP/2 peer (`hyper`'s own client and
 server over a `MemIo` each).
 
 ## License
