@@ -3,7 +3,7 @@
 
 //! A transport knows only how to talk to core: its manifests name no other plugin's repository. The only
 //! `busbar-*` source a manifest of this workspace may fetch from git is core itself (`.../busbar.git`, the
-//! SDK `busbar-plugin-abi` and its test host); a helper two plugins share lives in that SDK, never in
+//! SDK `busbar-plugin-sdk`); a helper two plugins share lives in that SDK, never in
 //! one plugin's repository for another to depend on.
 
 use std::fs;
