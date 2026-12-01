@@ -23,10 +23,6 @@ use busbar_plugin_sdk::typed::{Ctx, Fail, Plugin};
 pub use engine::{Answer, H2Windows, Origin, Posture, Role, Session};
 pub use meta::{setting, KEY};
 
-/// The error numbers this plugin's failures carry (`Declare::errors`): none. Its refusals are
-/// settings and protocol refusals that name their cause in their own words.
-pub const ERRORS: &[u16] = &[];
-
 /// The `grpc` transport: the instance's settings, and a [`Session`] per connection.
 pub struct Grpc {
     posture: Posture,
