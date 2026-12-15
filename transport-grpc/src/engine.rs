@@ -21,6 +21,7 @@ use std::time::Duration;
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
 use busbar_plugin_sdk::memio::records::RecordPut;
 use busbar_plugin_sdk::memio::{Ended, MemExec, MemIo, MemLabels, MemTimer, Output, Ran};
+use busbar_plugin_sdk::secure::SecureVec;
 use busbar_plugin_sdk::typed::transport::close::{
     GRACEFUL as CLOSE_GRACEFUL, REVOKED as CR_REVOKED,
 };
@@ -33,7 +34,7 @@ use busbar_plugin_sdk::typed::transport::{
     Field, Head as HeadView, HeadBuf, HeadWrite, Name, Sink as WireSink,
 };
 use busbar_plugin_sdk::typed::Full;
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode};
 use http_body::{Body, Frame};
 use hyper::body::Incoming;
@@ -116,8 +117,8 @@ fn stream_bound(max_message_bytes: usize) -> usize {
 enum Ev {
     /// A request head (accepted) or a response head (dialled): the stream and its nested head records.
     Head { stream: u64, tail: HeadBuf },
-    /// Body bytes of a stream, from the far end.
-    Body { stream: u64, data: Bytes },
+    /// Body bytes of a stream, from the far end (wiped as chunks advance and on drop).
+    Body { stream: u64, data: SecureVec },
     /// The far end's trailers: nested PAIR records.
     Trailers { stream: u64, tail: HeadBuf },
     /// The far end's last byte on a stream.
@@ -993,7 +994,8 @@ impl Session {
                 }
                 call.commit();
                 if !bytes.is_empty() {
-                    call.chan.push(Frame::data(Bytes::copy_from_slice(bytes)));
+                    call.chan
+                        .push(Frame::data(crate::chan::secure_bytes(bytes)));
                 }
                 Ok(())
             }
@@ -1169,7 +1171,8 @@ impl Session {
                     return Ok(());
                 }
                 if !bytes.is_empty() {
-                    call.chan.push(Frame::data(Bytes::copy_from_slice(bytes)));
+                    call.chan
+                        .push(Frame::data(crate::chan::secure_bytes(bytes)));
                 }
                 let ended = match &mut call.left {
                     Some(left) => {
@@ -1615,6 +1618,7 @@ fn fixed_status(fields: &mut HeaderMap) {
 }
 
 const ANSWER_HEAD_TOO_LARGE: &str = "the answer's head is too large";
+const ANSWER_TRAILERS_TOO_LARGE: &str = "the answer's trailers are too large";
 const DEADLINE_TEXT: &str = "deadline exceeded";
 const OVER_BOUND: &str = "the stream's queue is past its bound: the far end is not reading";
 const REVOKED: &str = "the connection's credential was revoked";
@@ -1757,6 +1761,18 @@ fn parse_head(bytes: &[u8]) -> Result<Head<'_>, Fail> {
                         .map_err(|_| bad_head("a field is not a pair"))?,
                 );
             }
+            Name::SealedPair => {
+                return Err(Fail::refused_because(
+                    refused::R_UNSUPPORTED,
+                    "emit: sealed header values are not supported on a gRPC call in this release",
+                ));
+            }
+            Name::SealedQuery => {
+                return Err(Fail::refused_because(
+                    refused::R_UNSUPPORTED,
+                    "emit: sealed query values are not supported on a gRPC call in this release",
+                ));
+            }
             // The method (a gRPC call is a POST, whatever is stated) and fields this transport does not
             // read.
             _ => {}
@@ -1898,11 +1914,11 @@ fn write_event<W: Answer>(out: &mut W, ev: Ev) -> Result<(), (Ev, bool)> {
             let mut wrote = false;
             while !data.is_empty() {
                 let n = data.len().min(CHUNK);
-                if out.body(stream, 0, &data[..n]).is_err() {
+                if out.body(stream, 0, &data.as_slice()[..n]).is_err() {
                     return Err((Ev::Body { stream, data }, wrote));
                 }
                 wrote = true;
-                data.advance(n);
+                data.consume(n);
             }
             Ok(())
         }
@@ -1962,6 +1978,15 @@ fn wire_failure(e: &(dyn std::error::Error + 'static)) -> (u16, String) {
     )
 }
 
+/// Copy inbound `hyper`/`h2` payload bytes into a wiping [`SecureVec`] and best-effort wipe the
+/// source [`Bytes`] allocation when this plugin holds the sole reference. Shared buffers retained
+/// by `h2` remain under `hyper`/`h2` ownership and cannot be wiped here.
+fn take_payload(bytes: Bytes) -> SecureVec {
+    let payload = SecureVec::from(bytes.as_ref());
+    crate::chan::wipe_shared_bytes(bytes);
+    payload
+}
+
 /// Read an accepted call's request body, handing core its bytes as they pass a frame check.
 async fn read_request(shared: Arc<Shared>, id: u64, mut body: Incoming, max: usize) {
     let mut frames = FrameCheck::new(max);
@@ -1970,6 +1995,9 @@ async fn read_request(shared: Arc<Shared>, id: u64, mut body: Incoming, max: usi
         let next = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
         let mut g = shared.lock();
         if !g.servers.contains_key(&id) {
+            if let Some(Ok(frame)) = next {
+                crate::chan::wipe_frame(frame);
+            }
             return;
         }
         match next {
@@ -1978,7 +2006,8 @@ async fn read_request(shared: Arc<Shared>, id: u64, mut body: Incoming, max: usi
                     // Request trailers: a gRPC request has none that mean anything.
                     continue;
                 };
-                if let Err(bad) = frames.push(&data) {
+                let data = take_payload(data);
+                if let Err(bad) = frames.push(data.as_slice()) {
                     g.fail_call(id, bad.status(), &bad.to_string(), H2_INTERNAL);
                     return;
                 }
@@ -2061,8 +2090,12 @@ async fn run_call(
             return;
         };
         let why = msg::words(format_args!("HTTP status {code}"));
-        let trailers =
-            pairs_of(&status_trailers(msg::status_of_http(code), &why)).unwrap_or_default();
+        let Ok(trailers) = pairs_of(&status_trailers(msg::status_of_http(code), &why)) else {
+            shared
+                .lock()
+                .fail_dialled(id, false, msg::INTERNAL, ANSWER_TRAILERS_TOO_LARGE);
+            return;
+        };
         shared.dialled(
             id,
             [
@@ -2122,18 +2155,7 @@ async fn run_call(
             );
             return;
         }
-        let trailers = pairs_of(&status).unwrap_or_default();
-        shared.dialled(
-            id,
-            [
-                Ev::Trailers {
-                    stream: id,
-                    tail: trailers,
-                },
-                Ev::End { stream: id },
-            ],
-        );
-        shared.dialled_done(id);
+        finish_dialled_trailers(&shared, id, true, &status);
         return;
     }
     let mut frames = FrameCheck::new(max);
@@ -2150,7 +2172,8 @@ async fn run_call(
         match next {
             Some(Ok(frame)) => match frame.into_data() {
                 Ok(data) => {
-                    if let Err(bad) = frames.push(&data) {
+                    let data = take_payload(data);
+                    if let Err(bad) = frames.push(data.as_slice()) {
                         shared
                             .lock()
                             .fail_dialled(id, true, bad.status(), &dial_bad_text(&bad));
@@ -2192,12 +2215,7 @@ async fn run_call(
                         }
                     }
                     fixed_status(&mut trailers);
-                    let tail = pairs_of(&trailers).unwrap_or_default();
-                    shared.dialled(
-                        id,
-                        [Ev::Trailers { stream: id, tail }, Ev::End { stream: id }],
-                    );
-                    shared.dialled_done(id);
+                    finish_dialled_trailers(&shared, id, true, &trailers);
                     return;
                 }
             },
@@ -2217,6 +2235,22 @@ async fn run_call(
             }
         }
     }
+}
+
+/// Deliver `trailers` on dialled stream `id` and mark it done, or fail the call with `INTERNAL`
+/// when encoding `trailers` exceeds `HeadBuf` so `grpc-status` is never silently dropped.
+fn finish_dialled_trailers(shared: &Shared, id: u64, head_sent: bool, trailers: &HeaderMap) {
+    let Ok(tail) = pairs_of(trailers) else {
+        shared
+            .lock()
+            .fail_dialled(id, head_sent, msg::INTERNAL, ANSWER_TRAILERS_TOO_LARGE);
+        return;
+    };
+    shared.dialled(
+        id,
+        [Ev::Trailers { stream: id, tail }, Ev::End { stream: id }],
+    );
+    shared.dialled_done(id);
 }
 
 /// A dialled call's deadline passed.
@@ -2254,5 +2288,77 @@ fn dial_bad_text(e: &msg::Bad) -> String {
             crate::meta::setting::BODY_MAX_BYTES
         )),
         other => msg::words(format_args!("{other}")),
+    }
+}
+
+#[cfg(test)]
+mod dialled_trailer_tests {
+    use super::*;
+
+    fn insert_dialled(shared: &Shared, id: u64) {
+        let mut g = shared.lock();
+        g.out.open(id);
+        g.out.told(id);
+        g.clients.insert(
+            id,
+            Cli {
+                chan: Chan::default(),
+                frames: FrameCheck::new(1 << 20),
+                left: None,
+                answered: true,
+            },
+        );
+    }
+
+    fn trailer_pairs(tail: &HeadBuf) -> Vec<(String, Vec<u8>)> {
+        tail.head()
+            .fields()
+            .flatten()
+            .filter(|f| f.name == Name::Pair)
+            .filter_map(|f| f.value.pair().ok())
+            .map(|(k, v)| (k.to_owned(), v.to_vec()))
+            .collect()
+    }
+
+    #[test]
+    fn oversized_dialled_trailers_fail_with_internal_instead_of_dropping_grpc_status() {
+        let shared = Shared::new();
+        insert_dialled(&shared, 1);
+
+        let mut oversized = HeaderMap::new();
+        oversized.insert(
+            HeaderName::from_static(msg::GRPC_STATUS),
+            HeaderValue::from_static("7"),
+        );
+        // Overflow `HeadBuf` (16 MiB `REPLY_CAP`) so `pairs_of` returns `Err(Full)`.
+        let pad = HeaderValue::from_str(&"x".repeat(16_384)).expect("ascii");
+        for i in 0..1_050 {
+            oversized.insert(
+                HeaderName::from_bytes(format!("x-pad-{i}").as_bytes()).expect("header name"),
+                pad.clone(),
+            );
+        }
+        assert!(
+            pairs_of(&oversized).is_err(),
+            "fixture must overflow HeadBuf"
+        );
+
+        finish_dialled_trailers(&shared, 1, true, &oversized);
+
+        let g = shared.lock();
+        assert!(!g.clients.contains_key(&1));
+        assert_eq!(g.events.len(), 2);
+        let Ev::Trailers { stream, tail } = &g.events[0] else {
+            panic!("expected Ev::Trailers");
+        };
+        assert_eq!(*stream, 1);
+        let pairs = trailer_pairs(tail);
+        assert!(
+            pairs
+                .iter()
+                .any(|(k, v)| k == msg::GRPC_STATUS && v == b"13"),
+            "oversized trailers must fail dialled call with INTERNAL (13), got {pairs:?}"
+        );
+        assert!(matches!(g.events[1], Ev::End { stream: 1 }));
     }
 }

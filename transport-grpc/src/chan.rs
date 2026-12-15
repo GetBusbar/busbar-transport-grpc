@@ -10,6 +10,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 
+use busbar_plugin_sdk::secure::SecureVec;
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
 use http_body::{Body, Frame};
@@ -68,16 +69,64 @@ impl State {
     }
 }
 
+impl Drop for State {
+    fn drop(&mut self) {
+        wipe_frames(&mut self.frames);
+    }
+}
+
+/// Wrap plugin-owned outbound payload bytes in a wiping [`SecureVec`] owner (`Bytes::from_owner`)
+/// so zeroization survives handoff through [`ChanBody::poll_frame`] to `hyper`/`h2` (including
+/// clones and slices) and runs on final drop regardless of whether the frame is sent normally,
+/// reset, or abandoned.
+///
+/// Boundary: this covers every outbound payload allocation created by this plugin. Buffers owned
+/// and allocated internally by `hyper`/`h2` (such as wire framing/write buffers and shared inbound
+/// chunks still referenced by `h2`) remain outside plugin custody; inbound buffers can only be
+/// wiped on a best-effort basis when this plugin holds the sole reference ([`wipe_shared_bytes`]).
+pub(crate) fn secure_bytes(bytes: &[u8]) -> Bytes {
+    Bytes::from_owner(SecureVec::from(bytes))
+}
+
+/// Zero `buf` with an optimization barrier so freed payload buffers do not linger in heap memory.
+fn wipe_bytes(buf: &mut [u8]) {
+    buf.fill(0);
+    std::hint::black_box(buf);
+}
+
+/// Best-effort zero of `hyper`/`h2`-owned payload bytes when this handle is the sole owner of its
+/// allocation. Plugin-owned outbound buffers created via [`secure_bytes`] wipe automatically when
+/// their final `Bytes` reference drops (their [`SecureVec`] owner does not convert via
+/// `try_into_mut`).
+pub(crate) fn wipe_shared_bytes(bytes: Bytes) {
+    if let Ok(mut owned) = bytes.try_into_mut() {
+        wipe_bytes(&mut owned);
+    }
+}
+
+/// Zero a single frame's payload bytes when solely owned.
+pub(crate) fn wipe_frame(frame: Frame<Bytes>) {
+    if let Ok(data) = frame.into_data() {
+        wipe_shared_bytes(data);
+    }
+}
+
+/// Drain and wipe every queued data frame.
+fn wipe_frames(frames: &mut VecDeque<Frame<Bytes>>) {
+    for frame in frames.drain(..) {
+        wipe_frame(frame);
+    }
+}
+
 /// The feeding end of a [`ChanBody`] (and, on an accepted call, the slot its answer head waits in).
 #[derive(Clone, Default)]
 pub(crate) struct Chan(Arc<Mutex<State>>);
 
 impl Chan {
     pub(crate) fn accepted(session: &Arc<Shared>) -> Self {
-        Self(Arc::new(Mutex::new(State {
-            session: Arc::downgrade(session),
-            ..State::default()
-        })))
+        let mut state = State::default();
+        state.session = Arc::downgrade(session);
+        Self(Arc::new(Mutex::new(state)))
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -88,6 +137,7 @@ impl Chan {
     pub(crate) fn push(&self, frame: Frame<Bytes>) {
         let mut s = self.state();
         if s.ended || s.gone {
+            wipe_frame(frame);
             return;
         }
         if let Some(data) = frame.data_ref() {
@@ -108,7 +158,7 @@ impl Chan {
     /// Drop every frame queued and not yet taken.
     pub(crate) fn drop_queued(&self) {
         let mut s = self.state();
-        s.frames.clear();
+        wipe_frames(&mut s.frames);
         s.queued = 0;
     }
 
@@ -116,7 +166,7 @@ impl Chan {
     pub(crate) fn reset(&self) {
         let mut s = self.state();
         s.reset = true;
-        s.frames.clear();
+        wipe_frames(&mut s.frames);
         s.queued = 0;
         s.in_hand = 0;
         if let Some(waker) = s.waker.take() {
@@ -190,7 +240,7 @@ impl Chan {
             if let Some(session) = s.session.upgrade() {
                 session.reply_dropped();
             }
-            s.frames.clear();
+            wipe_frames(&mut s.frames);
             s.queued = 0;
         }
     }
@@ -294,5 +344,81 @@ impl Drop for ReplyFut {
         if !self.answered {
             self.chan.let_go();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+
+    struct TrackedOwner {
+        inner: SecureVec,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl AsRef<[u8]> for TrackedOwner {
+        fn as_ref(&self) -> &[u8] {
+            self.inner.as_ref()
+        }
+    }
+
+    impl Drop for TrackedOwner {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn outbound_body_owner_survives_handoff_and_drops_on_last_reference() {
+        let chan = Chan::default();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let owner = TrackedOwner {
+            inner: SecureVec::from(b"secret-grpc-payload".as_slice()),
+            dropped: Arc::clone(&dropped),
+        };
+        chan.push(Frame::data(Bytes::from_owner(owner)));
+        chan.end();
+
+        let mut body = chan.body();
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let Poll::Ready(Some(Ok(frame))) = Pin::new(&mut body).poll_frame(&mut cx) else {
+            panic!("expected queued data frame");
+        };
+        let data = frame.into_data().expect("data frame");
+        let slice = data.slice(0..6);
+        drop(data);
+        drop(body);
+        drop(chan);
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "owner must stay alive while hyper/h2 holds a slice"
+        );
+        assert_eq!(slice.as_ref(), b"secret");
+        drop(slice);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "owner (and its wiping SecureVec) must drop once the final Bytes reference is released"
+        );
+    }
+
+    #[test]
+    fn secure_bytes_preserves_payload_across_chan_handoff() {
+        let chan = Chan::default();
+        let payload = b"outbound-grpc-body";
+        chan.push(Frame::data(secure_bytes(payload)));
+        chan.end();
+
+        let mut body = chan.body();
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let Poll::Ready(Some(Ok(frame))) = Pin::new(&mut body).poll_frame(&mut cx) else {
+            panic!("expected queued data frame");
+        };
+        let data = frame.into_data().expect("data frame");
+        assert_eq!(data.as_ref(), payload);
+        assert_eq!(data.slice(9..13).as_ref(), b"grpc");
     }
 }

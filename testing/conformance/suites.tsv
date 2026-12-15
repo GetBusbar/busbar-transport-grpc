@@ -1,0 +1,7 @@
+# busbar-transport-grpc's third-party conformance: the registry row `grpc-interop` (busbar conformance/registry.toml,
+# repo = GetBusbar/busbar-transport-grpc). The official gRPC-Go interop client and server (v1.75.1, staged and
+# sha256-pinned by the busbar-release `grpc-interop` instrument) run pristine: once directly (control), once against
+# a closed port (negative control), and through this candidate transport on both sides of the engine runner's
+# loopback relay (`busbar-plugin-conformance transport-target`, subject). Raw output stays under
+# $CONFORMANCE_OUT/upstream/.
+grpc-interop	bash testing/conformance/grpc-interop.sh
