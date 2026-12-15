@@ -2430,3 +2430,30 @@ fn taken_refuses_an_input_it_cannot_state() {
     assert_eq!(fail.code(), busbar_plugin_sdk::fail::failed::F_LIMIT);
     assert!(out.as_bytes().is_empty(), "an error owes no TAKEN");
 }
+
+#[test]
+fn sealed_credentials_in_head_fail_closed_with_unsupported() {
+    for (record_tag, name) in [
+        (generic::H_SEALED_PAIR, b"authorization".as_slice()),
+        (generic::H_SEALED_QUERY, b"api_key".as_slice()),
+    ] {
+        let mut session = Session::dial(posture(), origin());
+        let mut out = Reply::new();
+        session.open(&[], 1_000, &mut out).expect("the preface");
+        let head = head_bytes(|w| {
+            w.put_text(generic::H_METHOD, "POST").unwrap();
+            w.put_text(generic::H_PATH, "/svc.Echo/Call").unwrap();
+            w.put_text(generic::H_AUTHORITY, "peer.test:80").unwrap();
+            let mut body = Vec::new();
+            body.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            body.extend_from_slice(&16u32.to_le_bytes());
+            body.extend_from_slice(name);
+            w.put(record_tag, &body).unwrap();
+        });
+        let mut out = Reply::new();
+        let fail = session
+            .emit(0, E_HEAD, 0, &[&head], 1_001, &mut out)
+            .expect_err("sealed credential record must fail closed");
+        assert_eq!(fail.code(), R_UNSUPPORTED);
+    }
+}
