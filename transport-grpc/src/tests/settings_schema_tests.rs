@@ -162,3 +162,24 @@ fn settings_schema_integer_tokens_match_native_parser() {
         }
     }
 }
+
+#[test]
+fn deeply_nested_settings_are_refused() {
+    let deep = format!("{{\"x\":{}{}}}", "[".repeat(129), "]".repeat(129));
+    let refused = read_settings(deep.as_bytes()).unwrap_err();
+    assert_eq!(refused.code(), busbar_plugin_sdk::fail::refused::R_CONFIG);
+    assert!(refused.text().contains("JSON nesting exceeds 128"));
+}
+
+#[test]
+fn malformed_settings_do_not_leak_raw_input() {
+    let sentinel = "secret-token-value-9f3a";
+    let bad = format!(r#"{{"limits.request_body_max_bytes": "{sentinel}" broken}}"#);
+    let refused = read_settings(bad.as_bytes()).unwrap_err();
+    assert_eq!(refused.code(), busbar_plugin_sdk::fail::refused::R_CONFIG);
+    assert!(
+        !refused.text().contains(sentinel),
+        "raw parser error leaked input: {}",
+        refused.text()
+    );
+}
