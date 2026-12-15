@@ -162,3 +162,12 @@ fn settings_schema_integer_tokens_match_native_parser() {
         }
     }
 }
+
+#[test]
+fn deeply_nested_settings_are_refused() {
+    let deep = format!("{{\"x\":{}{}}}", "[".repeat(129), "]".repeat(129));
+    let refused = read_settings(deep.as_bytes()).unwrap_err();
+    assert_eq!(refused.code(), busbar_plugin_sdk::fail::refused::R_CONFIG);
+    assert!(refused.text().contains("JSON nesting exceeds 128"));
+}
+
