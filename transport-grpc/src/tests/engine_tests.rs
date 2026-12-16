@@ -2370,6 +2370,7 @@ fn taken_states_the_input_length_as_one_record() {
     assert_eq!((all[0].0, rec.value, rec._r), (tag::TAKEN, 4321, 0));
 }
 
+#[cfg(target_pointer_width = "64")]
 #[test]
 fn taken_refuses_an_input_it_cannot_state() {
     let mut out = Reply::new();
