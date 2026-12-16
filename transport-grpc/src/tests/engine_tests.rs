@@ -168,9 +168,19 @@ fn trailers_bytes(pairs: &[(&str, &str)]) -> Vec<u8> {
 }
 
 /// Move bytes between `session` and `peer` until neither has more to say. The session's records other
-/// than WRITE and WAKE_AT are pushed on `core`.
-fn settle(session: &mut Session, peer: &mut MemIo, now: u64, core: &mut Vec<Raw>) {
+/// than WRITE and WAKE_AT are pushed on `core`, and each WIRE_END's (stream, how) on `ends`. With
+/// `by_wake`, the session is called only as its host would call it: when the peer wrote bytes, or
+/// when its last answer asked for a call (WAKE_AT) that is due.
+fn settle(
+    session: &mut Session,
+    peer: &mut MemIo,
+    now: u64,
+    core: &mut Vec<Raw>,
+    ends: &mut Vec<(u64, u32)>,
+    by_wake: bool,
+) {
     let mut idle = 0;
+    let mut wake = Some(now);
     for _ in 0..400 {
         peer.run(now, 256);
         let mut from_peer = Reply::new();
@@ -184,10 +194,22 @@ fn settle(session: &mut Session, peer: &mut MemIo, now: u64, core: &mut Vec<Raw>
         }
         let mut out = Reply::new();
         let mut moved = !bytes.is_empty();
-        if bytes.is_empty() {
+        if moved {
+            session.ingest(&bytes, now, &mut out).expect("ingest");
+        } else if !by_wake || wake.is_some_and(|at| at <= now) {
             session.timer(now, &mut out).expect("timer");
         } else {
-            session.ingest(&bytes, now, &mut out).expect("ingest");
+            return;
+        }
+        wake = None;
+        for (tg, body) in recs(out.as_bytes()) {
+            if tg == tag::WIRE_END {
+                // WireEnd: stream (u64), how (u32), arg (u32), little endian.
+                let stream = u64::from_le_bytes(body[..8].try_into().unwrap());
+                let how = u32::from_le_bytes(body[8..12].try_into().unwrap());
+                ends.push((stream, how));
+                moved = true;
+            }
         }
         for (tg, body) in read(&out) {
             if tg == WRITE {
@@ -195,13 +217,21 @@ fn settle(session: &mut Session, peer: &mut MemIo, now: u64, core: &mut Vec<Raw>
                     peer.feed(&body);
                 }
                 moved = true;
-            } else if tg != tag::WAKE_AT {
+            } else if tg == tag::WAKE_AT {
+                let at = Rec {
+                    tag: tg,
+                    body: &body,
+                }
+                .pod::<WakeAt>()
+                .unwrap();
+                wake = Some(at.mono_ns);
+            } else {
                 core.push((tg, body));
                 moved = true;
             }
         }
         idle = if moved { 0 } else { idle + 1 };
-        if idle >= 4 {
+        if !by_wake && idle >= 4 {
             return;
         }
     }
@@ -398,6 +428,8 @@ impl ServerWire {
             &mut self.peer.io,
             self.now,
             &mut self.core,
+            &mut Vec::new(),
+            false,
         );
     }
 
@@ -488,51 +520,6 @@ fn status_told(core: &[Raw], stream: u64) -> Option<String> {
             }
             pair_of(&recs(tail), "grpc-status").map(|v| String::from_utf8(v).unwrap())
         })
-}
-
-/// Like [`settle`], but the session is called only as its host would call it: when the peer wrote
-/// bytes, or when its last answer asked for a call (WAKE_AT) that is due.
-fn settle_by_wake(session: &mut Session, peer: &mut MemIo, now: u64, core: &mut Vec<Raw>) {
-    let mut wake = Some(now);
-    for _ in 0..400 {
-        peer.run(now, 256);
-        let mut from_peer = Reply::new();
-        let _ = peer.flush(&mut from_peer, &mut Output::new());
-        let mut bytes = Vec::new();
-        for (tg, body) in read(&from_peer) {
-            if tg == WRITE {
-                bytes.extend(body);
-            }
-        }
-        let due = wake.is_some_and(|at| at <= now);
-        let mut out = Reply::new();
-        if !bytes.is_empty() {
-            session.ingest(&bytes, now, &mut out).expect("ingest");
-        } else if due {
-            session.timer(now, &mut out).expect("timer");
-        } else {
-            return;
-        }
-        wake = None;
-        for (tg, body) in read(&out) {
-            if tg == WRITE {
-                if !body.is_empty() {
-                    peer.feed(&body);
-                }
-            } else if tg == tag::WAKE_AT {
-                let at = Rec {
-                    tag: tg,
-                    body: &body,
-                }
-                .pod::<WakeAt>()
-                .unwrap();
-                wake = Some(at.mono_ns);
-            } else {
-                core.push((tg, body));
-            }
-        }
-    }
-    panic!("the session and its peer never settled");
 }
 
 const GRPC: &[(&str, &str)] = &[("content-type", "application/grpc"), ("te", "trailers")];
@@ -1286,6 +1273,8 @@ impl ClientWire {
             &mut self.peer.io,
             self.now,
             &mut self.core,
+            &mut Vec::new(),
+            false,
         );
     }
 
@@ -1555,11 +1544,13 @@ fn a_request_held_at_the_inbound_gate_reaches_its_end_when_core_has_taken_the_ev
             .push(Frame::data(Bytes::from(frame(&vec![1u8; 600 * 1024]))));
     }
     call.request.end();
-    settle_by_wake(
+    settle(
         &mut wire.session,
         &mut wire.peer.io,
         wire.now,
         &mut wire.core,
+        &mut Vec::new(),
+        true,
     );
     let head = wire
         .core
@@ -1698,60 +1689,6 @@ fn a_dialled_answer_with_a_message_then_trailers_reaches_core_whole_or_failed() 
 
 // ---- coverage of the round's fixes ----
 
-/// Like [`settle`], but also keeps every WIRE_END the session wrote, as (stream, how).
-fn settle_ends(
-    session: &mut Session,
-    peer: &mut MemIo,
-    now: u64,
-    core: &mut Vec<Raw>,
-    ends: &mut Vec<(u64, u32)>,
-) {
-    let mut idle = 0;
-    for _ in 0..400 {
-        peer.run(now, 256);
-        let mut from_peer = Reply::new();
-        let _ = peer.flush(&mut from_peer, &mut Output::new());
-        let mut bytes = Vec::new();
-        for (tg, body) in read(&from_peer) {
-            if tg == WRITE {
-                bytes.extend(body);
-            }
-        }
-        let mut out = Reply::new();
-        let mut moved = !bytes.is_empty();
-        if bytes.is_empty() {
-            session.timer(now, &mut out).expect("timer");
-        } else {
-            session.ingest(&bytes, now, &mut out).expect("ingest");
-        }
-        for (tg, body) in recs(out.as_bytes()) {
-            if tg == tag::WIRE_END {
-                // WireEnd: stream (u64), how (u32), arg (u32), little endian.
-                let stream = u64::from_le_bytes(body[..8].try_into().unwrap());
-                let how = u32::from_le_bytes(body[8..12].try_into().unwrap());
-                ends.push((stream, how));
-                moved = true;
-            }
-        }
-        for (tg, body) in read(&out) {
-            if tg == WRITE {
-                if !body.is_empty() {
-                    peer.feed(&body);
-                }
-                moved = true;
-            } else if tg != tag::WAKE_AT {
-                core.push((tg, body));
-                moved = true;
-            }
-        }
-        idle = if moved { 0 } else { idle + 1 };
-        if idle >= 4 {
-            return;
-        }
-    }
-    panic!("the session and its peer never settled");
-}
-
 /// The far end's EOF: the session is ingested no bytes, and what it says is kept.
 fn eof(session: &mut Session, peer: &mut MemIo, now: u64, core: &mut Vec<Raw>) {
     let mut out = Reply::new();
@@ -1872,20 +1809,22 @@ fn a_call_the_framer_fails_itself_ends_its_output_failed_then() {
     wire.take();
     let mut ends = Vec::new();
     wire.advance(2_000_000);
-    settle_ends(
+    settle(
         &mut wire.session,
         &mut wire.peer.io,
         wire.now,
         &mut wire.core,
         &mut ends,
+        false,
     );
     wire.peer.read(&call);
-    settle_ends(
+    settle(
         &mut wire.session,
         &mut wire.peer.io,
         wire.now,
         &mut wire.core,
         &mut ends,
+        false,
     );
     assert_eq!(call.header("grpc-status").as_deref(), Some("4"));
     // END_FAILED = 3, labelled with the stream core knows the call by.
