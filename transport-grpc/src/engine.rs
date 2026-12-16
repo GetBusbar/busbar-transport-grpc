@@ -10,7 +10,7 @@
 //! The engine is generic over the typed record sink (`Answer`), so the plugin's `Wire` and a test's `Reply` drive the
 //! same code; it names no host and takes the monotonic time as an argument.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::{poll_fn, Future};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -161,6 +161,8 @@ struct Srv {
     frames: FrameCheck,
     /// The task watching this call's deadline, woken when the call is gone.
     watch: Option<Waker>,
+    /// The task reading the call's request, woken when the call is gone.
+    reader: Option<Waker>,
     /// The trailers core stated, kept until its E_END.
     trailers: Option<HeaderMap>,
     /// The wire stream hyper labels the reply by, where it states one.
@@ -213,7 +215,16 @@ struct Cli {
     left: Option<u64>,
     /// The answer's head was queued for core: a failure from here on states no head of its own.
     answered: bool,
+    /// The task carrying the call, woken when the call is gone.
+    task: Option<Waker>,
+    /// The answer hyper owes once the request is handed to it, kept here between the task's polls:
+    /// retiring the call drops it at once, so hyper's dispatch, even when it runs before the task,
+    /// finds the request cancelled and never sends it.
+    answer: Option<Answering>,
 }
+
+/// The answer to a request handed to hyper.
+type Answering = Pin<Box<dyn Future<Output = hyper::Result<Response<Incoming>>> + Send>>;
 
 #[derive(Default)]
 struct Inner {
@@ -221,7 +232,8 @@ struct Inner {
     /// What `events` holds, as [`Ev::cost`] counts it.
     held: usize,
     /// Tasks parked until core's answers take the events ([`INBOUND_HIGH_WATER`]).
-    gate: Vec<Waker>,
+    /// Keyed by call: a retired call takes its registration with it.
+    gate: BTreeMap<u64, Waker>,
     servers: foldhash::HashMap<u64, Srv>,
     clients: foldhash::HashMap<u64, Cli>,
     /// The last stream id handed out.
@@ -229,7 +241,8 @@ struct Inner {
     /// The dialled connection's request handle, once its handshake is done.
     sender: Option<client::SendRequest<ChanBody>>,
     /// Calls waiting on the handshake.
-    sender_gate: Vec<Waker>,
+    /// Keyed by call: a retired call takes its registration with it.
+    sender_gate: BTreeMap<u64, Waker>,
     /// Core ended the dialled connection: no call starts.
     closing: bool,
     finished: Option<Finish>,
@@ -276,10 +289,25 @@ impl Inner {
     /// The call `id` is retired: nothing more is expected of it.
     fn retire(&mut self, id: u64) {
         if let Some(call) = self.servers.remove(&id) {
-            if let Some(waker) = call.watch {
+            // Its reader, woken below, no longer waits on the high-water gate.
+            self.gate.remove(&id);
+            for waker in [call.watch, call.reader].into_iter().flatten() {
                 waker.wake();
             }
         }
+    }
+
+    /// The dialled call `id` is retired: its task, parked on the far end or the connection, is woken
+    /// to let the call go.
+    fn retire_dialled(&mut self, id: u64) -> Option<Cli> {
+        let mut call = self.clients.remove(&id)?;
+        // Its task, woken below, no longer waits on the handshake or the high-water gate.
+        self.sender_gate.remove(&id);
+        self.gate.remove(&id);
+        if let Some(waker) = call.task.take() {
+            waker.wake();
+        }
+        Some(call)
     }
 
     /// Retire the call once both of its sides are over.
@@ -297,12 +325,13 @@ impl Inner {
     /// the reason, so the far end can tell it from a drain, which lets a call finish. Core is closing the
     /// connection and is told nothing per call.
     fn revoke_calls(&mut self) {
-        for (_, mut call) in self.servers.drain() {
+        for (id, mut call) in self.servers.drain() {
+            self.gate.remove(&id);
             if !call.over {
                 call.chan.drop_queued();
                 call.close(status_trailers(msg::UNAUTHENTICATED, REVOKED), false);
             }
-            if let Some(waker) = call.watch {
+            for waker in [call.watch, call.reader].into_iter().flatten() {
                 waker.wake();
             }
         }
@@ -354,7 +383,7 @@ impl Inner {
         // A call whose request never got a stream on the wire ends failed here; one that did ends with
         // the RST_STREAM hyper writes for it, or with the session.
         self.out.unsent(id);
-        let Some(call) = self.clients.remove(&id) else {
+        let Some(call) = self.retire_dialled(id) else {
             return;
         };
         call.chan.reset();
@@ -396,18 +425,22 @@ impl Shared {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Ready once core's answers have taken enough of the events held for it.
-    fn gate(&self, cx: &mut Context<'_>) -> Poll<()> {
+    /// Ready once core's answers have taken enough of the events held for it; call `id` waits.
+    fn gate(&self, id: u64, cx: &mut Context<'_>) -> Poll<()> {
         let mut g = self.lock();
         if g.held < INBOUND_HIGH_WATER {
             return Poll::Ready(());
         }
-        g.gate.push(cx.waker().clone());
+        g.gate.insert(id, cx.waker().clone());
         Poll::Pending
     }
 
-    /// The dialled connection's handle once its handshake is done.
-    fn sender(&self, cx: &mut Context<'_>) -> Poll<Result<client::SendRequest<ChanBody>, String>> {
+    /// The dialled connection's handle once its handshake is done; call `id` waits.
+    fn sender(
+        &self,
+        id: u64,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<client::SendRequest<ChanBody>, String>> {
         let mut g = self.lock();
         if g.closing {
             return Poll::Ready(Err("the connection is closing".into()));
@@ -419,7 +452,7 @@ impl Shared {
             Some(Finish::Failed(why)) => Poll::Ready(Err(why.clone())),
             Some(Finish::Clean) => Poll::Ready(Err("the connection ended before the call".into())),
             None => {
-                g.sender_gate.push(cx.waker().clone());
+                g.sender_gate.insert(id, cx.waker().clone());
                 Poll::Pending
             }
         }
@@ -436,8 +469,8 @@ impl Shared {
                 ))),
             });
             g.sender = None;
-            let mut wakers = std::mem::take(&mut g.sender_gate);
-            wakers.append(&mut g.gate);
+            let mut wakers: Vec<Waker> = std::mem::take(&mut g.sender_gate).into_values().collect();
+            wakers.extend(std::mem::take(&mut g.gate).into_values());
             wakers
         };
         for waker in wakers {
@@ -464,11 +497,31 @@ impl Shared {
         true
     }
 
+    /// Whether accepted call `id` is live; if so, `waker` is kept as its request reader's.
+    fn keep_reader(&self, id: u64, waker: &Waker) -> bool {
+        let mut g = self.lock();
+        let Some(call) = g.servers.get_mut(&id) else {
+            return false;
+        };
+        keep(&mut call.reader, waker);
+        true
+    }
+
+    /// Whether dialled call `id` is live; if so, `waker` is kept as its task's.
+    fn keep_dialled(&self, id: u64, waker: &Waker) -> bool {
+        let mut g = self.lock();
+        let Some(call) = g.clients.get_mut(&id) else {
+            return false;
+        };
+        keep(&mut call.task, waker);
+        true
+    }
+
     /// Dialled call `id` ended in order: it takes no more of core's bytes.
     fn dialled_done(&self, id: u64) {
         // A request core has not ended goes no further: its stream is reset, so hyper's request pipe
         // is not left waiting on a body nobody will feed.
-        let call = self.lock().clients.remove(&id);
+        let call = self.lock().retire_dialled(id);
         if let Some(call) = call {
             call.chan.cancel_if_open();
         }
@@ -491,19 +544,40 @@ impl Future for Yield {
     }
 }
 
-/// `fut`, unless `sleep` passes first (`None`).
+/// `fut`, unless `sleep` passes first (`None`). The deadline is polled first: work that is ready once
+/// it has passed is not taken.
 async fn within<T>(sleep: &mut Pin<Box<dyn Sleep>>, fut: impl Future<Output = T>) -> Option<T> {
     let mut fut = std::pin::pin!(fut);
     poll_fn(|cx| {
-        if let Poll::Ready(v) = fut.as_mut().poll(cx) {
-            return Poll::Ready(Some(v));
-        }
         if sleep.as_mut().poll(cx).is_ready() {
             return Poll::Ready(None);
         }
-        Poll::Pending
+        fut.as_mut().poll(cx).map(Some)
     })
     .await
+}
+
+/// `fut`, unless its call is retired first (`None`). `live` answers whether the call is still live and
+/// keeps the task's waker where retiring the call wakes it.
+async fn unless_retired<T>(
+    live: impl Fn(&Waker) -> bool,
+    fut: impl Future<Output = T>,
+) -> Option<T> {
+    let mut fut = std::pin::pin!(fut);
+    poll_fn(|cx| {
+        if !live(cx.waker()) {
+            return Poll::Ready(None);
+        }
+        fut.as_mut().poll(cx).map(Some)
+    })
+    .await
+}
+
+/// Keep `waker` in `slot`, unless the one there wakes the same task.
+fn keep(slot: &mut Option<Waker>, waker: &Waker) {
+    if slot.as_ref().is_none_or(|kept| !kept.will_wake(waker)) {
+        *slot = Some(waker.clone());
+    }
 }
 
 /// The label sink hyper writes into: the connection's labels, and which call each wire stream is.
@@ -755,7 +829,7 @@ impl Session {
                     let wakers = {
                         let mut g = handle.lock();
                         g.sender = Some(sender);
-                        std::mem::take(&mut g.sender_gate)
+                        std::mem::take(&mut g.sender_gate).into_values()
                     };
                     for waker in wakers {
                         waker.wake();
@@ -1111,6 +1185,8 @@ impl Session {
                     frames: FrameCheck::new(self.posture.max_message_bytes),
                     left: head.body_len,
                     answered: false,
+                    task: None,
+                    answer: None,
                 },
             );
             id
@@ -1212,7 +1288,8 @@ impl Session {
             }
             E_RESET | E_REFUSE => {
                 call.chan.reset();
-                g.clients.remove(&stream);
+                // The call's task is woken to let the far end's answer go: core hears no more of it.
+                g.retire_dialled(stream);
                 Ok(())
             }
             other => Err(Fail::refused_because(
@@ -1251,7 +1328,11 @@ impl Session {
             }
             Flow::Close => {}
         }
-        if owes {
+        // Tasks the budget left unpolled may yet end their own calls (`reap` waits for them): the
+        // session does not close itself before they ran, and asks to be called again at once. They
+        // are queued in `self.io` already: no yield is spawned for them. Core's E_CLOSE closes as asked.
+        let budget_left = ran == Ran::BudgetLeft && !matches!(flow, Flow::Close);
+        if owes && !budget_left {
             // Answer again at once: a task that yields leaves work queued, which `flush` states as a
             // WAKE_AT of now.
             self.io.spawn(Yield::default());
@@ -1278,7 +1359,7 @@ impl Session {
             // The answer to E_CLOSE is parts, end marks, then CLOSE: no WAKE_AT.
             Flow::Close => self.finish_close(out)?,
             _ => {
-                let again = left.full || !ends_out;
+                let again = left.full || !ends_out || budget_left;
                 let wake = if again {
                     Some(now)
                 } else {
@@ -1396,7 +1477,7 @@ impl Session {
         // to be called again (WAKE_AT now) rather than leave them unpolled.
         let mut woke = false;
         if g.held < INBOUND_HIGH_WATER {
-            for waker in std::mem::take(&mut g.gate) {
+            for waker in std::mem::take(&mut g.gate).into_values() {
                 woke = true;
                 waker.wake();
             }
@@ -1535,6 +1616,7 @@ impl Ctx {
                     req_done: false,
                     frames: FrameCheck::new(self.max),
                     watch: None,
+                    reader: None,
                     trailers: None,
                     wire,
                     sent: None,
@@ -1625,16 +1707,37 @@ const REVOKED: &str = "the connection's credential was revoked";
 const STALLED: &str = "the stream stalled: the far end is not reading";
 const BACKLOGGED: &str = "the server is not keeping up with the calls on this connection";
 const REPLY_TRUNCATED: &str = "the reply ended inside a message";
+const NOT_SENT: &str = "the call ended before it was sent";
 
-/// `text` core wrote for a refusal, cut to what a `grpc-message` should carry.
+/// `text` core wrote for a refusal, cut to what a `grpc-message` should carry: its lossy UTF-8 reading
+/// (each invalid sequence one U+FFFD), cut at the last char boundary within [`msg::MESSAGE_TEXT_MAX`].
+///
+/// Only a bounded prefix is read. Each byte read gives at least one byte of text (an invalid sequence
+/// of one to three bytes gives the three of U+FFFD), so every char the cut keeps, and the first one it
+/// drops, starts within the first `MESSAGE_TEXT_MAX` bytes and is read whole within three bytes more.
 fn core_text(bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(bytes);
-    let mut text = text.into_owned();
-    let mut end = text.len().min(msg::MESSAGE_TEXT_MAX);
-    while !text.is_char_boundary(end) {
-        end -= 1;
+    const MAX: usize = msg::MESSAGE_TEXT_MAX;
+    let bytes = bytes.get(..MAX + 3).unwrap_or(bytes);
+    let mut text = String::with_capacity(bytes.len().min(MAX));
+    for chunk in bytes.utf8_chunks() {
+        let valid = chunk.valid();
+        let room = MAX.saturating_sub(text.len());
+        if valid.len() > room {
+            let mut end = room;
+            while !valid.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.push_str(&valid[..end]);
+            return text;
+        }
+        text.push_str(valid);
+        if !chunk.invalid().is_empty() {
+            if MAX.saturating_sub(text.len()) < char::REPLACEMENT_CHARACTER.len_utf8() {
+                return text;
+            }
+            text.push(char::REPLACEMENT_CHARACTER);
+        }
     }
-    text.truncate(end);
     text
 }
 
@@ -1832,7 +1935,9 @@ fn dialled_request(
         if name.eq_ignore_ascii_case("content-length")
             || (connection_specific(name))
             || (name.eq_ignore_ascii_case("te") && !value.eq_ignore_ascii_case(b"trailers"))
-            || (head.budget_ns.is_some() && name.eq_ignore_ascii_case(msg::GRPC_TIMEOUT))
+            // The wire's deadline line is the framer's alone, from core's budget: one core's head
+            // states is never sent on, budget or none.
+            || name.eq_ignore_ascii_case(msg::GRPC_TIMEOUT)
         {
             continue;
         }
@@ -1991,8 +2096,16 @@ fn take_payload(bytes: Bytes) -> SecureVec {
 async fn read_request(shared: Arc<Shared>, id: u64, mut body: Incoming, max: usize) {
     let mut frames = FrameCheck::new(max);
     loop {
-        poll_fn(|cx| shared.gate(cx)).await;
-        let next = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
+        // A call retired while this waits (core reset or refused it, or it failed) wakes it, and the
+        // request is let go of.
+        let read = unless_retired(|waker| shared.keep_reader(id, waker), async {
+            poll_fn(|cx| shared.gate(id, cx)).await;
+            poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await
+        })
+        .await;
+        let Some(next) = read else {
+            return;
+        };
         let mut g = shared.lock();
         if !g.servers.contains_key(&id) {
             if let Some(Ok(frame)) = next {
@@ -2064,14 +2177,17 @@ async fn run_call(
     mut sleep: Pin<Box<dyn Sleep>>,
     max: usize,
 ) {
-    let sent = within(&mut sleep, send(&shared, id, request)).await;
+    // A call retired while its task waits (core reset it, or it was failed) is let go of at once.
+    let live = |waker: &Waker| shared.keep_dialled(id, waker);
+    let sent = within(&mut sleep, unless_retired(live, send(&shared, id, request))).await;
     let response = match sent {
         None => return give_up(&shared, id, false),
-        Some(Err((code, why))) => {
+        Some(None) => return,
+        Some(Some(Err((code, why)))) => {
             shared.lock().fail_dialled(id, false, code, &why);
             return;
         }
-        Some(Ok(response)) => response,
+        Some(Some(Ok(response))) => response,
     };
     let (mut parts, mut body) = response.into_parts();
     let stated = parts.headers.contains_key(msg::GRPC_STATUS);
@@ -2160,14 +2276,18 @@ async fn run_call(
     }
     let mut frames = FrameCheck::new(max);
     loop {
-        let read = within(&mut sleep, async {
-            poll_fn(|cx| shared.gate(cx)).await;
-            poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await
-        })
+        let read = within(
+            &mut sleep,
+            unless_retired(live, async {
+                poll_fn(|cx| shared.gate(id, cx)).await;
+                poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await
+            }),
+        )
         .await;
         let next = match read {
             None => return give_up(&shared, id, true),
-            Some(next) => next,
+            Some(None) => return,
+            Some(Some(next)) => next,
         };
         match next {
             Some(Ok(frame)) => match frame.into_data() {
@@ -2266,18 +2386,57 @@ async fn send(
     id: u64,
     request: Request<ChanBody>,
 ) -> Result<Response<Incoming>, (u16, String)> {
-    let mut sender = poll_fn(|cx| shared.sender(cx))
+    let mut sender = poll_fn(|cx| shared.sender(id, cx))
         .await
         .map_err(|why| (msg::UNAVAILABLE, why))?;
     poll_fn(|cx| sender.poll_ready(cx))
         .await
         .map_err(|e| (msg::UNAVAILABLE, msg::words(format_args!("{e}"))))?;
-    // Handed to hyper in this order: the label sink is told the wire stream of each call, in order.
-    shared.lock().out.submit(id);
-    sender
-        .send_request(request)
-        .await
-        .map_err(|e| wire_failure(&e))
+    // Handed to hyper in this order: the label sink is told the wire stream of each call, in order. The
+    // call is checked live and handed over under one lock: a call retired while it waited for the
+    // connection is never sent. The answer is kept on the call, so a call retired from here on drops it
+    // at once (see `Cli::answer`).
+    {
+        let mut g = shared.lock();
+        if !g.clients.contains_key(&id) {
+            return Err((msg::UNAVAILABLE, NOT_SENT.into()));
+        }
+        g.out.submit(id);
+        let answer: Answering = Box::pin(sender.send_request(request));
+        if let Some(call) = g.clients.get_mut(&id) {
+            call.answer = Some(answer);
+        }
+    }
+    match poll_fn(|cx| poll_answer(shared, id, cx)).await {
+        Some(answer) => answer.map_err(|e| wire_failure(&e)),
+        // Retired while it waited: the answer went with the call, and core hears no more of it.
+        None => Err((msg::UNAVAILABLE, NOT_SENT.into())),
+    }
+}
+
+/// Poll dialled call `id`'s answer, taken off the call for the poll (unlocked) and put back while it is
+/// still owed; `None` once the call is retired, its answer dropped with it.
+fn poll_answer(
+    shared: &Shared,
+    id: u64,
+    cx: &mut Context<'_>,
+) -> Poll<Option<hyper::Result<Response<Incoming>>>> {
+    let answer = shared
+        .lock()
+        .clients
+        .get_mut(&id)
+        .and_then(|call| call.answer.take());
+    let Some(mut answer) = answer else {
+        return Poll::Ready(None);
+    };
+    let polled = answer.as_mut().poll(cx);
+    if polled.is_pending() {
+        // A call retired during the poll drops its answer here.
+        if let Some(call) = shared.lock().clients.get_mut(&id) {
+            call.answer = Some(answer);
+        }
+    }
+    polled.map(Some)
 }
 
 /// What a dialled answer that is no message stream is called, in this framer's own words.
@@ -2306,6 +2465,8 @@ mod dialled_trailer_tests {
                 frames: FrameCheck::new(1 << 20),
                 left: None,
                 answered: true,
+                task: None,
+                answer: None,
             },
         );
     }

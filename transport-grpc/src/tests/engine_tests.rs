@@ -1102,6 +1102,8 @@ enum Answer {
     Status,
     /// A head with no status, and a body that never ends.
     Open,
+    /// As `Open`, the body's channel kept here: the test feeds the answer, or sees it let go of.
+    Held(Shared<Vec<Chan>>),
     /// A head with no status, this data, then OK trailers.
     Message(Vec<u8>),
     /// A head with no status, this data, then trailers that state no grpc-status.
@@ -1163,6 +1165,12 @@ impl PeerServer {
                         let chan = Chan::default();
                         let response = grpc_response(&chan);
                         lock(&held).push(chan);
+                        Box::pin(std::future::ready(Ok(response)))
+                    }
+                    Answer::Held(slot) => {
+                        let chan = Chan::default();
+                        let response = grpc_response(&chan);
+                        lock(slot).push(chan);
                         Box::pin(std::future::ready(Ok(response)))
                     }
                     Answer::Message(data) => {
@@ -2455,5 +2463,324 @@ fn sealed_credentials_in_head_fail_closed_with_unsupported() {
             .emit(0, E_HEAD, 0, &[&head], 1_001, &mut out)
             .expect_err("sealed credential record must fail closed");
         assert_eq!(fail.code(), R_UNSUPPORTED);
+    }
+}
+
+// ---- retired calls, deadlines, refusal text and the session's own close (#7, #8, #9, #10, #13) ----
+
+/// The bytes `peer` writes when run to a standstill at `now`, kept from the session.
+fn peer_bytes(peer: &mut MemIo, now: u64) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for _ in 0..8 {
+        peer.run(now, 256);
+        let mut out = Reply::new();
+        let _ = peer.flush(&mut out, &mut Output::new());
+        for (tg, body) in read(&out) {
+            if tg == WRITE {
+                bytes.extend(body);
+            }
+        }
+    }
+    bytes
+}
+
+#[test]
+fn a_dialled_deadline_that_passed_is_kept_over_an_answer_ready_with_it() {
+    // #7: the far end's message and OK trailers reach the session in the call that finds the call's
+    // deadline passed. The deadline is kept: none of the late answer reaches core.
+    let held: Shared<Vec<Chan>> = Arc::default();
+    let mut wire = ClientWire::with(posture(), Answer::Held(held.clone()));
+    let stream = wire.open(&dial_head(Some(50_000_000)));
+    wire.send(stream, E_END, b"");
+    wire.settle();
+    assert_eq!(count_of(&wire.core, tag::STREAM_HEAD, stream), 1);
+    let answer = lock(&held).first().cloned().expect("the far end answered");
+    answer.push(Frame::data(Bytes::from(frame(b"late"))));
+    let mut trailers = HeaderMap::new();
+    trailers.insert("grpc-status", "0".parse().unwrap());
+    answer.push(Frame::trailers(trailers));
+    answer.end();
+    let late = peer_bytes(&mut wire.peer.io, wire.now);
+    assert!(!late.is_empty(), "the far end wrote its answer");
+
+    wire.now += 100_000_000;
+    let mut out = Reply::new();
+    wire.session
+        .ingest(&late, wire.now, &mut out)
+        .expect("ingest");
+    for (tg, body) in read(&out) {
+        if tg == WRITE {
+            if !body.is_empty() {
+                wire.peer.io.feed(&body);
+            }
+        } else if tg != tag::WAKE_AT {
+            wire.core.push((tg, body));
+        }
+    }
+    wire.settle();
+    assert_eq!(
+        count_of(&wire.core, tag::STREAM_BODY, stream),
+        0,
+        "a message after the deadline reached core"
+    );
+    assert_eq!(status_told(&wire.core, stream).as_deref(), Some("4"));
+}
+
+#[test]
+fn a_dialled_call_core_resets_lets_the_far_ends_answer_go() {
+    // #8: core resets a dialled call whose answer is open (its head told, its body not ending). The
+    // call's task is woken and lets the answer go, so its stream is reset on the wire, not held to
+    // the call's deadline.
+    let held: Shared<Vec<Chan>> = Arc::default();
+    let mut wire = ClientWire::with(posture(), Answer::Held(held.clone()));
+    let stream = wire.open(&dial_head(None));
+    wire.send(stream, E_END, b"");
+    wire.settle();
+    assert_eq!(count_of(&wire.core, tag::STREAM_HEAD, stream), 1);
+    let answer = lock(&held).first().cloned().expect("the far end answered");
+    assert!(!answer.gone());
+
+    wire.send(stream, E_RESET, b"");
+    wire.settle();
+    assert!(
+        answer.gone(),
+        "the reset call still holds the far end's answer"
+    );
+    for which in [tag::STREAM_BODY, tag::STREAM_TRAILERS, tag::STREAM_END] {
+        assert_eq!(count_of(&wire.core, which, stream), 0, "{which}");
+    }
+}
+
+#[test]
+fn a_retired_accepted_call_lets_its_open_request_go() {
+    // #8: an accepted call core refuses, or whose deadline passes, while its request is still open.
+    // The task reading the request is woken and lets it go, so the stream is released (the far end is
+    // told) and not held until the far end sends again.
+    for timeout in [false, true] {
+        let mut wire = ServerWire::new(posture());
+        let mut headers = GRPC.to_vec();
+        if timeout {
+            headers.push(("grpc-timeout", "10m"));
+        }
+        let call = wire.peer.call("POST", "/svc.Echo/Call", &headers);
+        call.request.push(Frame::data(Bytes::from(frame(b"ping"))));
+        let stream = wire.stream();
+        if timeout {
+            wire.advance(20_000_000);
+        } else {
+            wire.emit(stream, E_REFUSE, 429, b"budget").unwrap();
+        }
+        wire.peer.read(&call);
+        wire.settle();
+        let status = if timeout { "4" } else { "8" };
+        assert_eq!(call.header("grpc-status").as_deref(), Some(status));
+        assert!(
+            call.request.gone(),
+            "the retired call still holds its request (deadline: {timeout})"
+        );
+    }
+}
+
+#[test]
+fn a_dialled_head_with_no_budget_sends_no_grpc_timeout_core_stated() {
+    // #9: `grpc-timeout` on the wire comes from core's budget alone; a head that states one and no
+    // budget sends none.
+    let mut wire = ClientWire::new(true);
+    let mut head = dial_head(None);
+    head.extend(head_bytes(|w| {
+        w.put_pair(generic::PAIR, "grpc-timeout", b"99S").unwrap();
+    }));
+    let stream = wire.open(&head);
+    wire.send(stream, E_END, b"");
+    wire.settle();
+    let seen = lock(&wire.peer.seen).clone();
+    assert_eq!(seen.len(), 1);
+    assert!(
+        seen[0].get("grpc-timeout").is_none(),
+        "sent on: {:?}",
+        seen[0].get("grpc-timeout")
+    );
+    assert_eq!(status_told(&wire.core, stream).as_deref(), Some("0"));
+}
+
+/// A refusal's `grpc-message` text for `bytes`, read the unbounded way: the whole text as lossy UTF-8,
+/// cut at the last char boundary within the limit.
+fn refusal_text(bytes: &[u8]) -> String {
+    let mut text = String::from_utf8_lossy(bytes).into_owned();
+    let mut end = text.len().min(msg::MESSAGE_TEXT_MAX);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text
+}
+
+/// The `grpc-message` the far end reads when core refuses an accepted call with `text`.
+fn refused_with(text: &[u8]) -> Option<String> {
+    let mut wire = ServerWire::new(posture());
+    let call = wire.peer.call("POST", "/svc.Echo/Call", GRPC);
+    call.request.end();
+    let stream = wire.stream();
+    wire.emit(stream, E_REFUSE, 429, text).unwrap();
+    wire.peer.read(&call);
+    wire.settle();
+    assert_eq!(call.header("grpc-status").as_deref(), Some("8"));
+    call.header("grpc-message")
+}
+
+#[test]
+fn a_huge_refusal_text_is_cut_without_reading_all_of_it() {
+    // #10: the text is cut from a bounded prefix. 64 MiB of invalid bytes would be read as 192 MiB of
+    // U+FFFD before the cut; the refusal takes no time that grows with it.
+    // Only core's emit is timed, against the same refusal of the text's first 8 KiB (the same cut):
+    // what the two share (the session's run, hyper's encoding) cancels out, and the margin is far
+    // above noise and far below the unbounded reading's cost.
+    let huge = vec![0xFF_u8; 64 << 20];
+    let small = &huge[..8192];
+    let want = msg::encode_status_message(refusal_text(small).as_bytes());
+    let base = fastest_refusal(small, &want);
+    let took = fastest_refusal(&huge, &want);
+    assert!(
+        took < base + Duration::from_millis(50),
+        "a refusal of 64 MiB took {took:?}; of 8 KiB, {base:?}"
+    );
+}
+
+/// The fastest of five refusals of an accepted call with `text`, timing core's emit alone; each sends
+/// `want` as its `grpc-message`.
+fn fastest_refusal(text: &[u8], want: &str) -> Duration {
+    let mut fastest = Duration::MAX;
+    for _ in 0..5 {
+        let mut wire = ServerWire::new(posture());
+        let call = wire.peer.call("POST", "/svc.Echo/Call", GRPC);
+        call.request.end();
+        let stream = wire.stream();
+        let mut out = Reply::new();
+        let start = std::time::Instant::now();
+        wire.session
+            .emit(stream, E_REFUSE, 429, &[text], wire.now, &mut out)
+            .expect("emit");
+        fastest = fastest.min(start.elapsed());
+        for (tg, body) in read(&out) {
+            if tg == WRITE && !body.is_empty() {
+                wire.peer.io.feed(&body);
+            }
+        }
+        wire.peer.read(&call);
+        wire.settle();
+        assert_eq!(call.header("grpc-message").as_deref(), Some(want));
+    }
+    fastest
+}
+
+#[test]
+fn a_refusal_text_is_cut_as_its_whole_lossy_reading_would_be() {
+    // #10 coverage: the bounded cut is the unbounded one, at every edge of the limit: a char or an
+    // invalid sequence straddling it, U+FFFD growing the text faster than the bytes, a sequence cut
+    // short at the end.
+    let max = msg::MESSAGE_TEXT_MAX;
+    let with = |n: usize, tail: &[u8]| {
+        let mut bytes = vec![b'a'; n];
+        bytes.extend_from_slice(tail);
+        bytes
+    };
+    let cases = [
+        with(max + 904, b""),
+        with(max - 1, "\u{e9} bbb".as_bytes()),
+        with(max - 2, "\u{20ac}".as_bytes()),
+        with(max - 3, b"\xFFx"),
+        with(max - 2, b"\xFF"),
+        with(max, b"\xFF"),
+        with(max - 2, b"\xF0\x9F\x98z"),
+        with(max - 4, b"\xF0\x9F\x98z"),
+        with(max - 1, b"\xF0\x9F\x98"),
+        with(max - 4, "\u{1f600}".as_bytes()),
+        with(max - 1, "\u{1f600}".as_bytes()),
+        with(max - 3, "\u{1f600}".as_bytes()),
+        vec![0xFF; 2000],
+        b"\xE2\x82A".repeat(1500),
+        "\u{e9}".repeat(3000).into_bytes(),
+    ];
+    for (n, bytes) in cases.iter().enumerate() {
+        let want = msg::encode_status_message(refusal_text(bytes).as_bytes());
+        assert_eq!(
+            refused_with(bytes).as_deref(),
+            Some(want.as_str()),
+            "case {n}"
+        );
+    }
+}
+
+#[test]
+fn a_connection_lost_under_more_calls_than_one_run_polls_ends_each_before_its_close() {
+    // #13: the far end's EOF ends the connection inside the run that wakes more tasks than its budget
+    // polls. Each call's request is whole, so no body pipe is left to wake. In that one run, in order:
+    // hyper's connection task reads the EOF and wakes each call's response task (192 polls) and its
+    // dispatch task, which ends and marks the connection finished (poll <= 194, inside the budget of
+    // 256); each response task then wakes its call's task (192 more), so the budget runs out with the
+    // connection finished and calls still unended. That answer asks to be called again at once and does
+    // not close; every call is told its end before the session's own CLOSE, and nothing follows it.
+    const CALLS: usize = 192;
+    let mut wire = ClientWire::with(posture(), Answer::Never);
+    let streams: Vec<u64> = (0..CALLS).map(|_| wire.open(&dial_head(None))).collect();
+    for &stream in &streams {
+        wire.send(stream, E_END, b"");
+    }
+    wire.settle();
+    assert_eq!(lock(&wire.peer.seen).len(), CALLS);
+    assert!(wire.core.iter().all(|(tg, _)| *tg != tag::STREAM_END));
+
+    let mut out = Reply::new();
+    wire.session
+        .ingest(&[], wire.now, &mut out)
+        .expect("ingest");
+    let mut wake = None;
+    let mut first = Vec::new();
+    for (tg, body) in read(&out) {
+        if tg == tag::WAKE_AT {
+            let at = Rec {
+                tag: tg,
+                body: &body,
+            }
+            .pod::<WakeAt>()
+            .unwrap();
+            wake = Some(at.mono_ns);
+        } else if tg != WRITE {
+            first.push((tg, body));
+        }
+    }
+    let ended = first
+        .iter()
+        .filter(|(tg, _)| *tg == tag::STREAM_END)
+        .count();
+    assert!(
+        ended < CALLS,
+        "the run's budget polled every call: {ended} ended"
+    );
+    assert!(
+        first.iter().all(|(tg, _)| *tg != tag::CLOSE),
+        "closed with {} of {CALLS} calls ended",
+        ended
+    );
+    assert_eq!(wake, Some(wire.now), "no WAKE_AT of now for the tasks left");
+    wire.core.extend(first);
+    wire.settle();
+    let close = wire
+        .core
+        .iter()
+        .position(|(tg, _)| *tg == tag::CLOSE)
+        .expect("the session closed itself");
+    assert_eq!(
+        wire.core.len(),
+        close + 1,
+        "records after CLOSE: {:?}",
+        tags(&wire.core[close + 1..])
+    );
+    for &stream in &streams {
+        assert_eq!(
+            count_of(&wire.core[..close], tag::STREAM_END, stream),
+            1,
+            "stream {stream}"
+        );
     }
 }
