@@ -168,9 +168,19 @@ fn trailers_bytes(pairs: &[(&str, &str)]) -> Vec<u8> {
 }
 
 /// Move bytes between `session` and `peer` until neither has more to say. The session's records other
-/// than WRITE and WAKE_AT are pushed on `core`.
-fn settle(session: &mut Session, peer: &mut MemIo, now: u64, core: &mut Vec<Raw>) {
+/// than WRITE and WAKE_AT are pushed on `core`, and each WIRE_END's (stream, how) on `ends`. With
+/// `by_wake`, the session is called only as its host would call it: when the peer wrote bytes, or
+/// when its last answer asked for a call (WAKE_AT) that is due.
+fn settle(
+    session: &mut Session,
+    peer: &mut MemIo,
+    now: u64,
+    core: &mut Vec<Raw>,
+    ends: &mut Vec<(u64, u32)>,
+    by_wake: bool,
+) {
     let mut idle = 0;
+    let mut wake = Some(now);
     for _ in 0..400 {
         peer.run(now, 256);
         let mut from_peer = Reply::new();
@@ -184,10 +194,22 @@ fn settle(session: &mut Session, peer: &mut MemIo, now: u64, core: &mut Vec<Raw>
         }
         let mut out = Reply::new();
         let mut moved = !bytes.is_empty();
-        if bytes.is_empty() {
+        if moved {
+            session.ingest(&bytes, now, &mut out).expect("ingest");
+        } else if !by_wake || wake.is_some_and(|at| at <= now) {
             session.timer(now, &mut out).expect("timer");
         } else {
-            session.ingest(&bytes, now, &mut out).expect("ingest");
+            return;
+        }
+        wake = None;
+        for (tg, body) in recs(out.as_bytes()) {
+            if tg == tag::WIRE_END {
+                // WireEnd: stream (u64), how (u32), arg (u32), little endian.
+                let stream = u64::from_le_bytes(body[..8].try_into().unwrap());
+                let how = u32::from_le_bytes(body[8..12].try_into().unwrap());
+                ends.push((stream, how));
+                moved = true;
+            }
         }
         for (tg, body) in read(&out) {
             if tg == WRITE {
@@ -195,13 +217,21 @@ fn settle(session: &mut Session, peer: &mut MemIo, now: u64, core: &mut Vec<Raw>
                     peer.feed(&body);
                 }
                 moved = true;
-            } else if tg != tag::WAKE_AT {
+            } else if tg == tag::WAKE_AT {
+                let at = Rec {
+                    tag: tg,
+                    body: &body,
+                }
+                .pod::<WakeAt>()
+                .unwrap();
+                wake = Some(at.mono_ns);
+            } else {
                 core.push((tg, body));
                 moved = true;
             }
         }
         idle = if moved { 0 } else { idle + 1 };
-        if idle >= 4 {
+        if !by_wake && idle >= 4 {
             return;
         }
     }
@@ -398,6 +428,8 @@ impl ServerWire {
             &mut self.peer.io,
             self.now,
             &mut self.core,
+            &mut Vec::new(),
+            false,
         );
     }
 
@@ -488,51 +520,6 @@ fn status_told(core: &[Raw], stream: u64) -> Option<String> {
             }
             pair_of(&recs(tail), "grpc-status").map(|v| String::from_utf8(v).unwrap())
         })
-}
-
-/// Like [`settle`], but the session is called only as its host would call it: when the peer wrote
-/// bytes, or when its last answer asked for a call (WAKE_AT) that is due.
-fn settle_by_wake(session: &mut Session, peer: &mut MemIo, now: u64, core: &mut Vec<Raw>) {
-    let mut wake = Some(now);
-    for _ in 0..400 {
-        peer.run(now, 256);
-        let mut from_peer = Reply::new();
-        let _ = peer.flush(&mut from_peer, &mut Output::new());
-        let mut bytes = Vec::new();
-        for (tg, body) in read(&from_peer) {
-            if tg == WRITE {
-                bytes.extend(body);
-            }
-        }
-        let due = wake.is_some_and(|at| at <= now);
-        let mut out = Reply::new();
-        if !bytes.is_empty() {
-            session.ingest(&bytes, now, &mut out).expect("ingest");
-        } else if due {
-            session.timer(now, &mut out).expect("timer");
-        } else {
-            return;
-        }
-        wake = None;
-        for (tg, body) in read(&out) {
-            if tg == WRITE {
-                if !body.is_empty() {
-                    peer.feed(&body);
-                }
-            } else if tg == tag::WAKE_AT {
-                let at = Rec {
-                    tag: tg,
-                    body: &body,
-                }
-                .pod::<WakeAt>()
-                .unwrap();
-                wake = Some(at.mono_ns);
-            } else {
-                core.push((tg, body));
-            }
-        }
-    }
-    panic!("the session and its peer never settled");
 }
 
 const GRPC: &[(&str, &str)] = &[("content-type", "application/grpc"), ("te", "trailers")];
@@ -891,7 +878,14 @@ fn a_slow_reader_makes_the_stream_full_then_writable_and_nothing_is_lost() {
         );
     }
     let full_at = full_at.expect("the stream was answered full");
-    assert!(full_at >= 8, "full too early: {full_at}");
+    // FULL comes once the peer's 1 MiB stream window is spent and the 1 MiB high-water mark is
+    // queued besides: a lower mark (the 256 KiB low-water one, say) is answered full well short of
+    // this. Half the window is left as slack for what h2 holds in hand.
+    assert!(
+        sent.len() >= (1 << 20) + (1 << 20) / 2,
+        "full too early, at piece {full_at}: {} bytes sent",
+        sent.len()
+    );
     // The queue is bounded by the high-water mark and the piece that crossed it.
     assert!(sent.len() <= (1 << 20) + (1 << 20) + piece.len());
 
@@ -1286,6 +1280,8 @@ impl ClientWire {
             &mut self.peer.io,
             self.now,
             &mut self.core,
+            &mut Vec::new(),
+            false,
         );
     }
 
@@ -1555,11 +1551,13 @@ fn a_request_held_at_the_inbound_gate_reaches_its_end_when_core_has_taken_the_ev
             .push(Frame::data(Bytes::from(frame(&vec![1u8; 600 * 1024]))));
     }
     call.request.end();
-    settle_by_wake(
+    settle(
         &mut wire.session,
         &mut wire.peer.io,
         wire.now,
         &mut wire.core,
+        &mut Vec::new(),
+        true,
     );
     let head = wire
         .core
@@ -1698,60 +1696,6 @@ fn a_dialled_answer_with_a_message_then_trailers_reaches_core_whole_or_failed() 
 
 // ---- coverage of the round's fixes ----
 
-/// Like [`settle`], but also keeps every WIRE_END the session wrote, as (stream, how).
-fn settle_ends(
-    session: &mut Session,
-    peer: &mut MemIo,
-    now: u64,
-    core: &mut Vec<Raw>,
-    ends: &mut Vec<(u64, u32)>,
-) {
-    let mut idle = 0;
-    for _ in 0..400 {
-        peer.run(now, 256);
-        let mut from_peer = Reply::new();
-        let _ = peer.flush(&mut from_peer, &mut Output::new());
-        let mut bytes = Vec::new();
-        for (tg, body) in read(&from_peer) {
-            if tg == WRITE {
-                bytes.extend(body);
-            }
-        }
-        let mut out = Reply::new();
-        let mut moved = !bytes.is_empty();
-        if bytes.is_empty() {
-            session.timer(now, &mut out).expect("timer");
-        } else {
-            session.ingest(&bytes, now, &mut out).expect("ingest");
-        }
-        for (tg, body) in recs(out.as_bytes()) {
-            if tg == tag::WIRE_END {
-                // WireEnd: stream (u64), how (u32), arg (u32), little endian.
-                let stream = u64::from_le_bytes(body[..8].try_into().unwrap());
-                let how = u32::from_le_bytes(body[8..12].try_into().unwrap());
-                ends.push((stream, how));
-                moved = true;
-            }
-        }
-        for (tg, body) in read(&out) {
-            if tg == WRITE {
-                if !body.is_empty() {
-                    peer.feed(&body);
-                }
-                moved = true;
-            } else if tg != tag::WAKE_AT {
-                core.push((tg, body));
-                moved = true;
-            }
-        }
-        idle = if moved { 0 } else { idle + 1 };
-        if idle >= 4 {
-            return;
-        }
-    }
-    panic!("the session and its peer never settled");
-}
-
 /// The far end's EOF: the session is ingested no bytes, and what it says is kept.
 fn eof(session: &mut Session, peer: &mut MemIo, now: u64, core: &mut Vec<Raw>) {
     let mut out = Reply::new();
@@ -1872,20 +1816,22 @@ fn a_call_the_framer_fails_itself_ends_its_output_failed_then() {
     wire.take();
     let mut ends = Vec::new();
     wire.advance(2_000_000);
-    settle_ends(
+    settle(
         &mut wire.session,
         &mut wire.peer.io,
         wire.now,
         &mut wire.core,
         &mut ends,
+        false,
     );
     wire.peer.read(&call);
-    settle_ends(
+    settle(
         &mut wire.session,
         &mut wire.peer.io,
         wire.now,
         &mut wire.core,
         &mut ends,
+        false,
     );
     assert_eq!(call.header("grpc-status").as_deref(), Some("4"));
     // END_FAILED = 3, labelled with the stream core knows the call by.
@@ -2102,7 +2048,8 @@ fn an_eof_on_an_accepted_call_resets_it_for_core() {
         &mut wire.core,
     );
     wire.settle();
-    assert!(count_of(&wire.core, tag::STREAM_RESET, stream) >= 1);
+    // Told once, as on every other retire path.
+    assert_eq!(count_of(&wire.core, tag::STREAM_RESET, stream), 1);
 }
 
 #[test]
@@ -2431,6 +2378,7 @@ fn taken_states_the_input_length_as_one_record() {
     assert_eq!((all[0].0, rec.value, rec._r), (tag::TAKEN, 4321, 0));
 }
 
+#[cfg(target_pointer_width = "64")]
 #[test]
 fn taken_refuses_an_input_it_cannot_state() {
     let mut out = Reply::new();
@@ -2783,4 +2731,160 @@ fn a_connection_lost_under_more_calls_than_one_run_polls_ends_each_before_its_cl
             "stream {stream}"
         );
     }
+}
+
+// ---- regressions of the Opus 5.5 audit's fixes ----
+
+/// A dialled head as `dial_head(None)` writes it, with `pairs` more.
+fn dial_head_with(pairs: &[(&str, &str)]) -> Vec<u8> {
+    let mut head = dial_head(None);
+    head.extend(trailers_bytes(pairs));
+    head
+}
+
+#[test]
+fn a_dialled_call_offers_the_far_end_identity_alone_whatever_core_relays() {
+    // Guards: the framer reads identity alone, so the far end is never told it may compress.
+    let mut wire = ClientWire::new(true);
+    let stream = wire.open(&dial_head_with(&[(
+        "grpc-accept-encoding",
+        "gzip,identity",
+    )]));
+    wire.send(stream, E_END, b"");
+    wire.settle();
+    let seen = lock(&wire.peer.seen).clone();
+    assert_eq!(seen.len(), 1);
+    let offered: Vec<&str> = seen[0]
+        .get_all("grpc-accept-encoding")
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .collect();
+    assert_eq!(offered, ["identity"]);
+    assert_eq!(status_told(&wire.core, stream).as_deref(), Some("0"));
+}
+
+#[test]
+fn a_dialled_head_stating_a_compressed_body_is_failed_not_sent() {
+    // Guards: the request body is never compressed; a head that says it is cannot go as it stands.
+    let mut wire = ClientWire::new(true);
+    let stream = wire.open(&dial_head_with(&[("grpc-encoding", "gzip")]));
+    wire.settle();
+    assert!(lock(&wire.peer.seen).is_empty());
+    assert_eq!(status_told(&wire.core, stream).as_deref(), Some("13"));
+}
+
+#[test]
+fn trailers_core_states_without_a_status_still_close_the_reply_with_one() {
+    // Guards: trailers with no grpc-status get the head's status, else OK, as an end with no trailers.
+    let mut wire = ServerWire::new(posture());
+    let call = wire.peer.call("POST", "/svc.Echo/Call", GRPC);
+    call.request.end();
+    let stream = wire.stream();
+    wire.emit(stream, E_HEAD, 0, &status_head(200, &[]))
+        .unwrap();
+    wire.emit(stream, E_BODY, 0, &frame(b"pong")).unwrap();
+    wire.emit(stream, E_TRAILERS, 0, &trailers_bytes(&[("x-meta", "1")]))
+        .unwrap();
+    wire.peer.read(&call);
+    wire.settle();
+    assert_eq!(call.data(), frame(b"pong"));
+    assert_eq!(call.trailer("grpc-status").as_deref(), Some("0"));
+    assert_eq!(call.trailer("x-meta").as_deref(), Some("1"));
+
+    // A head that stated its own status keeps it, in the one trailers-only frame.
+    let mut wire = ServerWire::new(posture());
+    let call = wire.peer.call("POST", "/svc.Echo/Call", GRPC);
+    call.request.end();
+    let stream = wire.stream();
+    wire.emit(
+        stream,
+        E_HEAD,
+        0,
+        &status_head(200, &[("grpc-status", "5")]),
+    )
+    .unwrap();
+    wire.emit(stream, E_TRAILERS, 0, &trailers_bytes(&[("x-meta", "1")]))
+        .unwrap();
+    wire.peer.read(&call);
+    wire.settle();
+    assert_eq!(call.header("grpc-status").as_deref(), Some("5"));
+    assert_eq!(call.header("x-meta").as_deref(), Some("1"));
+}
+
+#[test]
+fn a_dialled_set_refused_after_its_head_opens_no_call() {
+    // Guards: a set whose later piece is refused is refused whole, before its head opens a call core
+    // would never hear of.
+    let mut wire = ClientWire::new(true);
+    let head = dial_head(None);
+    let body = frame(b"ping");
+    let mut short = dial_head(None);
+    short.extend(head_bytes(|w| {
+        w.put_pod(generic::H_BODY_LEN, &U64Rec { value: 3 })
+            .unwrap();
+    }));
+    let no_pairs = head_bytes(|w| {
+        w.put_text(generic::H_PATH, "/x").unwrap();
+    });
+    let cases: [(u32, u32, Vec<&[u8]>); 3] = [
+        (E_HEAD | E_BODY, 1, vec![head.as_slice(), body.as_slice()]),
+        (
+            E_HEAD | E_BODY | E_END,
+            0,
+            vec![short.as_slice(), body.as_slice(), &b""[..]],
+        ),
+        (
+            E_HEAD | E_TRAILERS | E_END,
+            0,
+            vec![head.as_slice(), no_pairs.as_slice(), &b""[..]],
+        ),
+    ];
+    for (pieces, arg, parts) in &cases {
+        let mut out = Reply::new();
+        let e = wire
+            .session
+            .emit(0, *pieces, *arg, parts, wire.now, &mut out)
+            .unwrap_err();
+        assert_eq!(e.code(), R_INVALID, "pieces {pieces:#x}");
+    }
+    wire.settle();
+    assert!(
+        lock(&wire.peer.seen).is_empty(),
+        "a call reached the far end"
+    );
+    // No stream was handed out for any refused set.
+    let stream = wire.open(&head);
+    assert_eq!(stream, 1);
+    wire.send(stream, E_END, b"");
+    wire.settle();
+    assert_eq!(lock(&wire.peer.seen).len(), 1);
+    assert_eq!(status_told(&wire.core, stream).as_deref(), Some("0"));
+}
+
+#[test]
+fn a_dialled_body_past_its_stated_length_is_refused_not_dropped() {
+    // Guards: bytes past H_BODY_LEN would never reach the far end, so core is told, not answered Ok.
+    let mut wire = ClientWire::new(true);
+    let message = frame(b"ping");
+    let mut head = dial_head(None);
+    head.extend(head_bytes(|w| {
+        w.put_pod(
+            generic::H_BODY_LEN,
+            &U64Rec {
+                value: message.len() as u64,
+            },
+        )
+        .unwrap();
+    }));
+    let stream = wire.open(&head);
+    wire.send(stream, E_BODY, &message);
+    let mut out = Reply::new();
+    let e = wire
+        .session
+        .emit(stream, E_BODY, 0, &[message.as_slice()], wire.now, &mut out)
+        .unwrap_err();
+    assert_eq!(e.code(), R_INVALID);
+    wire.settle();
+    assert_eq!(lock(&wire.peer.seen).len(), 1);
+    assert_eq!(status_told(&wire.core, stream).as_deref(), Some("0"));
 }

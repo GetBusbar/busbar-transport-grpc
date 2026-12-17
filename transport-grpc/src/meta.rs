@@ -109,6 +109,15 @@ impl<'de> Deserialize<'de> for Count {
 
 struct CountVisitor;
 
+/// Visitor methods for every non-number shape: each reads as "not a count".
+macro_rules! not_a_count {
+    ($($visit:ident($($ty:ty)?)),* $(,)?) => {$(
+        fn $visit<E: de::Error>(self $(, _: $ty)?) -> Result<Count, E> {
+            Ok(Count(None))
+        }
+    )*};
+}
+
 impl<'de> Visitor<'de> for CountVisitor {
     type Value = Count;
 
@@ -120,25 +129,7 @@ impl<'de> Visitor<'de> for CountVisitor {
         Ok(Count(Some(n)))
     }
 
-    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Count, E> {
-        Ok(Count(None))
-    }
-
-    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Count, E> {
-        Ok(Count(None))
-    }
-
-    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Count, E> {
-        Ok(Count(None))
-    }
-
-    fn visit_str<E: de::Error>(self, _: &str) -> Result<Count, E> {
-        Ok(Count(None))
-    }
-
-    fn visit_unit<E: de::Error>(self) -> Result<Count, E> {
-        Ok(Count(None))
-    }
+    not_a_count! { visit_i64(i64), visit_f64(f64), visit_bool(bool), visit_str(&str), visit_unit() }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Count, A::Error> {
         while seq.next_element::<IgnoredAny>()?.is_some() {}
