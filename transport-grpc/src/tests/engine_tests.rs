@@ -3202,7 +3202,7 @@ fn a_reply_ending_inside_a_message_tells_core_reset_and_fails_wire_output() {
         false,
     );
 
-    assert_eq!(call.header("grpc-status").as_deref(), Some("13"));
+    assert_eq!(call.trailer("grpc-status").as_deref(), Some("13"));
     let reset = wire
         .core
         .iter()
