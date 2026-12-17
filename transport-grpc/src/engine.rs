@@ -1168,12 +1168,11 @@ impl Session {
                 Ok(())
             }
             E_RESET => {
+                let mut fail_wire = None;
                 if arg == RESET_STALLED && !call.committed {
                     call.chan.drop_queued();
                     call.close(status_trailers(msg::RESOURCE_EXHAUSTED, STALLED), false);
-                    if let Some(wire) = call.wire {
-                        g.failed.insert(u64::from(wire));
-                    }
+                    fail_wire = call.wire;
                 } else {
                     call.chan.reset();
                     call.over = true;
@@ -1181,6 +1180,9 @@ impl Session {
                 call.req_done = true;
                 let done = call.reply_done || call.wire.is_none();
                 let reader = if done { None } else { call.reader.take() };
+                if let Some(wire) = fail_wire {
+                    g.failed.insert(u64::from(wire));
+                }
                 if done {
                     g.retire(stream);
                 } else {
