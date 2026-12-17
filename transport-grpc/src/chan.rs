@@ -26,15 +26,6 @@ pub(crate) const STREAM_HIGH_WATER: usize = 1 << 20;
 /// (STREAM_WRITABLE).
 pub(crate) const STREAM_LOW_WATER: usize = 256 * 1024;
 
-pub(crate) enum Writability {
-    /// Core has not been told this stream is full.
-    Unannounced,
-    /// An announced stream is still above its low-water mark.
-    Waiting,
-    /// The stream drained and its announcement has been consumed.
-    Ready,
-}
-
 #[derive(Default)]
 struct State {
     frames: VecDeque<Frame<Bytes>>,
@@ -188,7 +179,7 @@ impl Chan {
 
     /// Whether the queued and in-hand bytes reach the high-water mark; if so, core is
     /// being told (the stream is answered full) and hears when the queue drains
-    /// ([`Chan::take_writable`]).
+    /// ([`Chan::writable_ready`], [`Chan::writable_told`]).
     pub(crate) fn announce_full(&self) -> bool {
         let mut s = self.state();
         let full = s.waiting() >= STREAM_HIGH_WATER;
@@ -196,24 +187,16 @@ impl Chan {
         full
     }
 
-    /// Whether an outstanding STREAM_FULL has drained to the low-water mark ([`Chan::take_writable`]
-    /// would answer Ready), without consuming it.
+    /// Whether an outstanding STREAM_FULL has drained to the low-water mark, without consuming it:
+    /// the announcement stands until a STREAM_WRITABLE for it is written ([`Chan::writable_told`]).
     pub(crate) fn writable_ready(&self) -> bool {
         let s = self.state();
         s.announced && s.waiting() <= STREAM_LOW_WATER
     }
 
-    /// Check an outstanding STREAM_FULL and consume it once the stream drains.
-    pub(crate) fn take_writable(&self) -> Writability {
-        let mut s = self.state();
-        if !s.announced {
-            return Writability::Unannounced;
-        }
-        if s.waiting() > STREAM_LOW_WATER {
-            return Writability::Waiting;
-        }
-        s.announced = false;
-        Writability::Ready
+    /// Core was told the stream is writable again: its STREAM_FULL is consumed.
+    pub(crate) fn writable_told(&self) {
+        self.state().announced = false;
     }
 
     /// The body ends after the frames queued.

@@ -71,17 +71,40 @@ wait_ready_file() {
     return 1
 }
 
-backend=$((20000 + RANDOM % 20000))
-"$bundle/server" --port="$backend" --use_tls=false > "$out/upstream/server.log" 2>&1 &
-server_pid=$!
+port_answers() {
+    (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
+}
+# Start the official server on a random port. A port something already answers on is another
+# process's, and a server that failed to bind exits at once: the probe must reach a server that is
+# still ours, else the port is given up and another tried.
+start_backend() {
+    local attempt
+    backend=$((20000 + RANDOM % 20000))
+    port_answers "$backend" && return 1
+    "$bundle/server" --port="$backend" --use_tls=false >> "$out/upstream/server.log" 2>&1 &
+    server_pid=$!
+    for ((attempt=0; attempt<100; attempt++)); do
+        kill -0 "$server_pid" 2>/dev/null || break
+        if port_answers "$backend"; then
+            sleep 0.2
+            kill -0 "$server_pid" 2>/dev/null && return 0
+            break
+        fi
+        sleep 0.1
+    done
+    kill "$server_pid" 2>/dev/null || :
+    wait "$server_pid" 2>/dev/null || :
+    server_pid=
+    return 1
+}
+
+: > "$out/upstream/server.log"
 server_ready=false
-for ((attempt=0; attempt<100; attempt++)); do
-    kill -0 "$server_pid" 2>/dev/null || break
-    if (exec 3<>"/dev/tcp/127.0.0.1/$backend") 2>/dev/null; then
+for ((tries=0; tries<5; tries++)); do
+    if start_backend; then
         server_ready=true
         break
     fi
-    sleep 0.1
 done
 if [[ "$server_ready" != true ]]; then
     verdict fail "The official gRPC-Go server failed to start"
@@ -140,6 +163,16 @@ jq -n --arg version "$version" --arg commit "$revision" \
       passed:$passed,failed:$failed,skipped:$skipped,total:($passed+$failed+$skipped),
       declared_not_run:$declared,
       controls:{control:$control,negative_control:$negative,baseline:null}}' > "$out/report.json"
+# A subject pass means something only when the client grades red (negative control) and the cases
+# pass against the official server (control).
+if [[ "$negative" != graded-red ]]; then
+    verdict fail "The negative control was not graded red: the client did not grade the cases"
+    exit 1
+fi
+if [[ "$control" != pass ]]; then
+    verdict fail "Upstream client cases failed against the official server (control)"
+    exit 1
+fi
 if ((failed > 0)); then
     verdict fail "$failed upstream client cases failed against the transport"
     exit 1
