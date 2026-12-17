@@ -662,6 +662,13 @@ impl hyper::serialization::Labels for Sink {
         let how = {
             let mut g = self.shared.lock();
             g.out.finished(stream);
+            // A reply the framer ended itself is no end core asked for (rule L5): it ends failed.
+            // Read before the reap below: retiring the call clears its `failed` mark.
+            let how = if g.failed.remove(&stream) && !matches!(how, Ended::Failed(_)) {
+                Ended::Failed(0)
+            } else {
+                how
+            };
             if let Some(id) = u32::try_from(stream)
                 .ok()
                 .and_then(|wire| g.wire_servers.remove(&wire))
@@ -671,12 +678,7 @@ impl hyper::serialization::Labels for Sink {
                 }
                 g.reap(id);
             }
-            // A reply the framer ended itself is no end core asked for (rule L5): it ends failed.
-            if g.failed.remove(&stream) && !matches!(how, Ended::Failed(_)) {
-                Ended::Failed(0)
-            } else {
-                how
-            }
+            how
         };
         self.labels.end(stream, how);
     }
