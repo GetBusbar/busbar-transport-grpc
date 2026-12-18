@@ -22,9 +22,10 @@ at the pin); change them there, not here.
 ## This repo tests itself against busbar
 
 Internal CI tests against the commit in `.busbar-ref`. It runs formatting,
-strict Clippy, dependency checks and this repository's ordinary Rust tests. The tests load the
-actual linked door and the freshly built library through the public plugin loader. CI exports the
-absolute library path as `BUSBAR_PLUGIN_CDYLIB`; a missing library fails the tests.
+strict Clippy, dependency checks and this repository's ordinary Rust tests. The Rust golden test
+uses the linked plugin. The separate gRPC interoperability suite
+(`testing/conformance/grpc-interop.sh`) requires `BUSBAR_PLUGIN_CDYLIB` and passes that library
+to the conformance runner for dynamic loading.
 
 Keep product assertions in this repository. Exercise both actual loading paths and retain negative
 cases that distinguish a refused input or failed operation from success. There is no shared kind
@@ -40,7 +41,7 @@ this does not make the two complete dependency graphs or every resolved version 
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --release --locked -p busbar-transport-grpc-plugin --lib --features dropped-in
-BUSBAR_PLUGIN_CDYLIB="$PWD/target/release/libbusbar_transport_grpc_plugin.so" cargo test --release --workspace --locked
+cargo test --release --workspace --locked
 ```
 
 The README's Tests section names any live backend the full suite needs. Add or update
