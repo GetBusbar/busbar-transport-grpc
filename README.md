@@ -24,7 +24,7 @@ This plugin is a framer. On an accepted connection, it turns the connection's by
 | Default dial headers | On the dialling side, `offer` also supplies `content-type: application/grpc` and `te: trailers`. Core adds each one that a call's head is missing, before authentication signs the head. |
 | Dial encodings | A dialled call always states `grpc-accept-encoding: identity`, replacing any value in core's head, because the framer reads identity messages only. A head whose `grpc-encoding` is not `identity` is not sent, and the call fails with `INTERNAL`. |
 | Message framing | A stream carries gRPC's length-prefixed frames as a byte stream: `STREAM_BODY` with flags `0`. Each frame is checked in constant memory as it passes:<br>- A compressed or invalid flag fails the call with `INTERNAL`.<br>- A message larger than `limits.request_body_max_bytes` fails the call with `RESOURCE_EXHAUSTED`.<br>- A stream that ends inside a message fails the call with `INTERNAL`. |
-| Outbound deadline (`emit(E_HEAD)` on a dial) | When core states a budget (`H_BUDGET_NS`), `grpc-timeout` is written from it. The value uses the finest unit that fits in gRPC's eight digits and never exceeds the budget. Without a budget, no `grpc-timeout` is generated, and one already on the call's head is kept. A dialled call with no answer by its deadline ends with `DEADLINE_EXCEEDED`. |
+| Outbound deadline (`emit(E_HEAD)` on a dial) | When core states a budget (`H_BUDGET_NS`), `grpc-timeout` is written from it. The value uses the finest unit that fits in gRPC's eight digits and never exceeds the budget. The transport strips any `grpc-timeout` supplied on the head and sends none without a budget. A dialled call with no answer by its deadline ends with `DEADLINE_EXCEEDED`. |
 | Inbound deadline | A valid `grpc-timeout` on an accepted call bounds the call on the host monotonic clock. When it expires, the call ends with `DEADLINE_EXCEEDED` and its stream is reset for core. |
 | Refusals (`emit(E_REFUSE)`) | Produces a trailers-only response. `grpc-status` is mapped from the HTTP-style status and `grpc-message` carries core's text (percent-encoded). If a head was already sent, these go out as trailers instead. |
 | Trailers and close | `emit(E_TRAILERS)` before any message produces one trailers-only frame. `emit(E_CLOSE)` sends an HTTP/2 GOAWAY. |
@@ -83,13 +83,15 @@ To build the drop-in image, use the `dropped-in` feature. It is the only build t
 cargo build --release -p busbar-transport-grpc-plugin --features dropped-in
 ```
 
-The full test suite needs the built library. Set `BUSBAR_PLUGIN_CDYLIB` to the library's absolute path: `libbusbar_transport_grpc_plugin.so` on Linux, `.dylib` on macOS.
+The ordinary Rust tests exercise the linked plugin.
 
 ```sh
-BUSBAR_PLUGIN_CDYLIB="$PWD/target/release/libbusbar_transport_grpc_plugin.so" cargo test --workspace
+cargo test --workspace
 ```
 
-The tests cover:
+The separate conformance suite exercises the built image. For `testing/conformance/grpc-interop.sh`, set `BUSBAR_PLUGIN_CDYLIB` to the library's absolute path (`libbusbar_transport_grpc_plugin.so` on Linux or `.dylib` on macOS).
+
+### Test coverage
 
 - **Unit tests:** settings parsing and the HTTP/2 engine. The engine tests run against a real HTTP/2 peer: `hyper`'s own client and server, each over a `MemIo`.
 - **Wire golden recorder:** the plugin crate's dev-dependency turns on the test-only `golden` feature of `busbar-transport-grpc`. No shipped build includes that feature.
