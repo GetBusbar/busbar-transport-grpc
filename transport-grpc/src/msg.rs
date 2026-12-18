@@ -219,7 +219,7 @@ impl FrameCheck {
     /// Whether the bytes judged so far end between messages.
     #[must_use]
     pub fn at_boundary(&self) -> bool {
-        self.have == 0 && self.owed == 0
+        !self.failed && self.have == 0 && self.owed == 0
     }
 
     /// The stream ended.

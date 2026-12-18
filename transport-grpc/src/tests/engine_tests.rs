@@ -1095,6 +1095,24 @@ fn an_accepted_call_whose_grpc_timeout_passes_ends_deadline_exceeded() {
 }
 
 #[test]
+fn a_reply_emitted_at_the_accepted_deadline_cannot_beat_expiry() {
+    let mut wire = ServerWire::new(posture());
+    let mut headers = GRPC.to_vec();
+    headers.push(("grpc-timeout", "10m"));
+    let call = wire.peer.call("POST", "/svc.Echo/Call", &headers);
+    call.request.end();
+    let stream = wire.stream();
+    assert_eq!(count_of(&wire.take(), tag::STREAM_END, stream), 1);
+    wire.advance(10_000_000);
+    wire.emit(stream, E_HEAD, SH_END_STREAM, &status_head(200, &[]))
+        .unwrap();
+    wire.peer.read(&call);
+    wire.settle();
+    assert_eq!(call.header("grpc-status").as_deref(), Some("4"));
+    assert_eq!(count_of(&wire.core, tag::STREAM_RESET, stream), 1);
+}
+
+#[test]
 fn an_invalid_grpc_timeout_is_answered_invalid_argument() {
     let mut wire = ServerWire::new(posture());
     let mut headers = GRPC.to_vec();
@@ -1115,6 +1133,8 @@ enum Answer {
     Never,
     /// Trailers-only OK.
     Status,
+    /// Read through EOF and check the entire request before returning OK.
+    ExpectRequest(Vec<u8>, Option<HeaderMap>),
     /// A head with no status, and a body that never ends.
     Open,
     /// As `Open`, the body's channel kept here: the test feeds the answer, or sees it let go of.
@@ -1167,14 +1187,36 @@ impl PeerServer {
                     Answer::Never => {
                         Box::pin(std::future::pending::<Result<Response<ChanBody>, Infallible>>())
                     }
-                    Answer::Status => {
+                    Answer::Status | Answer::ExpectRequest(..) => {
                         let chan = Chan::default();
                         chan.end();
                         let mut response = grpc_response(&chan);
                         response
                             .headers_mut()
                             .insert("grpc-status", "0".parse().unwrap());
-                        Box::pin(std::future::ready(Ok(response)))
+                        if let Answer::ExpectRequest(expected, trailers) = &answer {
+                            let (expected, trailers) = (expected.clone(), trailers.clone());
+                            Box::pin(async move {
+                                let mut body = req.into_body();
+                                let mut data = Vec::new();
+                                let mut received = None;
+                                while let Some(frame) =
+                                    poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await
+                                {
+                                    match frame.expect("orderly request").into_data() {
+                                        Ok(bytes) => data.extend_from_slice(&bytes),
+                                        Err(frame) => {
+                                            received = Some(frame.into_trailers().unwrap())
+                                        }
+                                    }
+                                }
+                                assert_eq!(data, expected);
+                                assert_eq!(received, trailers);
+                                Ok(response)
+                            })
+                        } else {
+                            Box::pin(std::future::ready(Ok(response)))
+                        }
                     }
                     Answer::Open => {
                         let chan = Chan::default();
@@ -1771,15 +1813,21 @@ fn reply_ended_without_trailers(head: &[u8], body: &[u8]) -> Call {
 
 #[test]
 fn a_sent_head_that_states_a_status_keeps_it_when_the_reply_ends_with_no_trailers() {
-    // Guards: the status a sent head stated is repeated as the trailers at an end with none, never OK.
-    let head = status_head(200, &[("grpc-status", "5"), ("grpc-message", "gone")]);
+    // The head's status fields travel only in final trailers, even for an empty body piece.
+    let fields = [
+        ("grpc-status", "5"),
+        ("grpc-message", "gone"),
+        ("grpc-status-details-bin", "CAU="),
+    ];
+    let head = status_head(200, &fields);
     for body in [frame(b"x"), Vec::new()] {
         let call = reply_ended_without_trailers(&head, &body);
         assert!(call.ended());
-        let status = call
-            .trailer("grpc-status")
-            .or_else(|| call.header("grpc-status"));
-        assert_eq!(status.as_deref(), Some("5"));
+        assert_eq!(call.data(), body);
+        for (name, value) in fields {
+            assert_eq!(call.header(name), None);
+            assert_eq!(call.trailer(name).as_deref(), Some(value));
+        }
     }
 }
 
@@ -1897,11 +1945,160 @@ fn a_dialled_answer_message_over_the_limit_ends_resource_exhausted() {
 }
 
 #[test]
+fn a_refused_reply_set_leaves_neither_head_nor_body_on_the_stream() {
+    let mut wire = ServerWire::new(posture());
+    let call = wire.peer.call("POST", "/svc.Echo/Call", GRPC);
+    call.request.end();
+    let stream = wire.stream();
+    let head = status_head(200, &[("x-rejected", "yes")]);
+    let body = frame(b"pong");
+    let err = wire
+        .session
+        .emit(
+            stream,
+            E_HEAD | E_BODY | E_TRAILERS,
+            0,
+            &[&head, &body, &head],
+            wire.now,
+            &mut Reply::new(),
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), R_INVALID);
+    wire.emit(stream, E_BODY, 0, &body).unwrap();
+    wire.emit(stream, E_END, 0, b"").unwrap();
+    wire.peer.read(&call);
+    wire.settle();
+    assert_eq!(call.header("x-rejected"), None);
+    assert_eq!(call.data(), body);
+    assert_eq!(call.trailer("grpc-status").as_deref(), Some("0"));
+}
+
+#[test]
+fn a_full_opened_sink_leaves_no_dialled_call_or_output() {
+    use busbar_plugin_sdk::typed::transport::{Backlog, Sink};
+
+    let mut wire = ClientWire::new(true);
+    let mut full = Backlog::new();
+    full.part(0, 0, &vec![0_u8; (16 << 20) - (64 << 10)])
+        .unwrap();
+    while full.opened(u64::MAX).is_ok() {}
+    let head = dial_head(None);
+    assert!(wire
+        .session
+        .emit(0, E_HEAD, 0, &[&head], wire.now, &mut full)
+        .is_err());
+    assert_eq!(wire.session.open_output_streams(), 0);
+    wire.settle();
+    assert!(lock(&wire.peer.seen).is_empty());
+    assert_eq!(wire.open(&head), 1);
+}
+
+fn dial_head_with_length(length: usize) -> Vec<u8> {
+    let mut head = dial_head(None);
+    head.extend(head_bytes(|w| {
+        w.put_pod(
+            generic::H_BODY_LEN,
+            &U64Rec {
+                value: length as u64,
+            },
+        )
+        .unwrap();
+    }));
+    head
+}
+
+#[test]
+fn a_declared_request_length_must_be_met_at_every_explicit_end() {
+    let body = frame(b"ping");
+    let expected = body.repeat(2);
+    let head = dial_head_with_length(expected.len());
+    let mut wire = ClientWire::with(posture(), Answer::ExpectRequest(expected, None));
+    let err = wire
+        .session
+        .emit(
+            0,
+            E_HEAD,
+            SH_END_STREAM,
+            &[&head],
+            wire.now,
+            &mut Reply::new(),
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), R_INVALID);
+    let stream = wire.open(&head);
+    assert_eq!(stream, 1);
+    wire.send(stream, E_BODY, &body);
+    for end in [E_END, E_TRAILERS] {
+        let err = wire
+            .session
+            .emit(stream, end, 0, &[b""], wire.now, &mut Reply::new())
+            .unwrap_err();
+        assert_eq!(err.code(), R_INVALID);
+    }
+    wire.send(stream, E_BODY, &body);
+    wire.send(stream, E_END, b"");
+    wire.settle();
+    assert_eq!(status_told(&wire.core, stream).as_deref(), Some("0"));
+}
+
+#[test]
+fn a_refused_request_set_can_be_retried_once_with_exact_length_and_trailers() {
+    let body = frame(b"ping");
+    let mut metadata = HeaderMap::new();
+    metadata.insert("x-finish", "yes".parse().unwrap());
+    let mut wire = ClientWire::with(
+        posture(),
+        Answer::ExpectRequest(body.clone(), Some(metadata)),
+    );
+    let head = dial_head_with_length(body.len());
+    let stream = wire.open(&head);
+    let pieces = E_BODY | E_TRAILERS | E_END;
+    let trailers = trailers_bytes(&[("x-finish", "yes")]);
+    for (flags, tail) in [(1, &trailers), (0, &head)] {
+        let err = wire
+            .session
+            .emit(
+                stream,
+                pieces,
+                flags,
+                &[&body, tail, b""],
+                wire.now,
+                &mut Reply::new(),
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), R_INVALID);
+    }
+    let mut out = Reply::new();
+    wire.session
+        .emit(
+            stream,
+            pieces,
+            0,
+            &[&body, &trailers, b""],
+            wire.now,
+            &mut out,
+        )
+        .unwrap();
+    let mut ends = Vec::new();
+    collect_reply(&out, &mut wire.peer.io, &mut wire.core, &mut ends);
+    settle(
+        &mut wire.session,
+        &mut wire.peer.io,
+        wire.now,
+        &mut wire.core,
+        &mut ends,
+        false,
+    );
+    assert_eq!(status_told(&wire.core, stream).as_deref(), Some("0"));
+    assert_eq!(ends, [(stream, busbar_plugin_sdk::transport::END_FLUSH)]);
+}
+
+#[test]
 fn a_dialled_set_of_head_body_and_end_reaches_the_far_end_and_is_answered() {
     // Guards: E_HEAD|E_BODY|E_END in one emit opens the call, sends its message and ends the request.
-    let mut wire = ClientWire::with(posture(), Answer::Status);
-    let head = dial_head(None);
     let body = frame(b"ping");
+    let mut wire = ClientWire::with(posture(), Answer::ExpectRequest(body.clone(), None));
+    let head = dial_head(None);
     let mut out = Reply::new();
     wire.session
         .emit(
@@ -2888,18 +3085,22 @@ fn a_dialled_body_past_its_stated_length_is_refused_not_dropped() {
     // Guards: bytes past H_BODY_LEN would never reach the far end, so core is told, not answered Ok.
     let mut wire = ClientWire::new(true);
     let message = frame(b"ping");
-    let mut head = dial_head(None);
-    head.extend(head_bytes(|w| {
-        w.put_pod(
-            generic::H_BODY_LEN,
-            &U64Rec {
-                value: message.len() as u64,
-            },
-        )
-        .unwrap();
-    }));
-    let stream = wire.open(&head);
+    let stream = wire.open(&dial_head_with_length(message.len()));
     wire.send(stream, E_BODY, &message);
+    // Exact length already closed this request. A separate trailers emit cannot be delivered.
+    let trailers = trailers_bytes(&[("x-late", "yes")]);
+    let err = wire
+        .session
+        .emit(
+            stream,
+            E_TRAILERS,
+            0,
+            &[&trailers],
+            wire.now,
+            &mut Reply::new(),
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), R_INVALID);
     let mut out = Reply::new();
     let e = wire
         .session

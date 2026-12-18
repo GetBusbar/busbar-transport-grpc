@@ -218,6 +218,11 @@ impl Chan {
         }
     }
 
+    /// Whether the producer has already closed the body to further frames.
+    pub(crate) fn ended(&self) -> bool {
+        self.state().ended
+    }
+
     /// The body was let go of before its end (see [`State::gone`]).
     pub(crate) fn gone(&self) -> bool {
         self.state().gone

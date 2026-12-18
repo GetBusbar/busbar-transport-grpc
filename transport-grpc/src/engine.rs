@@ -16,7 +16,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
 use busbar_plugin_sdk::memio::records::RecordPut;
@@ -161,6 +161,8 @@ struct Srv {
     reply_done: bool,
     /// Core's reply bytes, judged as they pass.
     frames: FrameCheck,
+    /// Absolute deadline on the same host clock as the timer task.
+    deadline: Option<Instant>,
     /// The task watching this call's deadline, woken when the call is gone.
     watch: Option<Waker>,
     /// The task reading the call's request, woken when the call is gone.
@@ -169,8 +171,7 @@ struct Srv {
     trailers: Option<HeaderMap>,
     /// The wire stream hyper labels the reply by, where it states one.
     wire: Option<u32>,
-    /// The head that went to `hyper`: its status, and the status fields it states (`status_fields`),
-    /// which an end with no trailers of core's repeats as the trailers.
+    /// The committed HTTP status and the gRPC status fields reserved for final trailers.
     sent: Option<(StatusCode, HeaderMap)>,
 }
 
@@ -184,7 +185,11 @@ impl Srv {
             .staged
             .take()
             .unwrap_or_else(|| (StatusCode::OK, HeaderMap::new()));
-        self.sent = Some((status, status_fields(&fields)));
+        let trailers = status_fields(&fields);
+        for name in trailers.keys() {
+            fields.remove(name);
+        }
+        self.sent = Some((status, trailers));
         fields.insert(http::header::CONTENT_TYPE, self.content_type.clone());
         self.chan.head(status, fields);
         self.committed = true;
@@ -348,6 +353,18 @@ impl Inner {
         }
     }
 
+    /// The timer and an emit at the deadline can both observe expiry. Only the first closes the call.
+    fn expire(&mut self, id: u64) {
+        if self
+            .servers
+            .get_mut(&id)
+            .and_then(|call| call.deadline.take())
+            .is_some()
+        {
+            self.fail_call(id, msg::DEADLINE_EXCEEDED, DEADLINE_TEXT, H2_CANCEL);
+        }
+    }
+
     /// End accepted call `id` failed: gRPC `code` and `why` to the far end (trailers-only before any
     /// head), HTTP/2 error `reset` to core.
     fn fail_call(&mut self, id: u64, code: u16, why: &str, reset: u32) {
@@ -475,6 +492,19 @@ impl Shared {
         }
         g.gate.insert(id, cx.waker().clone());
         Poll::Pending
+    }
+
+    /// A pending read must pass the gate again each time the body wakes it.
+    async fn next_frame<B: Body + Unpin>(
+        &self,
+        id: u64,
+        body: &mut B,
+    ) -> Option<Result<Frame<B::Data>, B::Error>> {
+        poll_fn(|cx| {
+            std::task::ready!(self.gate(id, cx));
+            Pin::new(&mut *body).poll_frame(cx)
+        })
+        .await
     }
 
     /// The dialled connection's handle once its handshake is done; call `id` waits.
@@ -693,19 +723,6 @@ enum Flow {
     Emit(u64),
     /// `emit(E_CLOSE)`: WRITE* then CLOSE, running up to this many poll rounds to drain woken tasks.
     Close(usize),
-}
-
-/// What one of core's pieces means for the stream's output: the body bytes given (rule L6), and when its
-/// end may be stated (rule L5). A refusal on an accepted call is a status the framer writes and ends
-/// whole; on a dial it is a reset, as E_RESET is.
-fn note(out: &mut Output, stream: u64, piece: u32, len: usize, accepted: bool) {
-    match piece {
-        E_BODY => out.given(stream, len),
-        E_END => out.engine_end(stream, false),
-        E_REFUSE if accepted => out.engine_end(stream, true),
-        E_RESET | E_REFUSE => out.engine_reset(stream),
-        _ => {}
-    }
 }
 
 /// Which side of the wire this session is.
@@ -969,77 +986,26 @@ impl Session {
         if pieces == E_CLOSE {
             return self.close(arg, now, out);
         }
-        if pieces & E_TOGETHER == 0 {
-            let text = parts.first().copied().unwrap_or_default();
-            let stream = self.one(stream, pieces, arg, text, out)?;
-            return self.pump(now, out, Flow::Emit(stream));
-        }
-        if pieces & !E_TOGETHER != 0 {
+        if pieces & E_TOGETHER != 0 && pieces & !E_TOGETHER != 0 {
             return Err(Fail::refused_because(
                 refused::R_INVALID,
                 "emit: E_RESET, E_REFUSE, E_CLOSE and E_CONSUMED each come alone",
             ));
         }
-        if self.role == Role::Client && stream == 0 && pieces & E_HEAD != 0 {
-            check_dial_set(pieces, arg, parts)?;
+        if stream == 0 && (self.role != Role::Client || pieces & E_HEAD == 0) {
+            return Err(Fail::refused_because(
+                refused::R_INVALID,
+                msg::words(format_args!("emit: piece {pieces} names no stream")),
+            ));
         }
-        let mut parts = parts.iter().copied();
-        let mut stream = stream;
-        for piece in [E_HEAD, E_BODY, E_TRAILERS, E_END] {
-            if pieces & piece == 0 {
-                continue;
-            }
-            let bytes = parts.next().unwrap_or_default();
-            // The head's flags travel in `arg` only when no body does. When E_END is in the set it is the
-            // end: the head is taken without SH_END_STREAM and the end follows as its own piece, which is
-            // the sequence this framer has always been given.
-            let flags = match piece {
-                E_HEAD if pieces & E_BODY != 0 => 0,
-                E_HEAD if pieces & E_END != 0 => arg & !SH_END_STREAM,
-                E_BODY | E_HEAD => arg,
-                _ => 0,
-            };
-            stream = self.one(stream, piece, flags, bytes, out)?;
-        }
-        self.pump(now, out, Flow::Emit(stream))
-    }
-
-    /// One piece on `stream`. Returns the stream it was for (the one a dialled head opened).
-    fn one<W: Answer>(
-        &mut self,
-        stream: u64,
-        piece: u32,
-        arg: u32,
-        bytes: &[u8],
-        out: &mut W,
-    ) -> Result<u64, Fail> {
-        let stream = match (self.role, piece, stream) {
-            (Role::Client, E_HEAD, 0) => {
-                let id = self.open_call(arg, bytes)?;
-                out.opened(id)?;
-                id
-            }
-            (Role::Server, _, 0) | (Role::Client, _, 0) => {
-                return Err(Fail::refused_because(
-                    refused::R_INVALID,
-                    msg::words(format_args!("emit: piece {piece} names no stream")),
-                ));
-            }
-            (Role::Server, ..) => {
-                self.answer(stream, piece, arg, bytes)?;
+        let stream = match self.role {
+            Role::Server => {
+                self.answer(stream, pieces, arg, parts)?;
                 stream
             }
-            (Role::Client, ..) => {
-                self.request(stream, piece, arg, bytes)?;
-                stream
-            }
+            Role::Client => self.request(stream, pieces, arg, parts, out)?,
         };
-        // A head stated as the end (SH_END_STREAM, with no E_END piece to follow) is core's end piece
-        // said the older way: the stream's end may be stated (rule L5).
-        if piece == E_HEAD && arg & SH_END_STREAM != 0 {
-            self.shared.lock().out.engine_end(stream, false);
-        }
-        Ok(stream)
+        self.pump(now, out, Flow::Emit(stream))
     }
 
     /// Core is closing the connection by its own decision (E_CLOSE): the goodbye on the wire is an h2
@@ -1081,94 +1047,32 @@ impl Session {
     }
 
     /// The accepted call `stream`'s reply, as core states it.
-    fn answer(&mut self, stream: u64, piece: u32, arg: u32, bytes: &[u8]) -> Result<(), Fail> {
-        let max = self.posture.max_message_bytes;
+    fn answer(&self, stream: u64, piece: u32, arg: u32, parts: &[&[u8]]) -> Result<(), Fail> {
         let mut g = self.shared.lock();
-        let Some(over) = g.servers.get(&stream).map(|call| call.over) else {
+        let Some(call) = g.servers.get(&stream) else {
             return late(stream, g.last);
         };
-        if over && piece != E_RESET && piece != E_REFUSE {
+        if call.deadline.is_some_and(|at| self.timer.now() >= at) {
+            g.expire(stream);
             return Ok(());
         }
-        if (piece == E_BODY && arg == 0)
-            || piece == E_END
-            || piece == E_RESET
-            || (piece == E_REFUSE && !over && (400..=599).contains(&(arg & 0xFFFF)))
-        {
-            note(&mut g.out, stream, piece, bytes.len(), true);
+        if piece & E_TOGETHER != 0 {
+            if call.over {
+                return Ok(());
+            }
+            let set = EmitSet::parse(piece, arg, parts)?;
+            return self.reply(&mut g, stream, set);
+        }
+        let over = call.over;
+        if piece == E_RESET {
+            g.out.engine_reset(stream);
+        } else if piece == E_REFUSE && !over && (400..=599).contains(&(arg & 0xFFFF)) {
+            g.out.engine_end(stream, true);
         }
         let Some(call) = g.servers.get_mut(&stream) else {
             return Ok(());
         };
         match piece {
-            E_HEAD => {
-                let head = parse_head(bytes)?;
-                let status = head.status.unwrap_or(200);
-                let status = u16::try_from(status)
-                    .ok()
-                    .and_then(|s| StatusCode::from_u16(s).ok())
-                    .ok_or_else(|| {
-                        Fail::refused_because(
-                            refused::R_INVALID,
-                            "emit: the head's status is not an HTTP status",
-                        )
-                    })?;
-                let mut fields = HeaderMap::new();
-                for (name, value) in &head.pairs {
-                    if not_the_cores(name) {
-                        continue;
-                    }
-                    let (n, v) = field(name, value)?;
-                    fields.append(n, v);
-                }
-                call.staged = Some((status, fields));
-                if arg & SH_END_STREAM != 0 {
-                    // A head that ends the stream states no status: an empty reply, closed as an
-                    // answer with no message.
-                    Self::finish(call, None);
-                    g.reap(stream);
-                }
-                Ok(())
-            }
-            E_BODY => {
-                if arg != 0 {
-                    return Err(Fail::refused_because(refused::R_INVALID, BODY_FLAGS));
-                }
-                let held = call.chan.queued();
-                // Failed here, the call is retired at once (as `fail_call` does): core, told of the
-                // reset, hears nothing more of the stream.
-                if held.saturating_add(bytes.len()) > stream_bound(max) {
-                    g.fail_call(stream, msg::RESOURCE_EXHAUSTED, OVER_BOUND, H2_CALM);
-                    return Ok(());
-                }
-                if let Err(bad) = call.frames.push(bytes) {
-                    g.fail_call(stream, bad.status(), &bad.to_string(), H2_INTERNAL);
-                    return Ok(());
-                }
-                call.commit();
-                if !bytes.is_empty() {
-                    call.chan
-                        .push(Frame::data(crate::chan::secure_bytes(bytes)));
-                }
-                Ok(())
-            }
-            E_TRAILERS => {
-                // The trailers are the unit that completes a gRPC reply (the frame that carries them
-                // carries END_STREAM): they wait for core's E_END (rule L8), which travels with them in
-                // one set unless core is holding the answer's completion.
-                call.trailers = Some(parse_trailers(bytes)?);
-                Ok(())
-            }
-            E_END => {
-                let trailers = call.trailers.take();
-                if call.frames.end().is_err() {
-                    g.fail_call(stream, msg::INTERNAL, REPLY_TRUNCATED, H2_INTERNAL);
-                    return Ok(());
-                }
-                Self::finish(call, trailers);
-                g.reap(stream);
-                Ok(())
-            }
             E_RESET => {
                 let mut fail_wire = None;
                 if arg == RESET_STALLED && !call.committed {
@@ -1209,6 +1113,7 @@ impl Session {
                 if !call.over {
                     call.chan.drop_queued();
                     let code = msg::status_of_refusal(status);
+                    let bytes = parts.first().copied().unwrap_or_default();
                     call.close(status_trailers(code, &core_text(bytes)), false);
                 }
                 call.req_done = true;
@@ -1234,6 +1139,69 @@ impl Session {
         }
     }
 
+    /// Apply a complete reply set. A malformed head is refused before any part is committed.
+    fn reply(&self, g: &mut Inner, stream: u64, set: EmitSet<'_>) -> Result<(), Fail> {
+        let max = self.posture.max_message_bytes;
+        let Some(call) = g.servers.get_mut(&stream) else {
+            return Ok(());
+        };
+        if let Some(head) = set.head {
+            let status = head.status.unwrap_or(200);
+            let status = u16::try_from(status)
+                .ok()
+                .and_then(|s| StatusCode::from_u16(s).ok())
+                .ok_or_else(|| {
+                    Fail::refused_because(
+                        refused::R_INVALID,
+                        "emit: the head's status is not an HTTP status",
+                    )
+                })?;
+            let mut fields = HeaderMap::new();
+            for (name, value) in &head.pairs {
+                if not_the_cores(name) {
+                    continue;
+                }
+                let (n, v) = field(name, value)?;
+                fields.append(n, v);
+            }
+            call.staged = Some((status, fields));
+        }
+        if let Some(bytes) = set.body {
+            g.out.given(stream, bytes.len());
+            let held = call.chan.queued();
+            // Failed here, the call is retired at once (as `fail_call` does): core, told of the
+            // reset, hears nothing more of the stream.
+            if held.saturating_add(bytes.len()) > stream_bound(max) {
+                g.fail_call(stream, msg::RESOURCE_EXHAUSTED, OVER_BOUND, H2_CALM);
+                return Ok(());
+            }
+            if let Err(bad) = call.frames.push(bytes) {
+                g.fail_call(stream, bad.status(), &bad.to_string(), H2_INTERNAL);
+                return Ok(());
+            }
+            call.commit();
+            if !bytes.is_empty() {
+                call.chan
+                    .push(Frame::data(crate::chan::secure_bytes(bytes)));
+            }
+        }
+        if let Some(trailers) = set.trailers {
+            // A reply's trailers carry END_STREAM on the wire, so wait for core's E_END (rule L8).
+            call.trailers = Some(trailers);
+        }
+        if set.end {
+            g.out.engine_end(stream, false);
+            if call.frames.end().is_err() {
+                g.fail_call(stream, msg::INTERNAL, REPLY_TRUNCATED, H2_INTERNAL);
+                return Ok(());
+            }
+            let trailers = call.trailers.take();
+            Self::finish(call, trailers);
+            g.reap(stream);
+        }
+        Ok(())
+    }
+
     /// End accepted call `call`'s reply: with `trailers` core stated, else the status its message
     /// bytes say. (Truncated bodies are caught via `fail_call` before calling `finish`.)
     fn finish(call: &mut Srv, trailers: Option<HeaderMap>) {
@@ -1248,14 +1216,14 @@ impl Session {
         // far end cannot read, so an orderly end states OK; a head that states another HTTP status is
         // no gRPC answer and is left as it is.
         // The head is read where it is: still staged, or already sent with a body.
-        let (status, stated) = match &call.staged {
+        let (status, mut closing) = match &call.staged {
             Some((status, fields)) => (*status, status_fields(fields)),
             None => call
                 .sent
-                .clone()
+                .take()
                 .unwrap_or_else(|| (StatusCode::OK, HeaderMap::new())),
         };
-        if status != StatusCode::OK {
+        if status != StatusCode::OK && !closing.contains_key(msg::GRPC_STATUS) {
             if let Some(trailers) = trailers {
                 call.close(trailers, true);
             } else {
@@ -1266,12 +1234,10 @@ impl Session {
             return;
         }
         // A head that states its own grpc-status keeps it: a staged head closes as the trailers-only
-        // answer it is, and a sent one has its status repeated as the trailers, not overwritten with OK.
-        let mut closing = if stated.contains_key(msg::GRPC_STATUS) {
-            stated
-        } else {
-            status_trailers(msg::OK, "")
-        };
+        // answer it is, and a committed one sends its saved status in the trailers.
+        closing
+            .entry(msg::GRPC_STATUS)
+            .or_insert(HeaderValue::from(msg::OK));
         // Core's own trailers go with the status.
         if let Some(trailers) = trailers {
             closing.extend(trailers);
@@ -1281,13 +1247,14 @@ impl Session {
 
     /// Open a dialled call from core's E_HEAD: the request, its body channel, its deadline, and the
     /// task that carries it. Answers the new stream's id.
-    fn open_call(&mut self, arg: u32, bytes: &[u8]) -> Result<u64, Fail> {
-        let head = parse_head(bytes)?;
+    fn open_call<W: Answer>(&self, head: &Head<'_>, out: &mut W) -> Result<u64, Fail> {
         let chan = Chan::default();
         let id = {
             let mut g = self.shared.lock();
-            let id = g.alloc();
-            // STREAM_OPENED is written in this same answer, ahead of every part: core knows the stream.
+            // Reserve the record before consuming an id, registering output or scheduling the request.
+            let id = g.last + 1;
+            out.opened(id)?;
+            g.last = id;
             g.out.open(id);
             g.out.told(id);
             g.clients.insert(
@@ -1307,7 +1274,7 @@ impl Session {
             .budget_ns
             .map_or(self.posture.timeout, Duration::from_nanos);
         let sleep = self.timer.sleep(budget);
-        let request = dialled_request(&head, &chan, &self.origin);
+        let request = dialled_request(head, &chan, &self.origin);
         let shared = self.shared.clone();
         let max = self.posture.max_message_bytes;
         match request {
@@ -1322,96 +1289,102 @@ impl Session {
                     .fail_dialled(id, false, msg::INTERNAL, &why);
             }
         }
-        if arg & SH_END_STREAM != 0 {
-            chan.end();
-        }
         Ok(id)
     }
 
-    /// A dialled call's request, as core states it.
-    fn request(&mut self, stream: u64, piece: u32, arg: u32, bytes: &[u8]) -> Result<(), Fail> {
-        let max = self.posture.max_message_bytes;
-        let mut g = self.shared.lock();
-        // Bytes past the length the head stated (`H_BODY_LEN`) are refused, not taken (nor counted as
-        // given): the request ends at that length, so they would never reach the far end.
-        if piece == E_BODY
-            && g.clients
-                .get(&stream)
-                .and_then(|call| call.left)
-                .is_some_and(|left| bytes.len() as u64 > left)
-        {
-            return Err(Fail::refused_because(refused::R_INVALID, BODY_PAST_LENGTH));
+    /// Validate the whole request set before opening a stream or accounting for any body bytes.
+    fn request<W: Answer>(
+        &self,
+        stream: u64,
+        pieces: u32,
+        arg: u32,
+        parts: &[&[u8]],
+        out: &mut W,
+    ) -> Result<u64, Fail> {
+        let mut left = None;
+        if stream != 0 {
+            let mut g = self.shared.lock();
+            let Some(call) = g.clients.get(&stream) else {
+                late(stream, g.last)?;
+                // The answer may have retired the call before core acknowledged its wire end.
+                if pieces & E_END != 0 {
+                    g.out.engine_end(stream, false);
+                } else if matches!(pieces, E_RESET | E_REFUSE) {
+                    g.out.engine_reset(stream);
+                }
+                return Ok(stream);
+            };
+            if matches!(pieces, E_RESET | E_REFUSE) {
+                g.out.engine_reset(stream);
+                if let Some(call) = g.retire_dialled(stream) {
+                    call.chan.reset();
+                }
+                return Ok(stream);
+            }
+            if pieces & E_HEAD != 0 || pieces & E_TOGETHER == 0 {
+                return Err(bad_head("unexpected piece on an open gRPC request"));
+            }
+            if pieces & E_TRAILERS != 0 && call.chan.ended() {
+                return Err(bad_head("the request ended before its trailers"));
+            }
+            left = call.left;
         }
-        note(&mut g.out, stream, piece, bytes.len(), false);
-        let Some(call) = g.clients.get_mut(&stream) else {
-            return late(stream, g.last);
+        let set = EmitSet::parse(pieces, arg, parts)?;
+        if let Some(head) = &set.head {
+            left = head.body_len;
+        }
+        if let (Some(owed), Some(body)) = (left, set.body) {
+            left = Some(
+                owed.checked_sub(body.len() as u64)
+                    .ok_or_else(|| Fail::refused_because(refused::R_INVALID, BODY_PAST_LENGTH))?,
+            );
+        }
+        if (set.end || set.trailers.is_some()) && left.is_some_and(|n| n != 0) {
+            return Err(bad_head("the request ends before its stated body length"));
+        }
+        let stream = match &set.head {
+            Some(head) => self.open_call(head, out)?,
+            None => stream,
         };
-        match piece {
-            E_BODY => {
-                if arg != 0 {
-                    return Err(Fail::refused_because(refused::R_INVALID, BODY_FLAGS));
-                }
-                if call.chan.queued().saturating_add(bytes.len()) > stream_bound(max) {
-                    g.fail_dialled(stream, false, msg::RESOURCE_EXHAUSTED, OVER_BOUND);
-                    return Ok(());
-                }
-                if let Err(bad) = call.frames.push(bytes) {
-                    g.fail_dialled(stream, false, bad.status(), &bad.to_string());
-                    return Ok(());
-                }
-                if !bytes.is_empty() {
-                    call.chan
-                        .push(Frame::data(crate::chan::secure_bytes(bytes)));
-                }
-                let ended = match &mut call.left {
-                    Some(left) => {
-                        *left = left.saturating_sub(bytes.len() as u64);
-                        *left == 0
-                    }
-                    None => false,
-                };
-                if ended {
-                    // The stated length is the body's end: it must fall between messages, as E_END's.
-                    if let Err(bad) = call.frames.end() {
-                        g.fail_dialled(stream, false, bad.status(), &bad.to_string());
-                        return Ok(());
-                    }
-                    call.chan.end();
-                }
-                Ok(())
+        let mut g = self.shared.lock();
+        let Inner { clients, out, .. } = &mut *g;
+        let Some(call) = clients.get_mut(&stream) else {
+            // An unbuildable request has already failed the call.
+            return Ok(stream);
+        };
+        if let Some(bytes) = set.body {
+            out.given(stream, bytes.len());
+            if call.chan.queued().saturating_add(bytes.len())
+                > stream_bound(self.posture.max_message_bytes)
+            {
+                g.fail_dialled(stream, false, msg::RESOURCE_EXHAUSTED, OVER_BOUND);
+                return Ok(stream);
             }
-            E_TRAILERS => {
-                // Trailers end the request: it must end between messages, as at E_END.
-                if let Err(bad) = call.frames.end() {
-                    g.fail_dialled(stream, false, bad.status(), &bad.to_string());
-                    return Ok(());
-                }
-                let trailers = parse_trailers(bytes)?;
-                call.chan.push(Frame::trailers(trailers));
-                call.chan.end();
-                Ok(())
+            if let Err(bad) = call.frames.push(bytes) {
+                g.fail_dialled(stream, false, bad.status(), &bad.to_string());
+                return Ok(stream);
             }
-            E_END => {
-                if let Err(bad) = call.frames.end() {
-                    g.fail_dialled(stream, false, bad.status(), &bad.to_string());
-                    return Ok(());
-                }
-                call.chan.end();
-                Ok(())
+            if !bytes.is_empty() {
+                call.chan
+                    .push(Frame::data(crate::chan::secure_bytes(bytes)));
             }
-            E_RESET | E_REFUSE => {
-                call.chan.reset();
-                // The call's task is woken to let the far end's answer go: core hears no more of it.
-                g.retire_dialled(stream);
-                Ok(())
-            }
-            other => Err(Fail::refused_because(
-                refused::R_INVALID,
-                msg::words(format_args!(
-                    "emit: piece {other} is not one a gRPC request takes"
-                )),
-            )),
+            call.left = left;
         }
+        if set.end {
+            out.engine_end(stream, false);
+        }
+        // Exact length closes the request only after any trailers in this set have been queued.
+        if set.end || set.trailers.is_some() || (set.body.is_some() && left == Some(0)) {
+            if let Err(bad) = call.frames.end() {
+                g.fail_dialled(stream, false, bad.status(), &bad.to_string());
+                return Ok(stream);
+            }
+            if let Some(trailers) = set.trailers {
+                call.chan.push(Frame::trailers(trailers));
+            }
+            call.chan.end();
+        }
+        Ok(stream)
     }
 
     /// Run the tasks, then write what they produced.
@@ -1729,6 +1702,7 @@ impl Ctx {
         };
         // The reply's frames are labelled by wire stream; core knows the call by the number given here.
         let wire = req.body().wire_stream();
+        let expires = timeout.map(|ns| self.timer.now() + Duration::from_nanos(ns));
         let id = {
             let mut g = self.shared.lock();
             let id = g.alloc();
@@ -1750,6 +1724,7 @@ impl Ctx {
                     req_done: false,
                     reply_done: false,
                     frames: FrameCheck::new(self.max),
+                    deadline: expires,
                     watch: None,
                     reader: None,
                     trailers: None,
@@ -1766,8 +1741,8 @@ impl Ctx {
             req.into_body(),
             self.max,
         )));
-        if let Some(ns) = timeout {
-            let sleep = self.timer.sleep(Duration::from_nanos(ns));
+        if let Some(at) = expires {
+            let sleep = self.timer.sleep_until(at);
             self.exec
                 .execute(Box::pin(deadline(self.shared.clone(), id, sleep)));
         }
@@ -1790,11 +1765,7 @@ fn closed_fields(code: u16, why: &str) -> HeaderMap {
 /// `grpc-status-details-bin`.
 fn status_fields(fields: &HeaderMap) -> HeaderMap {
     let mut status = HeaderMap::new();
-    for name in [
-        msg::GRPC_STATUS,
-        msg::GRPC_MESSAGE,
-        "grpc-status-details-bin",
-    ] {
+    for name in [msg::GRPC_STATUS, msg::GRPC_MESSAGE, GRPC_STATUS_DETAILS] {
         for value in fields.get_all(name) {
             status.append(HeaderName::from_static(name), value.clone());
         }
@@ -1846,25 +1817,34 @@ const NOT_SENT: &str = "the call ended before it was sent";
 const BODY_FLAGS: &str = "emit: a gRPC stream is a byte stream, so a body piece states no flags";
 const BODY_PAST_LENGTH: &str = "emit: the body runs past the length its head stated";
 
-/// The pieces of a dialled set after its head, checked before the head opens a call: a set refused
-/// part way through would leave a call open toward the far end that core, told the emit failed,
-/// never hears of. What `Session::request` refuses of a call just opened is checked here.
-fn check_dial_set(pieces: u32, arg: u32, parts: &[&[u8]]) -> Result<(), Fail> {
-    let part = |at: usize| parts.get(at).copied().unwrap_or_default();
-    if pieces & E_BODY != 0 {
-        if arg != 0 {
+/// One emit in wire order. Parse all fallible metadata before either direction takes any bytes.
+struct EmitSet<'a> {
+    head: Option<Head<'a>>,
+    body: Option<&'a [u8]>,
+    trailers: Option<HeaderMap>,
+    end: bool,
+}
+
+impl<'a> EmitSet<'a> {
+    fn parse(pieces: u32, arg: u32, parts: &[&'a [u8]]) -> Result<Self, Fail> {
+        let mut parts = parts.iter().copied();
+        let mut part = |piece: u32| (pieces & piece != 0).then(|| parts.next().unwrap_or_default());
+        let head = part(E_HEAD).map(parse_head).transpose()?;
+        let body = part(E_BODY);
+        if body.is_some() && arg != 0 {
             return Err(Fail::refused_because(refused::R_INVALID, BODY_FLAGS));
         }
-        let stated = parse_head(part(0))?.body_len;
-        if stated.is_some_and(|len| part(1).len() as u64 > len) {
-            return Err(Fail::refused_because(refused::R_INVALID, BODY_PAST_LENGTH));
-        }
+        let trailers = part(E_TRAILERS).map(parse_trailers).transpose()?;
+        // With a body, arg carries body flags. Otherwise a head may state the end itself.
+        let end =
+            pieces & E_END != 0 || (head.is_some() && body.is_none() && arg & SH_END_STREAM != 0);
+        Ok(Self {
+            head,
+            body,
+            trailers,
+            end,
+        })
     }
-    if pieces & E_TRAILERS != 0 {
-        // The trailers' part follows the head's and, when the set has one, the body's.
-        parse_trailers(part(1 + usize::from(pieces & E_BODY != 0)))?;
-    }
-    Ok(())
 }
 
 /// `text` core wrote for a refusal, cut to what a `grpc-message` should carry: its lossy UTF-8 reading
@@ -2266,10 +2246,10 @@ async fn read_request(shared: Arc<Shared>, id: u64, mut body: Incoming, max: usi
     loop {
         // A call retired while this waits (core reset or refused it, or it failed) wakes it, and the
         // request is let go of.
-        let read = unless_retired(|waker| shared.keep_reader(id, waker), async {
-            poll_fn(|cx| shared.gate(id, cx)).await;
-            poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await
-        })
+        let read = unless_retired(
+            |waker| shared.keep_reader(id, waker),
+            shared.next_frame(id, &mut body),
+        )
         .await;
         let Some(next) = read else {
             return;
@@ -2331,9 +2311,7 @@ async fn deadline(shared: Arc<Shared>, id: u64, mut sleep: Pin<Box<dyn Sleep>>) 
     })
     .await;
     if expired {
-        shared
-            .lock()
-            .fail_call(id, msg::DEADLINE_EXCEEDED, DEADLINE_TEXT, H2_CANCEL);
+        shared.lock().expire(id);
     }
 }
 
@@ -2446,10 +2424,7 @@ async fn run_call(
     loop {
         let read = within(
             &mut sleep,
-            unless_retired(live, async {
-                poll_fn(|cx| shared.gate(id, cx)).await;
-                poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await
-            }),
+            unless_retired(live, shared.next_frame(id, &mut body)),
         )
         .await;
         let next = match read {
@@ -2621,6 +2596,25 @@ fn dial_bad_text(e: &msg::Bad) -> String {
 #[cfg(test)]
 mod dialled_trailer_tests {
     use super::*;
+
+    #[test]
+    fn a_pending_frame_read_rechecks_the_gate_when_woken() {
+        let shared = Shared::new(MemIo::new().labels());
+        let chan = Chan::default();
+        let mut body = chan.body();
+        let mut read = std::pin::pin!(shared.next_frame(1, &mut body));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+        shared.lock().held = INBOUND_HIGH_WATER;
+        chan.push(Frame::data(Bytes::from_static(b"ready")));
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+        assert!(shared.lock().gate.contains_key(&1));
+        shared.lock().held = 0;
+        assert!(matches!(
+            read.as_mut().poll(&mut cx),
+            Poll::Ready(Some(Ok(_)))
+        ));
+    }
 
     fn insert_dialled(shared: &Shared, id: u64) {
         let mut g = shared.lock();
