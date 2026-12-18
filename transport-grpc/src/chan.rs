@@ -26,6 +26,14 @@ pub(crate) const STREAM_HIGH_WATER: usize = 1 << 20;
 /// (STREAM_WRITABLE).
 pub(crate) const STREAM_LOW_WATER: usize = 256 * 1024;
 
+/// Per-frame accounting overhead charged against the outbound queue bound alongside payload bytes
+/// (mirrors `EVENT_COST` on the inbound queue so many tiny frames cannot exceed the memory budget).
+const FRAME_COST: usize = 64;
+
+fn frame_cost(frame: &Frame<Bytes>) -> usize {
+    FRAME_COST + frame.data_ref().map_or(0, Bytes::len)
+}
+
 #[derive(Default)]
 struct State {
     frames: VecDeque<Frame<Bytes>>,
@@ -131,9 +139,7 @@ impl Chan {
             wipe_frame(frame);
             return;
         }
-        if let Some(data) = frame.data_ref() {
-            s.queued += data.len();
-        }
+        s.queued += frame_cost(&frame);
         s.frames.push_back(frame);
         if let Some(waker) = s.waker.take() {
             waker.wake();
@@ -169,10 +175,14 @@ impl Chan {
         }
     }
 
-    /// Reset the stream unless its body was already ended: a request core finished is left to go out
-    /// whole.
+    /// Reset the stream unless its body was already ended and fully taken by `hyper` (no queued
+    /// frames and no frame still held in hand): a request already handed on is left to go out whole.
     pub(crate) fn cancel_if_open(&self) {
-        if !self.state().ended {
+        let drained = {
+            let s = self.state();
+            s.ended && s.frames.is_empty() && s.in_hand == 0
+        };
+        if !drained {
             self.reset();
         }
     }
@@ -218,7 +228,7 @@ impl Chan {
         let mut s = self.state();
         // The connection dropped the body, and with it any frame it held.
         s.in_hand = 0;
-        if !(s.gone || s.ended && s.frames.is_empty()) {
+        if !(s.gone || (!s.reset && s.ended && s.frames.is_empty())) {
             s.gone = true;
             if let Some(session) = s.session.upgrade() {
                 session.reply_dropped();
@@ -262,9 +272,11 @@ impl Body for ChanBody {
             return Poll::Ready(Some(Err(h2::Error::from(h2::Reason::CANCEL))));
         }
         if let Some(frame) = s.frames.pop_front() {
-            if let Some(data) = frame.data_ref() {
-                s.queued -= data.len();
-                s.in_hand = data.len();
+            let cost = frame_cost(&frame);
+            s.queued -= cost;
+            s.in_hand = cost;
+            if s.waker.as_ref().is_none_or(|w| !w.will_wake(cx.waker())) {
+                s.waker = Some(cx.waker().clone());
             }
             return Poll::Ready(Some(Ok(frame)));
         }
@@ -403,5 +415,78 @@ mod tests {
         let data = frame.into_data().expect("data frame");
         assert_eq!(data.as_ref(), payload);
         assert_eq!(data.slice(9..13).as_ref(), b"grpc");
+        assert!(
+            secure_bytes(payload).try_into_mut().is_err(),
+            "secure_bytes must remain owner-backed so drop wipes the allocation"
+        );
+    }
+
+    #[test]
+    fn small_frames_charge_per_frame_cost_toward_high_water() {
+        let chan = Chan::default();
+        let tiny = [0_u8, 0, 0, 0, 0];
+        let mut pushed = 0_usize;
+        while !chan.announce_full() {
+            chan.push(Frame::data(secure_bytes(&tiny)));
+            pushed += 1;
+            assert!(
+                pushed <= STREAM_HIGH_WATER / FRAME_COST + 1,
+                "many tiny frames bypassed STREAM_HIGH_WATER"
+            );
+        }
+        assert!(pushed * tiny.len() < STREAM_HIGH_WATER / 8);
+
+        let mut body = chan.body();
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        while let Poll::Ready(Some(Ok(_))) = Pin::new(&mut body).poll_frame(&mut cx) {}
+        assert!(chan.writable_ready());
+    }
+
+    #[test]
+    fn cancel_if_open_resets_ended_channel_unless_drained_and_taken() {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // Ended with queued frame still waiting: reset drops the queued frame.
+        let chan = Chan::default();
+        chan.push(Frame::data(Bytes::from_static(b"queued")));
+        chan.end();
+        chan.cancel_if_open();
+        assert_eq!(chan.queued(), 0);
+        let mut body = chan.body();
+        assert!(matches!(
+            Pin::new(&mut body).poll_frame(&mut cx),
+            Poll::Ready(Some(Err(_)))
+        ));
+
+        // Ended with one frame held in hand by hyper: reset marks the channel reset.
+        let chan = Chan::default();
+        chan.push(Frame::data(Bytes::from_static(b"in-hand")));
+        chan.end();
+        let mut body = chan.body();
+        assert!(matches!(
+            Pin::new(&mut body).poll_frame(&mut cx),
+            Poll::Ready(Some(Ok(_)))
+        ));
+        chan.cancel_if_open();
+        assert!(matches!(
+            Pin::new(&mut body).poll_frame(&mut cx),
+            Poll::Ready(Some(Err(_)))
+        ));
+
+        // Ended and fully polled to None: cancel_if_open leaves the body clean.
+        let chan = Chan::default();
+        chan.end();
+        let mut body = chan.body();
+        assert!(matches!(
+            Pin::new(&mut body).poll_frame(&mut cx),
+            Poll::Ready(None)
+        ));
+        chan.cancel_if_open();
+        assert!(matches!(
+            Pin::new(&mut body).poll_frame(&mut cx),
+            Poll::Ready(None)
+        ));
     }
 }

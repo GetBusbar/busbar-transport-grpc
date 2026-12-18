@@ -53,19 +53,25 @@ fn message(payload: &[u8]) -> Vec<u8> {
 
 /// A gRPC request's headers on `id`.
 fn call(id: u32, path: &str, extra: &[(&str, &str)], flags: u8) -> Vec<u8> {
+    let content_type = extra
+        .iter()
+        .find(|(n, _)| *n == "content-type")
+        .map_or("application/grpc", |(_, v)| *v);
     let mut block = Vec::new();
     for (n, v) in [
         (":method", "POST"),
         (":scheme", "http"),
         (":path", path),
         (":authority", "svc.test"),
-        ("content-type", "application/grpc"),
+        ("content-type", content_type),
         ("te", "trailers"),
     ] {
         block.extend(lit(n, v));
     }
     for (n, v) in extra {
-        block.extend(lit(n, v));
+        if *n != "content-type" {
+            block.extend(lit(n, v));
+        }
     }
     h2(HEADERS, END_HEADERS | flags, id, &block)
 }
@@ -164,7 +170,7 @@ fn the_wire_is_the_recorded_golden() {
     more.extend(h2(DATA, 0, 3, &whole[..9]));
     more.extend(h2(PING, 0, 0, &[1, 2, 3, 4, 5, 6, 7, 8]));
     let rest = h2(DATA, END_STREAM, 3, &whole[9..]);
-    // Three calls that core answers in three other ways, and one it never does.
+    // Three calls that core answers in three other ways, one refused by the framer, and one that truncates.
     let mut calls = call(5, "/pkg.Svc/Refused", &[], END_STREAM);
     calls.extend(call(7, "/pkg.Svc/Reset", &[], 0));
     calls.extend(call(9, "/pkg.Svc/Empty", &[], END_STREAM));
@@ -174,6 +180,7 @@ fn the_wire_is_the_recorded_golden() {
         &[("content-type", "text/plain")],
         END_STREAM,
     ));
+    calls.extend(call(13, "/pkg.Svc/Truncated", &[], END_STREAM));
 
     let reply_head = status_head(200, &[("x-served", "1"), ("content-type", "ignored")]);
     let reply = message(b"pong");
@@ -224,7 +231,7 @@ fn the_wire_is_the_recorded_golden() {
         emit!(2, tp::E_BODY, 0, &[&reply]),
         emit!(2, tp::E_BODY, 0, &[&reply]),
         emit!(2, tp::E_TRAILERS | tp::E_END, 0, &[&failed, &[]]),
-        // Call 3 is refused, call 4 reset, call 5 is an empty answer, call 6 was refused by the framer.
+        // Call 3 is refused, call 4 reset, call 5 is an empty answer, `/pkg.Svc/Bad` was refused 415 by the framer, and call 6 truncates.
         emit!(3, tp::E_REFUSE, 503, &[b"busy"]),
         emit!(4, tp::E_RESET, tp::RESET_STALLED, &[]),
         emit!(5, tp::E_HEAD, tp::SH_END_STREAM, &[&reply_head]),
