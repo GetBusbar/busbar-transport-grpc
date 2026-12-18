@@ -248,6 +248,18 @@ struct Seen {
     trailers: Option<HeaderMap>,
     ended: bool,
     error: Option<String>,
+    reset_reason: Option<h2::Reason>,
+}
+
+fn h2_reason(e: &(dyn std::error::Error + 'static)) -> Option<h2::Reason> {
+    let mut at = Some(e);
+    while let Some(err) = at {
+        if let Some(h) = err.downcast_ref::<h2::Error>() {
+            return h.reason();
+        }
+        at = err.source();
+    }
+    None
 }
 
 type Shared<T> = Arc<Mutex<T>>;
@@ -288,6 +300,9 @@ impl Call {
     }
     fn error(&self) -> Option<String> {
         lock(&self.seen).error.clone()
+    }
+    fn reset_reason(&self) -> Option<h2::Reason> {
+        lock(&self.seen).reset_reason
     }
 }
 
@@ -354,7 +369,11 @@ impl PeerClient {
                     s.headers = Some(parts.headers);
                     s.body = Some(body);
                 }
-                Err(e) => lock(&record).error = Some(e.to_string()),
+                Err(e) => {
+                    let mut s = lock(&record);
+                    s.reset_reason = h2_reason(&e);
+                    s.error = Some(e.to_string());
+                }
             }
         });
         Call { request, seen }
@@ -384,7 +403,9 @@ impl PeerClient {
                         }
                     },
                     Some(Err(e)) => {
-                        lock(&seen).error = Some(e.to_string());
+                        let mut s = lock(&seen);
+                        s.reset_reason = h2_reason(&e);
+                        s.error = Some(e.to_string());
                         break;
                     }
                     None => break,
@@ -1486,6 +1507,7 @@ fn an_accepted_call_core_resets_before_any_head_is_reset_for_the_far_end_too() {
     wire.peer.read(&call);
     wire.settle();
     assert!(call.error().is_some(), "the far end's call was reset");
+    assert_eq!(call.reset_reason(), Some(h2::Reason::CANCEL));
     assert_eq!(call.status(), None);
 }
 
@@ -2887,4 +2909,497 @@ fn a_dialled_body_past_its_stated_length_is_refused_not_dropped() {
     wire.settle();
     assert_eq!(lock(&wire.peer.seen).len(), 1);
     assert_eq!(status_told(&wire.core, stream).as_deref(), Some("0"));
+}
+
+// ---- regressions of the 1fc5ec7 audit's fixes ----
+
+fn h2_frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+    let n = payload.len() as u32;
+    let mut f = vec![(n >> 16) as u8, (n >> 8) as u8, n as u8, kind, flags];
+    f.extend_from_slice(&stream.to_be_bytes());
+    f.extend_from_slice(payload);
+    f
+}
+
+fn collect_reply(
+    out: &Reply,
+    peer: &mut MemIo,
+    core: &mut Vec<Raw>,
+    ends: &mut Vec<(u64, u32)>,
+) -> (Vec<u8>, Option<u64>) {
+    for (tg, body) in recs(out.as_bytes()) {
+        if tg == tag::WIRE_END {
+            let stream = u64::from_le_bytes(body[..8].try_into().unwrap());
+            let how = u32::from_le_bytes(body[8..12].try_into().unwrap());
+            ends.push((stream, how));
+        }
+    }
+    let mut written = Vec::new();
+    let mut wake = None;
+    for (tg, body) in read(out) {
+        if tg == WRITE {
+            if !body.is_empty() {
+                peer.feed(&body);
+                written.extend_from_slice(&body);
+            }
+        } else if tg == tag::WAKE_AT {
+            let at = Rec {
+                tag: tg,
+                body: &body,
+            }
+            .pod::<WakeAt>()
+            .unwrap();
+            wake = Some(at.mono_ns);
+        } else {
+            core.push((tg, body));
+        }
+    }
+    (written, wake)
+}
+
+#[test]
+fn peer_reset_on_open_accepted_request_emits_wire_end_failed_and_empties_output() {
+    let mut wire = ServerWire::new(posture());
+    let call = wire.peer.call("POST", "/svc.Echo/Call", GRPC);
+    let stream = wire.stream();
+    wire.take();
+
+    let mut out = Reply::new();
+    wire.session
+        .ingest(
+            &h2_frame(0x3, 0, 1, &11_u32.to_be_bytes()),
+            wire.now,
+            &mut out,
+        )
+        .unwrap();
+    let mut ends = Vec::new();
+    collect_reply(&out, &mut wire.peer.io, &mut wire.core, &mut ends);
+    settle(
+        &mut wire.session,
+        &mut wire.peer.io,
+        wire.now,
+        &mut wire.core,
+        &mut ends,
+        false,
+    );
+
+    let reset = wire
+        .core
+        .iter()
+        .find_map(|(tg, body)| {
+            (*tg == tag::STREAM_RESET).then(|| Rec { tag: *tg, body }.pod::<StreamReset>().unwrap())
+        })
+        .expect("STREAM_RESET for reset request");
+    assert_eq!(reset.stream, stream);
+    assert_eq!(reset.code, 11);
+    assert!(
+        ends.contains(&(stream, 3)),
+        "expected WIRE_END failed: {ends:?}"
+    );
+    assert_eq!(wire.session.open_output_streams(), 0);
+    assert_eq!(wire.session.wire_servers_len(), 0);
+    drop(call);
+}
+
+#[test]
+fn revoked_close_with_200_open_calls_writes_unauthenticated_and_goaway_in_close_answer() {
+    const CALLS: usize = 200;
+    let mut wire = ServerWire::new(posture());
+    wire.settle();
+
+    let mut headers = GRPC.to_vec();
+    headers.push(("grpc-timeout", "30S"));
+    let calls: Vec<Call> = (0..CALLS)
+        .map(|_| wire.peer.call("POST", "/svc.Echo/Call", &headers))
+        .collect();
+    wire.settle();
+    let opened = wire
+        .core
+        .iter()
+        .filter(|(tg, _)| *tg == tag::STREAM_HEAD)
+        .count();
+    assert_eq!(opened, CALLS);
+    wire.take();
+
+    let mut out = Reply::new();
+    wire.session
+        .emit(0, E_CLOSE, CR_REVOKED, &[b""], wire.now, &mut out)
+        .unwrap();
+    let got = read(&out);
+    assert_eq!(got.last().map(|(tg, _)| *tg), Some(tag::CLOSE));
+    assert!(got.iter().all(|(tg, _)| *tg != tag::WAKE_AT));
+    let written: Vec<u8> = got
+        .iter()
+        .filter(|(tg, _)| *tg == WRITE)
+        .flat_map(|(_, body)| body.clone())
+        .collect();
+    let types = frame_types(&written);
+    assert!(types.contains(&0x7), "expected GOAWAY frame: {types:?}");
+    assert_eq!(
+        types.iter().filter(|&&t| t == 0x1).count(),
+        CALLS,
+        "every open call must receive its UNAUTHENTICATED HEADERS before CLOSE"
+    );
+
+    wire.peer.io.feed(&written);
+    for call in &calls {
+        wire.peer.read(call);
+    }
+    wire.settle();
+    for (idx, call) in calls.iter().enumerate() {
+        assert_eq!(
+            call.header("grpc-status").as_deref(),
+            Some("16"),
+            "call {idx}"
+        );
+    }
+}
+
+#[test]
+fn accepted_call_with_queued_reply_after_end_handles_peer_cancel_and_deadline() {
+    // Peer cancels after E_END while the reply is still queued behind the peer's flow window.
+    let mut wire = ServerWire::new(posture());
+    let call = wire.peer.call("POST", "/svc.Echo/Call", GRPC);
+    call.request.end();
+    let stream = wire.stream();
+    wire.emit(stream, E_HEAD, 0, &status_head(200, &[]))
+        .unwrap();
+    let piece = frame(&vec![0xAB; 64 * 1024]);
+    for _ in 0..64 {
+        let answer = wire.emit(stream, E_BODY, 0, &piece).unwrap();
+        wire.settle();
+        if answer.iter().any(|(tg, _)| *tg == tag::STREAM_FULL) {
+            break;
+        }
+    }
+    wire.emit(
+        stream,
+        E_TRAILERS,
+        0,
+        &trailers_bytes(&[("grpc-status", "0")]),
+    )
+    .unwrap();
+    wire.settle();
+    assert_eq!(wire.session.open_output_streams(), 1);
+    assert_eq!(wire.session.wire_servers_len(), 1);
+
+    let mut out = Reply::new();
+    wire.session
+        .ingest(
+            &h2_frame(0x3, 0, 1, &8_u32.to_be_bytes()),
+            wire.now,
+            &mut out,
+        )
+        .unwrap();
+    let mut ends = Vec::new();
+    collect_reply(&out, &mut wire.peer.io, &mut wire.core, &mut ends);
+    settle(
+        &mut wire.session,
+        &mut wire.peer.io,
+        wire.now,
+        &mut wire.core,
+        &mut ends,
+        false,
+    );
+    assert!(
+        ends.contains(&(stream, 3)),
+        "expected WIRE_END failed: {ends:?}"
+    );
+    assert_eq!(wire.session.open_output_streams(), 0);
+    assert_eq!(wire.session.wire_servers_len(), 0);
+    assert_eq!(wire.session.failed_len(), 0);
+    drop(call);
+
+    // Deadline expires after E_END while reply is queued, then peer resets: failed/servers clean up.
+    let mut wire = ServerWire::new(posture());
+    let mut headers = GRPC.to_vec();
+    headers.push(("grpc-timeout", "50m"));
+    let call = wire.peer.call("POST", "/svc.Echo/Call", &headers);
+    call.request.end();
+    let stream = wire.stream();
+    wire.emit(stream, E_HEAD, 0, &status_head(200, &[]))
+        .unwrap();
+    for _ in 0..64 {
+        let answer = wire.emit(stream, E_BODY, 0, &piece).unwrap();
+        wire.settle();
+        if answer.iter().any(|(tg, _)| *tg == tag::STREAM_FULL) {
+            break;
+        }
+    }
+    wire.emit(
+        stream,
+        E_TRAILERS,
+        0,
+        &trailers_bytes(&[("grpc-status", "0")]),
+    )
+    .unwrap();
+    wire.settle();
+    wire.advance(100_000_000);
+    wire.settle();
+    let mut out = Reply::new();
+    wire.session
+        .ingest(
+            &h2_frame(0x3, 0, 1, &8_u32.to_be_bytes()),
+            wire.now,
+            &mut out,
+        )
+        .unwrap();
+    let mut ends = Vec::new();
+    collect_reply(&out, &mut wire.peer.io, &mut wire.core, &mut ends);
+    settle(
+        &mut wire.session,
+        &mut wire.peer.io,
+        wire.now,
+        &mut wire.core,
+        &mut ends,
+        false,
+    );
+    assert_eq!(wire.session.open_output_streams(), 0);
+    assert_eq!(wire.session.wire_servers_len(), 0);
+    assert_eq!(wire.session.failed_len(), 0);
+    drop(call);
+}
+
+#[test]
+fn a_reply_ending_inside_a_message_tells_core_reset_and_fails_wire_output() {
+    let mut wire = ServerWire::new(posture());
+    let call = wire.peer.call("POST", "/svc.Echo/Call", GRPC);
+    call.request.end();
+    let stream = wire.stream();
+    wire.take();
+
+    let head = status_head(200, &[]);
+    let half = &frame(b"0123456789")[..4];
+    let trailers = trailers_bytes(&[("grpc-status", "0")]);
+    let mut out = Reply::new();
+    wire.session
+        .emit(
+            stream,
+            E_HEAD | E_BODY | E_TRAILERS | E_END,
+            0,
+            &[head.as_slice(), half, trailers.as_slice(), b""],
+            wire.now,
+            &mut out,
+        )
+        .unwrap();
+    let mut ends = Vec::new();
+    collect_reply(&out, &mut wire.peer.io, &mut wire.core, &mut ends);
+    settle(
+        &mut wire.session,
+        &mut wire.peer.io,
+        wire.now,
+        &mut wire.core,
+        &mut ends,
+        false,
+    );
+    wire.peer.read(&call);
+    settle(
+        &mut wire.session,
+        &mut wire.peer.io,
+        wire.now,
+        &mut wire.core,
+        &mut ends,
+        false,
+    );
+
+    assert_eq!(call.trailer("grpc-status").as_deref(), Some("13"));
+    let reset = wire
+        .core
+        .iter()
+        .find_map(|(tg, body)| {
+            (*tg == tag::STREAM_RESET).then(|| Rec { tag: *tg, body }.pod::<StreamReset>().unwrap())
+        })
+        .expect("core must hear STREAM_RESET on truncated reply");
+    assert_eq!((reset.stream, reset.code), (stream, 2));
+    assert!(
+        ends.contains(&(stream, 3)),
+        "expected WIRE_END failed: {ends:?}"
+    );
+}
+
+#[test]
+fn closing_a_dialled_conn_with_calls_in_flight_writes_goaway() {
+    let mut wire = ClientWire::new(false);
+    let stream = wire.open(&dial_head(None));
+    wire.send(stream, E_END, b"");
+    wire.settle();
+    assert_eq!(lock(&wire.peer.seen).len(), 1);
+
+    let mut out = Reply::new();
+    wire.session
+        .emit(0, E_CLOSE, 0, &[b""], wire.now, &mut out)
+        .unwrap();
+    let got = read(&out);
+    assert_eq!(got.last().map(|(tg, _)| *tg), Some(tag::CLOSE));
+    assert!(got.iter().all(|(tg, _)| *tg != tag::WAKE_AT));
+    let written: Vec<u8> = got
+        .iter()
+        .filter(|(tg, _)| *tg == WRITE)
+        .flat_map(|(_, body)| body.clone())
+        .collect();
+    let types = frame_types(&written);
+    assert!(types.contains(&0x7), "expected GOAWAY frame: {types:?}");
+    assert!(
+        types.contains(&0x3),
+        "expected RST_STREAM for in-flight call: {types:?}"
+    );
+}
+
+#[test]
+fn a_backlogged_accepted_session_refuses_new_calls_unavailable_without_telling_core() {
+    let mut wire = ServerWire::new(posture());
+    wire.settle();
+
+    let call1 = wire.peer.call("POST", "/svc.Echo/Fill", GRPC);
+    call1
+        .request
+        .push(Frame::data(Bytes::from(frame(&vec![1_u8; (1 << 20) - 5]))));
+    call1.request.end();
+    let bytes1 = peer_bytes(&mut wire.peer.io, wire.now);
+
+    let mut full = busbar_plugin_sdk::typed::transport::Backlog::new();
+    busbar_plugin_sdk::typed::transport::Sink::part(
+        &mut full,
+        0,
+        0,
+        &vec![0_u8; (16 << 20) - 4096],
+    )
+    .unwrap();
+    wire.session.ingest(&bytes1, wire.now, &mut full).unwrap();
+
+    let call2 = wire.peer.call("POST", "/svc.Echo/Backlogged", GRPC);
+    call2.request.end();
+    let bytes2 = peer_bytes(&mut wire.peer.io, wire.now);
+
+    let mut out2 = Reply::new();
+    wire.session.ingest(&bytes2, wire.now, &mut out2).unwrap();
+    let mut core2 = Vec::new();
+    let mut ends2 = Vec::new();
+    collect_reply(&out2, &mut wire.peer.io, &mut core2, &mut ends2);
+
+    assert!(
+        core2.iter().all(|(tg, _)| *tg != tag::STREAM_HEAD),
+        "backlogged call must not produce STREAM_HEAD: {:?}",
+        tags(&core2)
+    );
+    wire.peer.read(&call2);
+    wire.peer.io.run(wire.now, 256);
+    assert_eq!(call2.header("grpc-status").as_deref(), Some("14"));
+    assert!(
+        call2
+            .header("grpc-message")
+            .is_some_and(|m| m.contains("not%20keeping%20up")),
+        "unexpected grpc-message: {:?}",
+        call2.header("grpc-message")
+    );
+    drop(call1);
+}
+
+#[test]
+fn raw_rst_stream_and_goaway_map_to_expected_statuses_and_reset_codes() {
+    // Dialled before head: RST_STREAM(ENHANCE_YOUR_CALM = 11) -> RESOURCE_EXHAUSTED (8).
+    let mut wire = ClientWire::with(posture(), Answer::Never);
+    let stream = wire.open(&dial_head(None));
+    wire.send(stream, E_END, b"");
+    wire.settle();
+    let mut out = Reply::new();
+    wire.session
+        .ingest(
+            &h2_frame(0x3, 0, 1, &11_u32.to_be_bytes()),
+            wire.now,
+            &mut out,
+        )
+        .unwrap();
+    collect_reply(&out, &mut wire.peer.io, &mut wire.core, &mut Vec::new());
+    wire.settle();
+    assert_eq!(status_told(&wire.core, stream).as_deref(), Some("8"));
+
+    // Dialled after head: RST_STREAM(ENHANCE_YOUR_CALM = 11) -> RESOURCE_EXHAUSTED (8).
+    let mut wire = ClientWire::with(posture(), Answer::Open);
+    let stream = wire.open(&dial_head(None));
+    wire.send(stream, E_END, b"");
+    wire.settle();
+    assert_eq!(count_of(&wire.core, tag::STREAM_HEAD, stream), 1);
+    let mut out = Reply::new();
+    wire.session
+        .ingest(
+            &h2_frame(0x3, 0, 1, &11_u32.to_be_bytes()),
+            wire.now,
+            &mut out,
+        )
+        .unwrap();
+    collect_reply(&out, &mut wire.peer.io, &mut wire.core, &mut Vec::new());
+    wire.settle();
+    assert_eq!(status_told(&wire.core, stream).as_deref(), Some("8"));
+
+    // Dialled remote GOAWAY(last_stream_id = 0, NO_ERROR) -> UNAVAILABLE (14).
+    let mut wire = ClientWire::with(posture(), Answer::Never);
+    let stream = wire.open(&dial_head(None));
+    wire.send(stream, E_END, b"");
+    wire.settle();
+    let mut out = Reply::new();
+    wire.session
+        .ingest(&h2_frame(0x7, 0, 0, &[0_u8; 8]), wire.now, &mut out)
+        .unwrap();
+    collect_reply(&out, &mut wire.peer.io, &mut wire.core, &mut Vec::new());
+    wire.settle();
+    assert_eq!(status_told(&wire.core, stream).as_deref(), Some("14"));
+}
+
+#[test]
+fn a_dialled_session_sends_keep_alive_ping_at_300s_and_fails_unavailable_past_310s() {
+    let prod = crate::meta::read_settings(b"{}").unwrap();
+    let mut wire = ClientWire::with(prod, Answer::Never);
+    let stream = wire.open(&dial_head(Some(400_000_000_000)));
+    wire.send(stream, E_END, b"");
+    wire.settle();
+    assert!(wire.core.is_empty());
+
+    wire.now += 300_000_000_000;
+    let mut written = Vec::new();
+    for _ in 0..4 {
+        let mut out = Reply::new();
+        wire.session.timer(wire.now, &mut out).unwrap();
+        let mut wake = None;
+        for (tg, body) in read(&out) {
+            if tg == WRITE {
+                written.extend_from_slice(&body);
+            } else if tg == tag::WAKE_AT {
+                let at = Rec {
+                    tag: tg,
+                    body: &body,
+                }
+                .pod::<WakeAt>()
+                .unwrap();
+                wake = Some(at.mono_ns);
+            } else {
+                wire.core.push((tg, body));
+            }
+        }
+        if wake != Some(wire.now) {
+            break;
+        }
+    }
+    assert!(
+        frame_types(&written).contains(&0x6),
+        "expected keep-alive PING frame at 300s: {:?}",
+        frame_types(&written)
+    );
+    assert!(status_told(&wire.core, stream).is_none());
+
+    // Advance past the 10s keep-alive timeout without feeding a PING ACK.
+    wire.now += 11_000_000_000;
+    for _ in 0..4 {
+        let mut out = Reply::new();
+        wire.session.timer(wire.now, &mut out).unwrap();
+        for (tg, body) in read(&out) {
+            if tg != WRITE && tg != tag::WAKE_AT {
+                wire.core.push((tg, body));
+            }
+        }
+        if status_told(&wire.core, stream).is_some() {
+            break;
+        }
+    }
+    assert_eq!(status_told(&wire.core, stream).as_deref(), Some("14"));
 }

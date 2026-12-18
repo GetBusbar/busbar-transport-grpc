@@ -82,6 +82,18 @@ fn the_declared_defaults_are_what_an_empty_bag_reads() {
     let p = read_settings(b"{}").unwrap();
     assert_eq!(p.timeout.as_secs(), DEFAULT_TIMEOUT_SECS);
     assert_eq!(p.max_message_bytes as u64, DEFAULT_BODY_MAX);
+    assert_eq!(
+        p.keep_alive_interval,
+        Some(std::time::Duration::from_secs(300))
+    );
+    assert_eq!(p.keep_alive_timeout, std::time::Duration::from_secs(10));
+    assert_eq!(
+        p.windows,
+        crate::engine::H2Windows {
+            stream: 1 << 20,
+            conn: 4 << 20,
+        }
+    );
     let p = read_settings(
         br#"{"limits.upstream_request_timeout_secs":7,"limits.request_body_max_bytes":4096}"#,
     )
