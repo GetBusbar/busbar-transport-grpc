@@ -113,10 +113,19 @@ fi
 
 control=pass
 negative=not-red
-if run_case 1 empty_unary > "$out/upstream/negative.log" 2>&1; then
+negative_exit=0
+run_case 1 empty_unary > "$out/upstream/negative.log" 2>&1 || negative_exit=$?
+# The pinned client exits 1 on a fatal RPC error. A timeout or a failure to run the client
+# says nothing about its ability to grade an RPC.
+if ((negative_exit == 1)) && grep -Eq \
+    '/TestService/EmptyCall RPC failed: +rpc error: code = Unavailable .*127[.]0[.]0[.]1:1: .*connection refused' \
+    "$out/upstream/negative.log"; then
+    negative=graded-red
+elif ((negative_exit == 0)); then
     echo "Negative control unexpectedly accepted a call" >&2
 else
-    negative=graded-red
+    verdict fail "Negative control did not report the expected connection refusal (exit $negative_exit)"
+    exit 1
 fi
 
 passed=0
