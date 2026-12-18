@@ -119,6 +119,7 @@ fn a_stream_that_ends_between_messages_is_clean() {
 fn a_failed_check_holds_its_answer_for_every_later_push() {
     let mut check = FrameCheck::new(8);
     assert_eq!(check.push(&[1, 0, 0, 0, 0]), Err(Bad::Compressed));
+    assert!(!check.at_boundary());
     assert_eq!(check.push(&frame(b"ok")), Err(Bad::Compressed));
     assert_eq!(check.end(), Err(Bad::Compressed));
 }
