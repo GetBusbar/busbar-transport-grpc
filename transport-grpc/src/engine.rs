@@ -157,6 +157,8 @@ struct Srv {
     over: bool,
     /// The request side is over: its end, a failure or a reset was delivered to core.
     req_done: bool,
+    /// Hyper finished encoding the reply (or reset it) via `Sink::end`.
+    reply_done: bool,
     /// Core's reply bytes, judged as they pass.
     frames: FrameCheck,
     /// The task watching this call's deadline, woken when the call is gone.
@@ -235,6 +237,8 @@ struct Inner {
     /// Keyed by call: a retired call takes its registration with it.
     gate: BTreeMap<u64, Waker>,
     servers: foldhash::HashMap<u64, Srv>,
+    /// Wire stream id -> accepted call id, kept until `Sink::end` or retirement.
+    wire_servers: foldhash::HashMap<u32, u64>,
     clients: foldhash::HashMap<u64, Cli>,
     /// The streams answered STREAM_FULL that may still owe a STREAM_WRITABLE: what a writability
     /// check walks, so its cost is the announced streams', not every open call's. A retired call
@@ -289,6 +293,10 @@ impl Inner {
     /// The call `id` is retired: nothing more is expected of it.
     fn retire(&mut self, id: u64) {
         if let Some(call) = self.servers.remove(&id) {
+            if let Some(wire) = call.wire {
+                self.wire_servers.remove(&wire);
+                self.failed.remove(&u64::from(wire));
+            }
             // Its reader, woken below, no longer waits on the high-water gate.
             self.gate.remove(&id);
             self.announced.remove(&id);
@@ -312,13 +320,11 @@ impl Inner {
         Some(call)
     }
 
-    /// Retire the call once both of its sides are over.
+    /// Retire the call once its reply is over, its request is over, and hyper finished the reply.
     fn reap(&mut self, id: u64) {
-        if self
-            .servers
-            .get(&id)
-            .is_some_and(|call| call.over && call.req_done)
-        {
+        if self.servers.get(&id).is_some_and(|call| {
+            call.over && call.req_done && (call.reply_done || call.wire.is_none())
+        }) {
             self.retire(id);
         }
     }
@@ -327,6 +333,8 @@ impl Inner {
     /// the reason, so the far end can tell it from a drain, which lets a call finish. Core is closing the
     /// connection and is told nothing per call.
     fn revoke_calls(&mut self) {
+        self.wire_servers.clear();
+        self.failed.clear();
         for (id, mut call) in self.servers.drain() {
             self.gate.remove(&id);
             self.announced.remove(&id);
@@ -346,31 +354,47 @@ impl Inner {
         let Some(call) = self.servers.get_mut(&id) else {
             return;
         };
-        if call.over && call.req_done {
-            return;
-        }
+        let was_open = !(call.over && call.req_done);
         if !call.over {
             call.chan.drop_queued();
             call.close(status_trailers(code, why), false);
             if let Some(wire) = call.wire {
                 self.failed.insert(u64::from(wire));
             }
+        } else if !call.reply_done {
+            call.chan.reset();
         }
-        self.queue(Ev::Reset {
-            stream: id,
-            code: reset,
-        });
-        self.retire(id);
+        call.req_done = true;
+        let done = call.reply_done || call.wire.is_none();
+        let reader = if done { None } else { call.reader.take() };
+        if was_open {
+            self.queue(Ev::Reset {
+                stream: id,
+                code: reset,
+            });
+        }
+        if done {
+            self.retire(id);
+        } else {
+            self.gate.remove(&id);
+            self.announced.remove(&id);
+            if let Some(waker) = reader {
+                waker.wake();
+            }
+        }
     }
 
     /// The far end ended accepted call `id` (a reset, or its connection went): core hears the code, the
     /// reply is dropped.
-    fn lose_call(&mut self, id: u64, reset: u32) {
+    fn lose_call(&mut self, id: u64, reset: u32, labels: &MemLabels) {
         let Some(call) = self.servers.get(&id) else {
             return;
         };
         call.chan.let_go();
         let was_open = !(call.over && call.req_done);
+        if let Some(label) = self.out.dropped(id) {
+            labels.end(label, Ended::Failed(0));
+        }
         if was_open {
             self.queue(Ev::Reset {
                 stream: id,
@@ -419,6 +443,7 @@ fn flow_chan<'a>(
 pub(crate) struct Shared {
     inner: Mutex<Inner>,
     dropped_reply: AtomicBool,
+    labels: MemLabels,
 }
 
 impl Shared {
@@ -427,9 +452,10 @@ impl Shared {
         self.dropped_reply.store(true, Ordering::Release);
     }
 
-    fn new() -> Self {
+    fn new(labels: MemLabels) -> Self {
         Self {
             dropped_reply: AtomicBool::new(false),
+            labels,
             inner: Mutex::new(Inner {
                 out: Output::translating(),
                 ..Inner::default()
@@ -513,10 +539,10 @@ impl Shared {
         true
     }
 
-    /// Whether accepted call `id` is live; if so, `waker` is kept as its request reader's.
+    /// Whether accepted call `id` is live and still reading its request; if so, `waker` is kept as its reader's.
     fn keep_reader(&self, id: u64, waker: &Waker) -> bool {
         let mut g = self.lock();
-        let Some(call) = g.servers.get_mut(&id) else {
+        let Some(call) = g.servers.get_mut(&id).filter(|call| !call.req_done) else {
             return false;
         };
         keep(&mut call.reader, waker);
@@ -637,11 +663,22 @@ impl hyper::serialization::Labels for Sink {
             let mut g = self.shared.lock();
             g.out.finished(stream);
             // A reply the framer ended itself is no end core asked for (rule L5): it ends failed.
-            if g.failed.remove(&stream) && !matches!(how, Ended::Failed(_)) {
+            // Read before the reap below: retiring the call clears its `failed` mark.
+            let how = if g.failed.remove(&stream) && !matches!(how, Ended::Failed(_)) {
                 Ended::Failed(0)
             } else {
                 how
+            };
+            if let Some(id) = u32::try_from(stream)
+                .ok()
+                .and_then(|wire| g.wire_servers.remove(&wire))
+            {
+                if let Some(call) = g.servers.get_mut(&id) {
+                    call.reply_done = true;
+                }
+                g.reap(id);
             }
+            how
         };
         self.labels.end(stream, how);
     }
@@ -654,8 +691,8 @@ enum Flow {
     Events,
     /// `emit` on a stream: STREAM_FULL for that stream only; events wait for a later call.
     Emit(u64),
-    /// `emit(E_CLOSE)`: WRITE* then CLOSE.
-    Close,
+    /// `emit(E_CLOSE)`: WRITE* then CLOSE, running up to this many poll rounds to drain woken tasks.
+    Close(usize),
 }
 
 /// What one of core's pieces means for the stream's output: the body bytes given (rule L6), and when its
@@ -768,7 +805,8 @@ impl Session {
     #[must_use]
     pub fn accept(posture: Posture, origin: Origin) -> Self {
         let mut io = MemIo::new();
-        let shared = Arc::new(Shared::new());
+        let labels = io.labels();
+        let shared = Arc::new(Shared::new(labels.clone()));
         let ctl = Arc::new(Ctl {
             shutdown: AtomicBool::new(false),
             waker: Mutex::new(None),
@@ -781,7 +819,6 @@ impl Session {
             max: posture.max_message_bytes,
         };
         let svc = hyper::service::service_fn(move |req: Request<Incoming>| ctx.accept_call(req));
-        let labels = io.labels();
         let mut b = server::Builder::new(exec.clone());
         b.labels(Arc::new(Sink {
             shared: shared.clone(),
@@ -818,9 +855,9 @@ impl Session {
     #[must_use]
     pub fn dial(posture: Posture, origin: Origin) -> Self {
         let mut io = MemIo::new();
-        let shared = Arc::new(Shared::new());
-        let (exec, timer) = (io.executor(), io.timer());
         let labels = io.labels();
+        let shared = Arc::new(Shared::new(labels.clone()));
+        let (exec, timer) = (io.executor(), io.timer());
         let mut b = client::Builder::new(exec.clone());
         b.labels(Arc::new(Sink {
             shared: shared.clone(),
@@ -841,7 +878,9 @@ impl Session {
                 Ok((sender, conn)) => {
                     let wakers = {
                         let mut g = handle.lock();
-                        g.sender = Some(sender);
+                        if !g.closing {
+                            g.sender = Some(sender);
+                        }
                         std::mem::take(&mut g.sender_gate).into_values()
                     };
                     for waker in wakers {
@@ -1006,33 +1045,61 @@ impl Session {
     /// Core is closing the connection by its own decision (E_CLOSE): the goodbye on the wire is an h2
     /// GOAWAY, written as WRITE*, then CLOSE.
     fn close<W: Answer>(&mut self, reason: u32, now: u64, out: &mut W) -> Result<(), Fail> {
-        match self.role {
+        let open_calls = match self.role {
             Role::Server => {
+                let mut g = self.shared.lock();
+                let open = g.servers.len();
                 if reason == CR_REVOKED {
-                    self.shared.lock().revoke_calls();
+                    g.revoke_calls();
                 }
+                drop(g);
                 self.ctl.ask();
+                open
             }
             Role::Client => {
                 let mut g = self.shared.lock();
+                let open = g.clients.len();
                 g.closing = true;
                 g.sender = None;
+                let dialled: Vec<u64> = g.clients.keys().copied().collect();
+                for id in dialled {
+                    g.out.unsent(id);
+                    if let Some(call) = g.retire_dialled(id) {
+                        call.chan.reset();
+                    }
+                }
+                let wakers: Vec<Waker> = std::mem::take(&mut g.sender_gate).into_values().collect();
+                drop(g);
+                for waker in wakers {
+                    waker.wake();
+                }
+                open
             }
-        }
-        self.pump(now, out, Flow::Close)
+        };
+        let close_runs = 4_usize.saturating_add(open_calls.saturating_mul(16) / (BUDGET as usize));
+        self.pump(now, out, Flow::Close(close_runs))
     }
 
     /// The accepted call `stream`'s reply, as core states it.
     fn answer(&mut self, stream: u64, piece: u32, arg: u32, bytes: &[u8]) -> Result<(), Fail> {
         let max = self.posture.max_message_bytes;
         let mut g = self.shared.lock();
-        note(&mut g.out, stream, piece, bytes.len(), true);
-        let Some(call) = g.servers.get_mut(&stream) else {
+        let Some(over) = g.servers.get(&stream).map(|call| call.over) else {
             return late(stream, g.last);
         };
-        if call.over && piece != E_RESET && piece != E_REFUSE {
+        if over && piece != E_RESET && piece != E_REFUSE {
             return Ok(());
         }
+        if (piece == E_BODY && arg == 0)
+            || piece == E_END
+            || piece == E_RESET
+            || (piece == E_REFUSE && !over && (400..=599).contains(&(arg & 0xFFFF)))
+        {
+            note(&mut g.out, stream, piece, bytes.len(), true);
+        }
+        let Some(call) = g.servers.get_mut(&stream) else {
+            return Ok(());
+        };
         match piece {
             E_HEAD => {
                 let head = parse_head(bytes)?;
@@ -1094,21 +1161,39 @@ impl Session {
             }
             E_END => {
                 let trailers = call.trailers.take();
+                if call.frames.end().is_err() {
+                    g.fail_call(stream, msg::INTERNAL, REPLY_TRUNCATED, H2_INTERNAL);
+                    return Ok(());
+                }
                 Self::finish(call, trailers);
                 g.reap(stream);
                 Ok(())
             }
             E_RESET => {
+                let mut fail_wire = None;
                 if arg == RESET_STALLED && !call.committed {
                     call.chan.drop_queued();
                     call.close(status_trailers(msg::RESOURCE_EXHAUSTED, STALLED), false);
-                    if let Some(wire) = call.wire {
-                        g.failed.insert(u64::from(wire));
-                    }
+                    fail_wire = call.wire;
                 } else {
                     call.chan.reset();
+                    call.over = true;
                 }
-                g.retire(stream);
+                call.req_done = true;
+                let done = call.reply_done || call.wire.is_none();
+                let reader = if done { None } else { call.reader.take() };
+                if let Some(wire) = fail_wire {
+                    g.failed.insert(u64::from(wire));
+                }
+                if done {
+                    g.retire(stream);
+                } else {
+                    g.gate.remove(&stream);
+                    g.announced.remove(&stream);
+                    if let Some(waker) = reader {
+                        waker.wake();
+                    }
+                }
                 Ok(())
             }
             E_REFUSE => {
@@ -1126,7 +1211,18 @@ impl Session {
                     let code = msg::status_of_refusal(status);
                     call.close(status_trailers(code, &core_text(bytes)), false);
                 }
-                g.retire(stream);
+                call.req_done = true;
+                let done = call.reply_done || call.wire.is_none();
+                let reader = if done { None } else { call.reader.take() };
+                if done {
+                    g.retire(stream);
+                } else {
+                    g.gate.remove(&stream);
+                    g.announced.remove(&stream);
+                    if let Some(waker) = reader {
+                        waker.wake();
+                    }
+                }
                 Ok(())
             }
             other => Err(Fail::refused_because(
@@ -1139,15 +1235,8 @@ impl Session {
     }
 
     /// End accepted call `call`'s reply: with `trailers` core stated, else the status its message
-    /// bytes say.
+    /// bytes say. (Truncated bodies are caught via `fail_call` before calling `finish`.)
     fn finish(call: &mut Srv, trailers: Option<HeaderMap>) {
-        if call.frames.end().is_err() {
-            // The reply ended inside a message: the half message is dropped and the call closes
-            // INTERNAL in the transport's words, whatever status core stated.
-            call.chan.drop_queued();
-            call.close(status_trailers(msg::INTERNAL, REPLY_TRUNCATED), false);
-            return;
-        }
         let trailers = match trailers {
             Some(trailers) if trailers.contains_key(msg::GRPC_STATUS) => {
                 call.close(trailers, true);
@@ -1327,7 +1416,14 @@ impl Session {
 
     /// Run the tasks, then write what they produced.
     fn pump<W: Answer>(&mut self, now: u64, out: &mut W, flow: Flow) -> Result<(), Fail> {
-        let ran = self.io.run(now, BUDGET);
+        let mut ran = self.io.run(now, BUDGET);
+        if let Flow::Close(max_runs) = flow {
+            let mut runs = 1_usize;
+            while ran == Ran::BudgetLeft && runs < max_runs {
+                ran = self.io.run(now, BUDGET);
+                runs += 1;
+            }
+        }
         self.reap(ran);
         let mut owes = false;
         match flow {
@@ -1349,12 +1445,12 @@ impl Session {
                     out.full(stream)?;
                 }
             }
-            Flow::Close => {}
+            Flow::Close(_) => {}
         }
         // Tasks the budget left unpolled may yet end their own calls (`reap` waits for them): the
         // session does not close itself before they ran, and asks to be called again at once. They
         // are queued in `self.io` already: no yield is spawned for them. Core's E_CLOSE closes as asked.
-        let budget_left = ran == Ran::BudgetLeft && !matches!(flow, Flow::Close);
+        let budget_left = ran == Ran::BudgetLeft && !matches!(flow, Flow::Close(_));
         if owes && !budget_left {
             // Answer again at once: a task that yields leaves work queued, which `flush` states as a
             // WAKE_AT of now.
@@ -1367,7 +1463,7 @@ impl Session {
         let (left, ends_out) = {
             let mut g = self.shared.lock();
             let left = self.io.flush(out, &mut g.out);
-            if matches!(flow, Flow::Close) {
+            if matches!(flow, Flow::Close(_)) {
                 g.out.fail_open();
             }
             (left, g.out.drain_ends(out))
@@ -1380,7 +1476,7 @@ impl Session {
         }
         match flow {
             // The answer to E_CLOSE is parts, end marks, then CLOSE: no WAKE_AT.
-            Flow::Close => self.finish_close(out)?,
+            Flow::Close(_) => self.finish_close(out)?,
             _ => {
                 let again = left.full || !ends_out || budget_left;
                 let wake = if again {
@@ -1410,6 +1506,21 @@ impl Session {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn open_output_streams(&self) -> usize {
+        self.shared.lock().out.open_streams()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wire_servers_len(&self) -> usize {
+        self.shared.lock().wire_servers.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn failed_len(&self) -> usize {
+        self.shared.lock().failed.len()
+    }
+
     /// Notice what the far end and the connection did: calls whose reply `hyper` let go of, and a
     /// connection that ended with calls still open.
     fn reap(&mut self, ran: Ran) {
@@ -1422,16 +1533,13 @@ impl Session {
             let gone: Vec<u64> = g
                 .servers
                 .iter()
-                .filter(|(_, call)| !(call.over && call.req_done) && call.chan.gone())
+                .filter(|(_, call)| !call.reply_done && call.chan.gone())
                 .map(|(id, _)| *id)
                 .collect();
             for id in gone {
                 // hyper let the reply go before it was whole: nothing more of it will be encoded. Said here,
                 // at this point of the encoding order, so the end mark follows every byte already encoded.
-                if let Some(label) = g.out.dropped(id) {
-                    self.labels.end(label, Ended::Failed(0));
-                }
-                g.lose_call(id, H2_CANCEL);
+                g.lose_call(id, H2_CANCEL, &self.labels);
             }
         }
         if g.finished.is_none() || ran == Ran::BudgetLeft {
@@ -1440,7 +1548,7 @@ impl Session {
         }
         let open: Vec<u64> = g.servers.keys().copied().collect();
         for id in open {
-            g.lose_call(id, H2_CANCEL);
+            g.lose_call(id, H2_CANCEL, &self.labels);
         }
         if g.clients.is_empty() {
             return;
@@ -1627,6 +1735,7 @@ impl Ctx {
             g.out.open(id);
             if let Some(wire) = wire {
                 g.out.bind(wire, id);
+                g.wire_servers.insert(wire, id);
             }
             // hyper holds the reply from the start: it may reset the stream at any time.
             g.out.handed(id);
@@ -1639,6 +1748,7 @@ impl Ctx {
                     committed: false,
                     over: false,
                     req_done: false,
+                    reply_done: false,
                     frames: FrameCheck::new(self.max),
                     watch: None,
                     reader: None,
@@ -2165,7 +2275,7 @@ async fn read_request(shared: Arc<Shared>, id: u64, mut body: Incoming, max: usi
             return;
         };
         let mut g = shared.lock();
-        if !g.servers.contains_key(&id) {
+        if g.servers.get(&id).is_none_or(|call| call.req_done) {
             if let Some(Ok(frame)) = next {
                 crate::chan::wipe_frame(frame);
             }
@@ -2187,7 +2297,7 @@ async fn read_request(shared: Arc<Shared>, id: u64, mut body: Incoming, max: usi
                 }
             }
             Some(Err(e)) => {
-                g.lose_call(id, reset_code(&e));
+                g.lose_call(id, reset_code(&e), &shared.labels);
                 return;
             }
             None => {
@@ -2541,7 +2651,7 @@ mod dialled_trailer_tests {
 
     #[test]
     fn oversized_dialled_trailers_fail_with_internal_instead_of_dropping_grpc_status() {
-        let shared = Shared::new();
+        let shared = Shared::new(MemIo::new().labels());
         insert_dialled(&shared, 1);
 
         let mut oversized = HeaderMap::new();
