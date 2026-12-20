@@ -449,6 +449,26 @@ mod tests {
     }
 
     #[test]
+    fn reset_before_poll_cancels_a_staged_head_and_discards_late_data() {
+        use std::future::Future as _;
+
+        let chan = Chan::default();
+        let mut reply = ReplyFut {
+            chan: chan.clone(),
+            answered: false,
+        };
+        chan.head(StatusCode::OK, HeaderMap::new());
+        chan.reset();
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut reply).poll(&mut cx),
+            Poll::Ready(Err(_))
+        ));
+        chan.push(Frame::data(Bytes::from_static(b"late")));
+        assert_eq!(chan.queued(), 0);
+    }
+
+    #[test]
     fn cancel_if_open_resets_ended_channel_unless_drained_and_taken() {
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
