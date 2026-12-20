@@ -135,7 +135,7 @@ impl Chan {
     /// Queue `frame` for the connection (dropped once the body ended or was let go of).
     pub(crate) fn push(&self, frame: Frame<Bytes>) {
         let mut s = self.state();
-        if s.ended || s.gone {
+        if s.ended || s.gone || s.reset {
             wipe_frame(frame);
             return;
         }
@@ -163,6 +163,7 @@ impl Chan {
     pub(crate) fn reset(&self) {
         let mut s = self.state();
         s.reset = true;
+        s.head = None;
         wipe_frames(&mut s.frames);
         s.queued = 0;
         s.in_hand = 0;
@@ -250,6 +251,9 @@ impl Chan {
     /// State an accepted call's answer head.
     pub(crate) fn head(&self, status: StatusCode, fields: HeaderMap) {
         let mut s = self.state();
+        if s.reset || s.gone {
+            return;
+        }
         s.head = Some((status, fields));
         if let Some(waker) = s.head_waker.take() {
             waker.wake();
@@ -447,6 +451,26 @@ mod tests {
         let mut cx = Context::from_waker(waker);
         while let Poll::Ready(Some(Ok(_))) = Pin::new(&mut body).poll_frame(&mut cx) {}
         assert!(chan.writable_ready());
+    }
+
+    #[test]
+    fn reset_before_poll_cancels_a_staged_head_and_discards_late_data() {
+        use std::future::Future as _;
+
+        let chan = Chan::default();
+        let mut reply = ReplyFut {
+            chan: chan.clone(),
+            answered: false,
+        };
+        chan.head(StatusCode::OK, HeaderMap::new());
+        chan.reset();
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut reply).poll(&mut cx),
+            Poll::Ready(Err(_))
+        ));
+        chan.push(Frame::data(Bytes::from_static(b"late")));
+        assert_eq!(chan.queued(), 0);
     }
 
     #[test]
