@@ -321,10 +321,11 @@ impl std::future::Future for ReplyFut {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut s = self.chan.state();
+        if s.reset {
+            s.head = None;
+            return Poll::Ready(Err(h2::Error::from(h2::Reason::CANCEL)));
+        }
         let Some((status, fields)) = s.head.take() else {
-            if s.reset {
-                return Poll::Ready(Err(h2::Error::from(h2::Reason::CANCEL)));
-            }
             s.head_waker = Some(cx.waker().clone());
             return Poll::Pending;
         };

@@ -1324,6 +1324,9 @@ impl Session {
             if pieces & E_HEAD != 0 || pieces & E_TOGETHER == 0 {
                 return Err(bad_head("unexpected piece on an open gRPC request"));
             }
+            if pieces & E_BODY != 0 && call.chan.ended() {
+                return Err(bad_head("the request ended before its body"));
+            }
             if pieces & E_TRAILERS != 0 && call.chan.ended() {
                 return Err(bad_head("the request ended before its trailers"));
             }
@@ -2341,9 +2344,14 @@ async fn run_call(
         // A head that states no status carries none of the far end's status text either.
         fixed_status(&mut parts.headers);
     }
-    if !stated && parts.status != StatusCode::OK {
+    let is_grpc = parts
+        .headers
+        .get(http::header::CONTENT_TYPE)
+        .is_some_and(|v| msg::is_grpc_content_type(v.as_bytes()));
+    if !stated && parts.status != StatusCode::OK && (!is_grpc || body.is_end_stream()) {
         // A far end (or a proxy or auth wall in front of it) answering with an HTTP status and no
-        // `grpc-status`: its head, then the status that HTTP status stands for.
+        // `grpc-status` (either non-gRPC or already ended with no trailers): its head, then the
+        // status that HTTP status stands for.
         let code = parts.status.as_u16();
         let Ok(tail) = status_head(parts.status, Some(&parts.headers)) else {
             shared
@@ -2372,16 +2380,13 @@ async fn run_call(
         shared.dialled_done(id);
         return;
     }
-    let is_grpc = parts
-        .headers
-        .get(http::header::CONTENT_TYPE)
-        .is_some_and(|v| msg::is_grpc_content_type(v.as_bytes()));
     if !stated && !is_grpc {
         shared
             .lock()
             .fail_dialled(id, false, msg::UNKNOWN, "the answer is not gRPC");
         return;
     }
+    let http_fallback = (!stated && parts.status != StatusCode::OK).then(|| parts.status.as_u16());
     let status = stated.then(|| {
         let mut status = HeaderMap::new();
         for name in [
@@ -2421,6 +2426,8 @@ async fn run_call(
         return;
     }
     let mut frames = FrameCheck::new(max);
+    let mut non_grpc_body = false;
+    let mut non_grpc_bytes = 0_usize;
     loop {
         let read = within(
             &mut sleep,
@@ -2436,6 +2443,28 @@ async fn run_call(
             Some(Ok(frame)) => match frame.into_data() {
                 Ok(data) => {
                     let data = take_payload(data);
+                    if let Some(code) = http_fallback {
+                        let data_len = data.len();
+                        if !non_grpc_body {
+                            if frames.push(data.as_slice()).is_err() {
+                                non_grpc_body = true;
+                            } else if !data.is_empty()
+                                && !shared.dialled(id, [Ev::Body { stream: id, data }])
+                            {
+                                return;
+                            }
+                        }
+                        if non_grpc_body {
+                            non_grpc_bytes = non_grpc_bytes.saturating_add(data_len);
+                            if non_grpc_bytes > max {
+                                let why = msg::words(format_args!("HTTP status {code}"));
+                                let fallback = status_trailers(msg::status_of_http(code), &why);
+                                finish_dialled_trailers(&shared, id, true, &fallback);
+                                return;
+                            }
+                        }
+                        continue;
+                    }
                     if let Err(bad) = frames.push(data.as_slice()) {
                         shared
                             .lock()
@@ -2451,6 +2480,12 @@ async fn run_call(
                         continue;
                     };
                     if !trailers.contains_key(msg::GRPC_STATUS) {
+                        if let Some(code) = http_fallback {
+                            let why = msg::words(format_args!("HTTP status {code}"));
+                            let fallback = status_trailers(msg::status_of_http(code), &why);
+                            finish_dialled_trailers(&shared, id, true, &fallback);
+                            return;
+                        }
                         // As an answer that ends with no trailers at all: no status, no gRPC answer.
                         shared.lock().fail_dialled(
                             id,
@@ -2460,20 +2495,23 @@ async fn run_call(
                         );
                         return;
                     }
-                    if let Err(bad) = frames.end() {
-                        // The far end truncated the message stream. The trailers' own status stands
-                        // when it is not OK; a truncated stream that claims success is the framer's
-                        // INTERNAL, not the far end's OK.
+                    let end_bad = frames.end().err();
+                    if non_grpc_body || end_bad.is_some() {
+                        // The far end truncated or malformed the message stream. The trailers' own
+                        // status stands when it is not OK; a broken stream that claims success is
+                        // the framer's INTERNAL, not the far end's OK.
                         let code = trailers
                             .get(msg::GRPC_STATUS)
                             .map_or(msg::UNKNOWN, |v| msg::parse_status(v.as_bytes()));
                         if code == msg::OK {
-                            shared.lock().fail_dialled(
-                                id,
-                                true,
-                                bad.status(),
-                                &dial_bad_text(&bad),
-                            );
+                            let (status, text) = match end_bad {
+                                Some(bad) => (bad.status(), dial_bad_text(&bad)),
+                                None => (
+                                    msg::INTERNAL,
+                                    "the answer body is not a gRPC message".to_owned(),
+                                ),
+                            };
+                            shared.lock().fail_dialled(id, true, status, &text);
                             return;
                         }
                     }
@@ -2488,6 +2526,12 @@ async fn run_call(
                 return;
             }
             None => {
+                if let Some(code) = http_fallback {
+                    let why = msg::words(format_args!("HTTP status {code}"));
+                    let fallback = status_trailers(msg::status_of_http(code), &why);
+                    finish_dialled_trailers(&shared, id, true, &fallback);
+                    return;
+                }
                 let why = if frames.end().is_err() {
                     "the answer ended inside a message, with no grpc-status"
                 } else {
