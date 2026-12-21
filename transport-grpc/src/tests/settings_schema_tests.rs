@@ -53,7 +53,6 @@ fn settings_schema_matches_lifecycle() {
             "lifecycle: {text}"
         );
     }
-    // Empty and blank bytes mean `{}`, as the declared defaults read.
     assert!(read_settings(b"").is_ok());
     assert!(read_settings(b" ").is_ok());
     assert!(read_settings(b"\n\t").is_ok());
@@ -153,8 +152,7 @@ fn settings_schema_integer_tokens_match_native_parser() {
                 "native: {text}"
             );
         }
-        // Do not infer signed negative-zero behavior from a regular expression:
-        // the profile must agree with the actual lifecycle parser.
+        // Profile must match the lifecycle parser on negative zero rather than assuming regex rules.
         for token in [
             "null",
             "0",

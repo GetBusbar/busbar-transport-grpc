@@ -1,16 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Tests for the gRPC layer's bytes: the frame check, statuses, `grpc-message` and `grpc-timeout`.
-
 use crate::msg::*;
 
-/// `grpc-message`, percent-decoded (a malformed escape stays as it was sent).
 fn decode_message(v: &[u8]) -> Vec<u8> {
     percent_encoding::percent_decode(v).collect()
 }
 
-/// `payload` in its length-prefixed form.
 fn frame(payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(PREFIX + payload.len());
     out.extend_from_slice(&prefix(payload.len()).expect("a test payload is short"));
@@ -91,7 +87,6 @@ fn an_oversize_length_is_refused_before_the_body_arrives() {
     let mut check = FrameCheck::new(16);
     assert_eq!(check.push(&[0, 0, 0, 1, 0]), Err(Bad::TooLarge(256, 16)));
     assert_eq!(Bad::TooLarge(256, 16).status(), RESOURCE_EXHAUSTED);
-    // A message at the limit is taken.
     let mut check = FrameCheck::new(16);
     assert_eq!(check.push(&frame(&[0; 16])), Ok(()));
 }
@@ -126,7 +121,6 @@ fn a_failed_check_holds_its_answer_for_every_later_push() {
 
 #[test]
 fn a_big_message_passes_in_constant_memory() {
-    // The check holds a prefix and a count, never the message: 8 MiB in 64 KiB pushes.
     let mut check = FrameCheck::new(usize::MAX);
     let mut head = prefix(8 << 20).unwrap().to_vec();
     head.extend(vec![0u8; 65_536 - PREFIX]);
@@ -318,7 +312,6 @@ fn a_refusal_status_maps_to_a_grpc_status() {
 
 #[test]
 fn a_refused_encoding_is_named_in_at_most_64_bytes() {
-    // Guards: the refusal names a long grpc-encoding cut to 64 bytes and "...", a short one whole.
     let Some(Bad::Encoding(n)) = unsupported_encoding(&[b'x'; 100]) else {
         panic!("a long encoding is refused");
     };

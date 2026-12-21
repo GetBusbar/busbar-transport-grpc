@@ -1,13 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The plugin's wire, byte for byte: the golden transcript (`wire_golden.txt`) of every crossing core makes into this
-//! image (describe, check, open, offer per side, an accepted connection's begin with its first call in the leftover,
-//! ingest of HTTP/2 frames whole and in pieces, emit of a reply as one set and as separate pieces, a refusal, a reset
-//! and E_CLOSE, timer, EOF, a dial's head, body and end and the far answer, refused begins, a refused open) was
-//! recorded from the image before its port to the typed interface, and the image must answer exactly it. hyper states
-//! a reply's `date` from the wall clock of the second it ran in, which the recorder writes as a fixed placeholder,
-//! and records each HTTP/2 header block in canonical form (its header list, free of HPACK dynamic-table state).
+//! Byte-for-byte wire golden test against `wire_golden.txt`.
+//! `date` headers are masked and HTTP/2 header blocks are canonicalized free of HPACK dynamic-table state.
 
 mod golden;
 
@@ -26,7 +21,6 @@ const END_STREAM: u8 = 1;
 const END_HEADERS: u8 = 4;
 const ACK: u8 = 1;
 
-/// One HTTP/2 frame.
 fn h2(kind: u8, flags: u8, id: u32, payload: &[u8]) -> Vec<u8> {
     let n = payload.len() as u32;
     let mut f = vec![(n >> 16) as u8, (n >> 8) as u8, n as u8, kind, flags];
@@ -35,7 +29,6 @@ fn h2(kind: u8, flags: u8, id: u32, payload: &[u8]) -> Vec<u8> {
     f
 }
 
-/// One HPACK literal field without indexing, name and value as plain strings.
 fn lit(name: &str, value: &str) -> Vec<u8> {
     let mut f = vec![0, name.len() as u8];
     f.extend_from_slice(name.as_bytes());
@@ -44,14 +37,12 @@ fn lit(name: &str, value: &str) -> Vec<u8> {
     f
 }
 
-/// A gRPC message, length-prefixed.
 fn message(payload: &[u8]) -> Vec<u8> {
     let mut m = vec![0, 0, 0, 0, payload.len() as u8];
     m.extend_from_slice(payload);
     m
 }
 
-/// A gRPC request's headers on `id`.
 fn call(id: u32, path: &str, extra: &[(&str, &str)], flags: u8) -> Vec<u8> {
     let content_type = extra
         .iter()
@@ -76,7 +67,6 @@ fn call(id: u32, path: &str, extra: &[(&str, &str)], flags: u8) -> Vec<u8> {
     h2(HEADERS, END_HEADERS | flags, id, &block)
 }
 
-/// A far server's answer headers on `id`.
 fn answer(id: u32, extra: &[(&str, &str)], flags: u8) -> Vec<u8> {
     let mut block = lit(":status", "200");
     block.extend(lit("content-type", "application/grpc"));
@@ -140,8 +130,7 @@ fn conn<'a>(role: u32, alpn: &'a str, leftover: &'a [u8]) -> ConnInfo<'a> {
     }
 }
 
-/// One emit with no credit. A macro, not a fn: it expands to the `Step::Emit` literal in place, so the parts array
-/// it is handed lives as long as the step list holding it (a fn argument's temporary would not).
+// Macro instead of fn so temporary `parts` slices get lifetime-extended into the `steps` array.
 macro_rules! emit {
     ($stream:expr, $pieces:expr, $arg:expr, $parts:expr $(,)?) => {
         Step::Emit {
@@ -158,19 +147,16 @@ macro_rules! emit {
 fn the_wire_is_the_recorded_golden() {
     let plugin = &busbar_transport_grpc::PLUGIN;
 
-    // An accepted connection: the preface, empty SETTINGS and a whole unary call in the leftover.
     let mut first = PREFACE.to_vec();
     first.extend(h2(SETTINGS, 0, 0, &[]));
     first.extend(call(1, "/pkg.Svc/Unary", &[], 0));
     first.extend(h2(DATA, END_STREAM, 1, &message(b"ping")));
-    // Then: the settings ack, a call with a deadline whose message arrives in two frames, a PING.
     let mut more = h2(SETTINGS, ACK, 0, &[]);
     more.extend(call(3, "/pkg.Svc/Stream", &[("grpc-timeout", "5S")], 0));
     let whole = message(b"0123456789");
     more.extend(h2(DATA, 0, 3, &whole[..9]));
     more.extend(h2(PING, 0, 0, &[1, 2, 3, 4, 5, 6, 7, 8]));
     let rest = h2(DATA, END_STREAM, 3, &whole[9..]);
-    // Three calls that core answers in three other ways, one refused by the framer, and one that truncates.
     let mut calls = call(5, "/pkg.Svc/Refused", &[], END_STREAM);
     calls.extend(call(7, "/pkg.Svc/Reset", &[], 0));
     calls.extend(call(9, "/pkg.Svc/Empty", &[], END_STREAM));
@@ -189,7 +175,6 @@ fn the_wire_is_the_recorded_golden() {
     let partial = message(b"abcdef");
     let half = &partial[..4];
 
-    // A dialled connection: its calls and the far answer.
     let dial = dial_head(Some("/pkg.Svc/Dialled"), None);
     let dial_budget = dial_head(Some("/pkg.Svc/Budget"), Some(2_000_000_000));
     let dial_nopath = dial_head(None, None);
@@ -214,28 +199,23 @@ fn the_wire_is_the_recorded_golden() {
         Step::Offer(tp::ROLE_SERVER),
         Step::Offer(tp::ROLE_CLIENT),
         Step::Offer(9),
-        // The accepted connection.
         Step::Begin(conn(tp::ROLE_SERVER, "h2", &first)),
         Step::Ingest(&more),
         Step::Ingest(&rest),
         Step::Ingest(&calls),
-        // Call 1: a whole answer in one set.
         emit!(
             1,
             tp::E_HEAD | tp::E_BODY | tp::E_TRAILERS | tp::E_END,
             0,
             &[&reply_head, &reply, &ok, &[]],
         ),
-        // Call 2: head, body, then trailers and end, each its own emit.
         emit!(2, tp::E_HEAD, 0, &[&reply_head]),
         emit!(2, tp::E_BODY, 0, &[&reply]),
         emit!(2, tp::E_BODY, 0, &[&reply]),
         emit!(2, tp::E_TRAILERS | tp::E_END, 0, &[&failed, &[]]),
-        // Call 3 is refused, call 4 reset, call 5 is an empty answer, `/pkg.Svc/Bad` was refused 415 by the framer, and call 6 truncates.
         emit!(3, tp::E_REFUSE, 503, &[b"busy"]),
         emit!(4, tp::E_RESET, tp::RESET_STALLED, &[]),
         emit!(5, tp::E_HEAD, tp::SH_END_STREAM, &[&reply_head]),
-        // Refused pieces.
         emit!(99, tp::E_BODY, 0, &[&reply]),
         emit!(0, tp::E_BODY, 0, &[&reply]),
         emit!(1, tp::E_HEAD | tp::E_RESET, 0, &[&reply_head, &[]]),
@@ -249,17 +229,13 @@ fn the_wire_is_the_recorded_golden() {
         emit!(0, tp::E_CLOSE, tp::CR_DRAIN, &[]),
         Step::Ingest(b""),
         Step::Drop,
-        // A connection torn down as revoked, with a call open.
         Step::Begin(conn(tp::ROLE_SERVER, "h2", &first)),
         emit!(0, tp::E_CLOSE, tp::CR_REVOKED, &[]),
         Step::Ingest(b""),
-        // Cleartext: HTTP/2 by prior knowledge; then garbage that is no HTTP/2.
         Step::Begin(conn(tp::ROLE_SERVER, "", &first)),
         Step::Ingest(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n"),
-        // Refused begins.
         Step::Begin(conn(tp::ROLE_SERVER, "http/1.1", b"")),
         Step::Begin(conn(tp::ROLE_DATAGRAM, "h2", b"")),
-        // A dialled connection.
         Step::Begin(conn(tp::ROLE_CLIENT, "h2", b"")),
         emit!(0, tp::E_HEAD, 0, &[&dial]),
         emit!(1, tp::E_BODY, 0, &[&reply]),
@@ -282,13 +258,11 @@ fn the_wire_is_the_recorded_golden() {
         Step::Ingest(&ping),
         emit!(0, tp::E_CLOSE, tp::CR_NORMAL, &[]),
         Step::Ingest(b""),
-        // A dialled connection the far end never answers: the connection ends under an open call.
         Step::Begin(conn(tp::ROLE_CLIENT, "", b"")),
         emit!(0, tp::E_HEAD, 0, &[&dial]),
         Step::Ingest(b""),
     ];
     let mut wire = transport(plugin, b"{}", &steps);
-    // Settings stated: a small message bound and a short default deadline.
     let small = br#"{"limits.request_body_max_bytes":8,"limits.upstream_request_timeout_secs":1}"#;
     wire += &transport(
         plugin,

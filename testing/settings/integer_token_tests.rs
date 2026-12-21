@@ -83,8 +83,7 @@ fn settings_schema_profile_keeps_applicator_branches_and_noninteger_values() {
             "{text}"
         );
     }
-    // Negative zero is governed by the native Number representation, including
-    // through $ref/anyOf. Preserve the case without inventing a lexical refusal.
+    // Negative zero follows `serde_json`'s native Number representation through $ref/anyOf.
     let value: Value = serde_json::from_str(r#"{"count":-0}"#).unwrap();
     let native = value["count"]
         .as_u64()
