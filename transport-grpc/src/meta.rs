@@ -3,13 +3,11 @@
 
 //! Transport metadata, defaults, and JSON settings parser/validator.
 
-use std::fmt;
 use std::time::Duration;
 
 use busbar_plugin_sdk::fail::{refused::R_CONFIG, Fail};
-use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use busbar_plugin_sdk::json::{self, Category};
 use serde::Deserialize;
-use sonic_rs::error::Category;
 
 use crate::engine::{H2Windows, Posture};
 use crate::msg;
@@ -75,83 +73,12 @@ fn refuse(text: String) -> Fail {
 }
 
 /// Unsigned integer JSON token (`u64`), rejecting strings, floats, signs, and booleans.
-/// Uses `deserialize_any` because `sonic_rs::RawNumber` also accepts quoted digit strings.
 struct Count(Option<u64>);
 
 impl<'de> Deserialize<'de> for Count {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        d.deserialize_any(CountVisitor)
-    }
-}
-
-struct CountVisitor;
-
-macro_rules! not_a_count {
-    ($($visit:ident($($ty:ty)?)),* $(,)?) => {$(
-        fn $visit<E: de::Error>(self $(, _: $ty)?) -> Result<Count, E> {
-            Ok(Count(None))
-        }
-    )*};
-}
-
-impl<'de> Visitor<'de> for CountVisitor {
-    type Value = Count;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a count")
-    }
-
-    fn visit_u64<E: de::Error>(self, n: u64) -> Result<Count, E> {
-        Ok(Count(Some(n)))
-    }
-
-    not_a_count! { visit_i64(i64), visit_f64(f64), visit_bool(bool), visit_str(&str), visit_unit() }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Count, A::Error> {
-        while seq.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(Count(None))
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Count, A::Error> {
-        let mut entries = 0_usize;
-        let mut count = None;
-        while let Some(is_number) = map.next_key_seed(NumberKey)? {
-            entries += 1;
-            if is_number && entries == 1 {
-                let text: &'de str = map.next_value()?;
-                count = text.parse::<u64>().ok();
-            } else {
-                map.next_value::<IgnoredAny>()?;
-            }
-        }
-        Ok(Count(if entries == 1 { count } else { None }))
-    }
-}
-
-/// Matches `sonic_rs`'s internal arbitrary-precision number token by pointer identity, not string value.
-struct NumberKey;
-
-impl<'de> DeserializeSeed<'de> for NumberKey {
-    type Value = bool;
-
-    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
-        d.deserialize_str(self)
-    }
-}
-
-impl<'de> Visitor<'de> for NumberKey {
-    type Value = bool;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a key")
-    }
-
-    fn visit_borrowed_str<E: de::Error>(self, key: &'de str) -> Result<bool, E> {
-        Ok(sonic_rs::is_number_token(key))
-    }
-
-    fn visit_str<E: de::Error>(self, _: &str) -> Result<bool, E> {
-        Ok(false)
+        let value = json::Value::deserialize(d)?;
+        Ok(Count(value.as_u64()))
     }
 }
 
@@ -203,15 +130,13 @@ fn exceeds_max_depth(bytes: &[u8], max: usize) -> bool {
     false
 }
 
-/// Input-free reason for a `sonic_rs` failure so raw parser excerpts never leak settings text.
-fn json_error_reason(e: &sonic_rs::Error) -> &'static str {
+/// Input-free reason for a JSON failure so raw parser excerpts never leak settings text.
+fn json_error_reason(e: &json::Error) -> &'static str {
     match e.classify() {
         Category::Io => "io error while deserializing JSON",
         Category::Eof => "EOF while parsing JSON",
-        Category::NotFound => "JSON member not found",
-        Category::TypeUnmatched => "JSON value does not match the expected settings schema",
+        Category::Data => "JSON value does not match the expected settings schema",
         Category::Syntax => "invalid JSON syntax",
-        _ => "invalid JSON settings",
     }
 }
 
@@ -234,7 +159,7 @@ pub(crate) fn read_settings(bytes: &[u8]) -> Result<Posture, Fail> {
             setting::BODY_MAX_BYTES
         ))));
     }
-    let bag: Bag = sonic_rs::from_slice(bytes).map_err(|e| {
+    let bag: Bag = json::parse(bytes).map_err(|e| {
         refuse(msg::words(format_args!(
             "settings: {} (keys: {}, {})",
             json_error_reason(&e),

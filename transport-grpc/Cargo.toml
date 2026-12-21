@@ -20,7 +20,7 @@ crate-type = ["rlib"]
 # DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-sdk and nothing else; third-party crates come
 # from the workspace table (`{ workspace = true }`), which is busbar's dependency policy. This plugin opens no
 # socket, dials nothing and does no TLS (core owns every conn and its security), and it states no endpoint
-# (TRANSPORT-SECURITY-POLICY section 5). JSON is sonic-rs (SERDE-JSON-EXIT).
+# (TRANSPORT-SECURITY-POLICY section 5). JSON goes through the SDK's `json` facade.
 [features]
 # TEST HARNESS ONLY: the SDK host side, which the wire golden recorder (the plugin crate's tests/golden) drives
 # this image through its real entries with. Enabled by the plugin crate's dev-dependency and listed in
@@ -30,7 +30,7 @@ golden = ["busbar-plugin-sdk/host"]
 [dependencies]
 # Feature `memio`: the SDK's hyper helper (the in-plugin executor and byte pipes, the label sink, the output
 # state of a session); the plugin's busbar closure stays busbar-plugin-sdk and nothing else.
-busbar-plugin-sdk = { workspace = true, features = ["memio"] }
+busbar-plugin-sdk = { workspace = true, features = ["memio", "json"] }
 # HTTP/2 is `hyper`'s (the owner's PLUGIN LIBRARIES ruling: a prebuilt library, driven over the SDK's MemIo, with
 # no `tokio` runtime: the executor, the timer and the byte pipes are MemIo's); gRPC's own layer (the
 # length-prefixed message, grpc-timeout, grpc-status) is this crate's.
@@ -46,7 +46,6 @@ percent-encoding = { workspace = true }
 # The request path's hash maps: the fleet's foldhash aliases, not SipHash.
 foldhash = { workspace = true }
 serde = { workspace = true }
-sonic-rs = { workspace = true }
 
 [dev-dependencies]
 # The settings-schema tests read the published schema and settings as JSON.
