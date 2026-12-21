@@ -257,8 +257,12 @@ struct Inner {
     out: Output,
     /// Wire streams ended by the framer itself; reported as `Ended::Failed` when `hyper` finishes them.
     failed: foldhash::HashSet<u64>,
+    /// O(1) hint set when any stream in `announced` drains to `STREAM_LOW_WATER`.
+    writable_hint: Arc<AtomicBool>,
     /// Reusable scratch for retiring/draining call id sets without per-call allocations.
     scratch_ids: Vec<u64>,
+    /// Reusable scratch for UTF-8 truncation on core refusal text (`E_REFUSE`).
+    scratch_text: String,
 }
 
 impl Inner {
@@ -268,7 +272,8 @@ impl Inner {
     }
 
     fn full(&mut self, stream: u64) -> bool {
-        let full = flow_chan(&self.servers, &self.clients, stream).is_some_and(Chan::announce_full);
+        let full = flow_chan(&self.servers, &self.clients, stream)
+            .is_some_and(|chan| chan.announce_full(&self.writable_hint));
         if full {
             self.announced.insert(stream);
         }
@@ -276,9 +281,7 @@ impl Inner {
     }
 
     fn writable_ready(&self) -> bool {
-        self.announced.iter().any(|&id| {
-            flow_chan(&self.servers, &self.clients, id).is_some_and(Chan::writable_ready)
-        })
+        !self.announced.is_empty() && self.writable_hint.load(Ordering::Acquire)
     }
 
     fn alloc(&mut self) -> u64 {
@@ -1067,16 +1070,28 @@ impl Session {
                         "emit: a refusal's status is outside 400..=599",
                     ));
                 }
+                let mut text = std::mem::take(&mut g.scratch_text);
                 // Judge trailers-only vs trailers by whether a head actually went out, ignoring E_REFUSE_HEAD_SENT.
-                if !call.over {
-                    call.chan.drop_queued();
-                    let code = msg::status_of_refusal(status);
-                    let bytes = parts.first().copied().unwrap_or_default();
-                    call.close(status_trailers(code, &core_text(bytes)), false);
-                }
-                call.req_done = true;
-                let done = call.reply_done || call.wire.is_none();
-                let reader = if done { None } else { call.reader.take() };
+                let (done, reader) = {
+                    let Some(call) = g.servers.get_mut(&stream) else {
+                        text.clear();
+                        g.scratch_text = text;
+                        return Ok(());
+                    };
+                    if !call.over {
+                        call.chan.drop_queued();
+                        let code = msg::status_of_refusal(status);
+                        let bytes = parts.first().copied().unwrap_or_default();
+                        core_text_into(bytes, &mut text);
+                        call.close(status_trailers(code, &text), false);
+                    }
+                    call.req_done = true;
+                    let done = call.reply_done || call.wire.is_none();
+                    let reader = if done { None } else { call.reader.take() };
+                    (done, reader)
+                };
+                text.clear();
+                g.scratch_text = text;
                 if done {
                     g.retire(stream);
                 } else {
@@ -1546,11 +1561,14 @@ impl Session {
             servers,
             clients,
             scratch_ids,
+            writable_hint,
             ..
         } = &mut *g;
         if announced.is_empty() {
+            writable_hint.store(false, Ordering::Release);
             return false;
         }
+        writable_hint.store(false, Ordering::Release);
         scratch_ids.clear();
         let mut left = false;
         for &id in announced.iter() {
@@ -1558,11 +1576,12 @@ impl Session {
                 scratch_ids.push(id);
                 continue;
             };
-            if left || !chan.writable_ready() {
+            if !chan.writable_ready() {
                 continue;
             }
-            if out.writable(id).is_err() {
+            if left || out.writable(id).is_err() {
                 left = true;
+                writable_hint.store(true, Ordering::Release);
                 continue;
             }
             chan.writable_told();
@@ -1789,12 +1808,12 @@ impl<'a> EmitSet<'a> {
     }
 }
 
-/// Truncates refusal text to valid UTF-8 within [`msg::MESSAGE_TEXT_MAX`] from a bounded prefix.
+/// Truncates refusal text to valid UTF-8 within [`msg::MESSAGE_TEXT_MAX`] into a reused buffer.
 /// Reading `MAX + 3` bytes suffices because every input byte yields >= 1 output byte (including U+FFFD).
-fn core_text(bytes: &[u8]) -> String {
+fn core_text_into(bytes: &[u8], text: &mut String) {
     const MAX: usize = msg::MESSAGE_TEXT_MAX;
+    text.clear();
     let bytes = bytes.get(..MAX + 3).unwrap_or(bytes);
-    let mut text = String::with_capacity(bytes.len().min(MAX));
     for chunk in bytes.utf8_chunks() {
         let valid = chunk.valid();
         let room = MAX.saturating_sub(text.len());
@@ -1804,17 +1823,16 @@ fn core_text(bytes: &[u8]) -> String {
                 end -= 1;
             }
             text.push_str(&valid[..end]);
-            return text;
+            return;
         }
         text.push_str(valid);
         if !chunk.invalid().is_empty() {
             if MAX.saturating_sub(text.len()) < char::REPLACEMENT_CHARACTER.len_utf8() {
-                return text;
+                return;
             }
             text.push(char::REPLACEMENT_CHARACTER);
         }
     }
-    text
 }
 
 fn late(stream: u64, last: u64) -> Result<(), Fail> {

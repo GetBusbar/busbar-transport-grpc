@@ -7,6 +7,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 
@@ -46,6 +47,8 @@ struct State {
     in_hand: usize,
     /// `STREAM_FULL` emitted; waiting for drain to `STREAM_LOW_WATER` to emit `STREAM_WRITABLE`.
     announced: bool,
+    /// Shared session-level hint flipped when an announced stream drains to `STREAM_LOW_WATER`.
+    writable_hint: Option<Arc<AtomicBool>>,
     waker: Option<Waker>,
     head: Option<(StatusCode, HeaderMap)>,
     head_waker: Option<Waker>,
@@ -54,6 +57,14 @@ struct State {
 impl State {
     fn waiting(&self) -> usize {
         self.queued.saturating_add(self.in_hand)
+    }
+
+    fn notify_writable(&self) {
+        if self.announced && self.waiting() <= STREAM_LOW_WATER {
+            if let Some(hint) = &self.writable_hint {
+                hint.store(true, Ordering::Release);
+            }
+        }
     }
 }
 
@@ -193,6 +204,7 @@ impl Chan {
         let mut frames = {
             let mut s = self.state();
             s.queued = 0;
+            s.notify_writable();
             std::mem::take(&mut s.frames)
         };
         wipe_frames(&mut frames);
@@ -204,6 +216,7 @@ impl Chan {
             s.reset = true;
             s.queued = 0;
             s.in_hand = 0;
+            s.notify_writable();
             (
                 std::mem::take(&mut s.frames),
                 s.head.take(),
@@ -231,6 +244,7 @@ impl Chan {
             s.reset = true;
             s.queued = 0;
             s.in_hand = 0;
+            s.notify_writable();
             (
                 std::mem::take(&mut s.frames),
                 s.head.take(),
@@ -248,10 +262,13 @@ impl Chan {
         }
     }
 
-    pub(crate) fn announce_full(&self) -> bool {
+    pub(crate) fn announce_full(&self, hint: &Arc<AtomicBool>) -> bool {
         let mut s = self.state();
         let full = s.waiting() >= STREAM_HIGH_WATER;
-        s.announced |= full;
+        if full {
+            s.announced = true;
+            s.writable_hint = Some(Arc::clone(hint));
+        }
         full
     }
 
@@ -262,7 +279,9 @@ impl Chan {
     }
 
     pub(crate) fn writable_told(&self) {
-        self.state().announced = false;
+        let mut s = self.state();
+        s.announced = false;
+        s.writable_hint = None;
     }
 
     pub(crate) fn end(&self) {
@@ -334,6 +353,7 @@ impl Body for ChanBody {
         let mut s = self.0.state();
         // Next poll means hyper handed the previous frame to h2.
         s.in_hand = 0;
+        s.notify_writable();
         if s.reset {
             return Poll::Ready(Some(Err(h2::Error::from(h2::Reason::CANCEL))));
         }
@@ -403,8 +423,6 @@ impl Drop for ReplyFut {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     use super::*;
 
     struct TrackedOwner {
@@ -522,9 +540,10 @@ mod tests {
     #[test]
     fn small_frames_charge_per_frame_cost_toward_high_water() {
         let chan = Chan::default();
+        let hint = Arc::new(AtomicBool::new(false));
         let tiny = [0_u8, 0, 0, 0, 0];
         let mut pushed = 0_usize;
-        while !chan.announce_full() {
+        while !chan.announce_full(&hint) {
             chan.push(Frame::data(secure_bytes(&tiny)));
             pushed += 1;
             assert!(
@@ -539,6 +558,7 @@ mod tests {
         let mut cx = Context::from_waker(waker);
         while let Poll::Ready(Some(Ok(_))) = Pin::new(&mut body).poll_frame(&mut cx) {}
         assert!(chan.writable_ready());
+        assert!(hint.load(Ordering::Acquire));
     }
 
     #[test]

@@ -475,17 +475,5 @@ const STATUS_MESSAGE_SET: &AsciiSet = &CONTROLS
 /// Percent-encodes `text` for a `grpc-message` header.
 #[must_use]
 pub fn encode_status_message(text: &[u8]) -> String {
-    let mut out = Vec::with_capacity(encoded_len(text));
-    encode_status_message_into(text, &mut out);
-    String::from_utf8(out).expect("percent-encoding writes ASCII only")
-}
-
-fn encoded_len(text: &[u8]) -> usize {
-    percent_encode(text, STATUS_MESSAGE_SET).map(str::len).sum()
-}
-
-fn encode_status_message_into(text: &[u8], out: &mut Vec<u8>) {
-    for piece in percent_encode(text, STATUS_MESSAGE_SET) {
-        out.extend_from_slice(piece.as_bytes());
-    }
+    words(format_args!("{}", percent_encode(text, STATUS_MESSAGE_SET)))
 }
