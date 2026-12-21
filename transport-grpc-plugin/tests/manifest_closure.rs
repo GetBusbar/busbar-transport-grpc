@@ -1,15 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! A transport knows only how to talk to core: its manifests name no other plugin's repository. The only
-//! `busbar-*` source a manifest of this workspace may fetch from git is core itself (`.../busbar.git`, the
-//! SDK `busbar-plugin-sdk`); a helper two plugins share lives in that SDK, never in
-//! one plugin's repository for another to depend on.
+//! Verifies no workspace manifest depends on another `busbar-*` plugin repository (only core `busbar.git`).
 
 use std::fs;
 use std::path::Path;
 
-/// Every `git = "<url>"` value in one manifest.
 fn git_urls(text: &str) -> Vec<String> {
     let mut urls = Vec::new();
     for line in text.lines() {
@@ -24,7 +20,6 @@ fn git_urls(text: &str) -> Vec<String> {
     urls
 }
 
-/// The repository name of a git url: its last path segment without `.git`.
 fn repo_name(url: &str) -> &str {
     let last = url.trim_end_matches('/').rsplit('/').next().unwrap_or(url);
     last.strip_suffix(".git").unwrap_or(last)

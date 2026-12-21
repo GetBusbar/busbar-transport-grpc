@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Busbar settings profile, in addition to JSON Schema 2020-12.
-//! Compile this helper with the same serde_json number representation as the parser.
-//! Validate the original parsed bytes before any numeric conversion or serialization.
+//! Busbar integer-token settings profile layered on JSON Schema 2020-12.
+//! Must share `serde_json`'s number representation with the parser and validate before numeric conversion.
 
 use jsonschema::{Keyword, ValidationError, Validator};
 use serde_json::Value;

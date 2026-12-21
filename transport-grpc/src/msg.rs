@@ -1,36 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE gRPC LAYER'S BYTES (gRPC over HTTP/2, `PROTOCOL-HTTP2.md`): the length-prefixed message,
-//! `grpc-status` and its classes, the percent-encoded `grpc-message`, `grpc-timeout`.
-//!
-//! A message on this wire, both ways, is its LENGTH-PREFIXED FORM: one flag byte (`0` = not
-//! compressed; this transport negotiates no compression, and a call whose `grpc-encoding` names one
-//! is answered `UNIMPLEMENTED` with the `grpc-accept-encoding` it takes, [`unsupported_encoding`]),
-//! a four-byte big-endian length, the payload. The transport's streams carry these frames as a byte
-//! stream (`STREAM_BODY` flags 0, IF §8.7): a `STREAM_BODY` carries any run of the stream's bytes, not
-//! one whole frame, and the frames both ends send are checked as they pass by the same cutter.
+//! gRPC-over-HTTP/2 wire framing (`PROTOCOL-HTTP2.md`): length-prefixed messages,
+//! `grpc-status`, percent-encoded `grpc-message`, and `grpc-timeout`.
 
 use std::borrow::Cow;
 
 use percent_encoding::{percent_encode, AsciiSet, CONTROLS};
 
-/// The prefix of a length-prefixed message.
+/// Length-prefixed gRPC message header size (1 flag byte + 4-byte length).
 pub const PREFIX: usize = 5;
 
-/// The words of a failure, from `args`: the one place a failure's or refusal's text is built, on
-/// the error path that reports it.
 pub(crate) fn words(args: std::fmt::Arguments<'_>) -> String {
-    // TODO(cold): move to the central `cold` module once it is on dev; until then this module is
-    // not marked request-path.
     std::fmt::format(args)
 }
 
-/// The one content type every gRPC answer and request carries (its `+proto`/`+json` forms extend
-/// it).
+/// Base gRPC `content-type` media type.
 pub const CONTENT_TYPE: &str = "application/grpc";
 
-/// Whether `v` is a gRPC content type: `application/grpc`, or it followed by `+` or `;`.
+/// Returns `true` if `v` is `application/grpc` (optionally followed by `+` or `;`).
 #[must_use]
 pub fn is_grpc_content_type(v: &[u8]) -> bool {
     let base = CONTENT_TYPE.as_bytes();
@@ -39,34 +27,30 @@ pub fn is_grpc_content_type(v: &[u8]) -> bool {
         && matches!(v.get(base.len()), None | Some(b'+' | b';'))
 }
 
-/// The prefix of a message whose payload is `len` bytes; `None` past `u32::MAX`, a length no
-/// prefix states.
+/// Builds a 5-byte uncompressed gRPC message prefix, or `None` if `len` exceeds `u32::MAX`.
 #[must_use]
 pub fn prefix(len: usize) -> Option<[u8; PREFIX]> {
     let n = u32::try_from(len).ok()?.to_be_bytes();
     Some([0, n[0], n[1], n[2], n[3]])
 }
 
-/// Why a message stream is not one.
+/// gRPC message framing or encoding error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Bad {
-    /// A message is compressed, and no compression was agreed.
+    /// Message has compression flag set when no compression was negotiated.
     Compressed,
-    /// The compression flag is neither zero nor one.
+    /// Message compression flag is neither 0 nor 1.
     InvalidFlag(u8),
-    /// The call's `grpc-encoding` names a compression this door does not take: the name, as text.
+    /// Request `grpc-encoding` names an unsupported compression algorithm.
     Encoding(String),
-    /// A message is larger than the ceiling: its stated length, and the ceiling.
+    /// Declared message length `(actual, limit)` exceeds the configured maximum.
     TooLarge(usize, usize),
-    /// The stream ended inside a message.
+    /// Stream ended mid-message.
     Truncated,
 }
 
 impl Bad {
-    /// The `grpc-status` a call fails with for it: `RESOURCE_EXHAUSTED` for an oversize message, on
-    /// every path a message is judged on, both ways and both roles (gRPC's status codes: "received
-    /// message larger than max"); `UNIMPLEMENTED` for a compression the door does not take (gRPC's
-    /// compression rules, `compression.md`); `INTERNAL` else.
+    /// Maps the error to a `grpc-status` code (`RESOURCE_EXHAUSTED`, `UNIMPLEMENTED`, or `INTERNAL`).
     #[must_use]
     pub fn status(&self) -> u16 {
         match self {
@@ -76,23 +60,20 @@ impl Bad {
         }
     }
 
-    /// The failure's words as a `grpc-message` value ([`encode_status_message`]).
+    /// Returns the percent-encoded `grpc-message` for this error.
     #[must_use]
     pub fn encoded_message(&self) -> String {
-        // TODO(cold): the failure's words, built on the refusal that states them.
         encode_status_message(self.to_string().as_bytes())
     }
 }
 
-/// The compression a call's `grpc-encoding` value `v` names, where this door does not take it:
-/// every value but `identity`, the one encoding it takes.
+/// Returns `Some(Bad::Encoding)` if `v` is not `identity`.
 #[must_use]
 pub fn unsupported_encoding(v: &[u8]) -> Option<Bad> {
     if v == ACCEPT_ENCODING.as_bytes() {
         return None;
     }
-    // TODO(cold): a refused call names the encoding it asked for, as text: its first
-    // `ENCODING_NAME_MAX` bytes, so the refusal is never much larger than a sane request's name.
+    // Truncate echoed encoding name so refusal headers stay bounded.
     let shown = &v[..v.len().min(ENCODING_NAME_MAX)];
     let mut name = shown.escape_ascii().to_string();
     if shown.len() < v.len() {
@@ -101,7 +82,6 @@ pub fn unsupported_encoding(v: &[u8]) -> Option<Bad> {
     Some(Bad::Encoding(name))
 }
 
-/// The most bytes of a refused `grpc-encoding` value its refusal names.
 const ENCODING_NAME_MAX: usize = 64;
 
 impl std::fmt::Display for Bad {
@@ -127,25 +107,19 @@ impl std::fmt::Display for Bad {
     }
 }
 
-/// Checks that a byte stream is a sequence of whole length-prefixed messages, holding none of it:
-/// every byte is judged as it passes, so a stream carries a message of any size within the limit in
-/// constant memory. A prefix is judged the moment its fifth byte arrives (an oversize length is
-/// refused before its body does), and the stream's end must fall between messages.
+/// Constant-memory streaming validator for length-prefixed gRPC message boundaries and size limits.
 #[derive(Debug, Clone)]
 pub struct FrameCheck {
-    /// The largest message payload, in bytes.
     max: usize,
-    /// The prefix being read, and how many of its bytes are in.
     prefix: [u8; PREFIX],
     have: usize,
-    /// Payload bytes the current message still owes.
     owed: usize,
-    /// The saved prefix was rejected and must yield the same error on every later call.
+    /// Latches the first framing error so subsequent calls return the same error.
     failed: bool,
 }
 
 impl FrameCheck {
-    /// A checker whose messages are at most `max` payload bytes.
+    /// Creates a frame checker enforcing `max` payload bytes per message.
     #[must_use]
     pub fn new(max: usize) -> Self {
         Self {
@@ -157,12 +131,11 @@ impl FrameCheck {
         }
     }
 
-    /// Judge `bytes`, the next bytes of the stream.
+    /// Validates the next slice of stream bytes.
     ///
     /// # Errors
     ///
-    /// The stream is not a message stream: a compressed or invalid flag, or a message over the
-    /// limit. The checker keeps that answer for every later push.
+    /// Returns [`Bad`] on an invalid/compressed flag or oversize length; subsequent calls replay that error.
     pub fn push(&mut self, mut bytes: &[u8]) -> Result<(), Bad> {
         if self.failed {
             return self.end();
@@ -216,17 +189,17 @@ impl FrameCheck {
         Ok(len)
     }
 
-    /// Whether the bytes judged so far end between messages.
+    /// Returns `true` when all pushed bytes end on a message boundary with no latched error.
     #[must_use]
     pub fn at_boundary(&self) -> bool {
         !self.failed && self.have == 0 && self.owed == 0
     }
 
-    /// The stream ended.
+    /// Finalizes the stream check.
     ///
     /// # Errors
     ///
-    /// [`Bad::Truncated`] when it ended inside a message.
+    /// Returns the latched error, or [`Bad::Truncated`] if the stream ended mid-message.
     pub fn end(&self) -> Result<(), Bad> {
         if self.failed {
             self.payload_len(self.prefix).map(|_| ())
@@ -238,14 +211,14 @@ impl FrameCheck {
     }
 }
 
-/// The field the call's status travels in (the trailers, or a trailers-only head).
+/// `grpc-status` header name.
 pub const GRPC_STATUS: &str = "grpc-status";
-/// The field the status's text travels in, percent-encoded.
+/// `grpc-message` header name.
 pub const GRPC_MESSAGE: &str = "grpc-message";
-/// The field a call's deadline travels in.
+/// `grpc-timeout` header name.
 pub const GRPC_TIMEOUT: &str = "grpc-timeout";
-/// Parse a gRPC timeout into nanoseconds. The wire carries at most eight decimal digits
-/// followed by one case-sensitive unit. Very long budgets saturate the host clock.
+
+/// Parses `grpc-timeout` (1-8 decimal digits + case-sensitive unit) into nanoseconds, saturating on overflow.
 pub(crate) fn timeout_ns(value: &[u8]) -> Result<u64, &'static str> {
     let Some((&unit, digits)) = value.split_last() else {
         return Err("grpc-timeout is not a duration");
@@ -268,17 +241,14 @@ pub(crate) fn timeout_ns(value: &[u8]) -> Result<u64, &'static str> {
     Ok(count.saturating_mul(scale))
 }
 
-/// Render a remaining nanosecond budget without extending it. Use the finest unit that
-/// fits gRPC's eight-digit limit; an exhausted budget is explicitly `0n`, never absent.
+/// Formats remaining nanoseconds using the finest unit fitting 8 digits without extending the budget; 0 renders as `0n`.
 pub(crate) fn timeout_value(remaining_ns: u64) -> String {
     let mut text = [0_u8; TIMEOUT_TEXT_MAX];
     String::from_utf8(timeout_text(remaining_ns, &mut text).to_vec()).expect("digits and a unit")
 }
 
-/// The longest `grpc-timeout` value: eight digits and the unit.
 pub(crate) const TIMEOUT_TEXT_MAX: usize = 9;
 
-/// [`timeout_value`]'s text, written into `text` (no allocation).
 pub(crate) fn timeout_text(remaining_ns: u64, text: &mut [u8; TIMEOUT_TEXT_MAX]) -> &[u8] {
     for (unit, scale) in [
         (b'n', 1_u64),
@@ -299,8 +269,6 @@ pub(crate) fn timeout_text(remaining_ns: u64, text: &mut [u8; TIMEOUT_TEXT_MAX])
     unreachable!("every u64 nanosecond budget fits in eight digits of hours")
 }
 
-/// `n` in decimal, right-aligned at the end of `out` (which must hold every digit): how many
-/// digits it took.
 pub(crate) fn decimal(mut n: u64, out: &mut [u8]) -> usize {
     let mut at = out.len();
     loop {
@@ -313,16 +281,15 @@ pub(crate) fn decimal(mut n: u64, out: &mut [u8]) -> usize {
     }
 }
 
-/// The field naming the compression a call's messages are in.
+/// `grpc-encoding` header name.
 pub const GRPC_ENCODING: &str = "grpc-encoding";
-/// The field naming the compressions a server takes, on an answer refusing another.
+/// `grpc-accept-encoding` header name.
 pub const GRPC_ACCEPT_ENCODING: &str = "grpc-accept-encoding";
-/// The one compression this door takes: none.
+/// Only supported gRPC message encoding (`identity`).
 pub const ACCEPT_ENCODING: &str = "identity";
 
 /// `OK`.
 pub const OK: u16 = 0;
-/// `CANCELLED`.
 const CANCELLED: u16 = 1;
 /// `UNKNOWN`.
 pub const UNKNOWN: u16 = 2;
@@ -343,8 +310,7 @@ pub const UNAVAILABLE: u16 = 14;
 /// `UNAUTHENTICATED`.
 pub const UNAUTHENTICATED: u16 = 16;
 
-/// The `grpc-status` an answer that is not gRPC stands for, by its HTTP status
-/// (`http-grpc-status-mapping.md`).
+/// Maps an HTTP status code to `grpc-status` per gRPC's `http-grpc-status-mapping.md`.
 #[must_use]
 pub fn status_of_http(code: u16) -> u16 {
     use http::StatusCode;
@@ -365,9 +331,7 @@ pub fn status_of_http(code: u16) -> u16 {
     }
 }
 
-/// The `grpc-status` an HTTP/2 error `code` stands for on a dialled stream it ended (a reset or a
-/// GOAWAY, either end's), before or after the answer's head alike: gRPC over HTTP/2
-/// (PROTOCOL-HTTP2.md, "Errors").
+/// Maps an HTTP/2 error code to `grpc-status` per gRPC-over-HTTP/2 (`PROTOCOL-HTTP2.md`).
 #[must_use]
 pub fn status_of_reset(code: u32) -> u16 {
     match h2::Reason::from(code) {
@@ -379,7 +343,7 @@ pub fn status_of_reset(code: u32) -> u16 {
     }
 }
 
-/// An HTTP/2 error `code`'s name (RFC 9113 §7), or its number where HTTP/2 defines none.
+/// Returns the RFC 9113 §7 name for an HTTP/2 error code, or its hex code if unknown.
 #[must_use]
 pub fn reset_name(code: u32) -> Cow<'static, str> {
     const NAMES: [&str; 14] = [
@@ -407,13 +371,8 @@ pub fn reset_name(code: u32) -> Cow<'static, str> {
         )
 }
 
-/// The `grpc-status` a refusal's neutral status (`emit(E_REFUSE)`'s arg) stands for on a call's
-/// end: the HTTP-to-status table, with `413` and `429` as `RESOURCE_EXHAUSTED`.
-///
-/// A refusal is core ending the call by its own limits, so a `429` there is a budget or rate limit
-/// spent, which gRPC names `RESOURCE_EXHAUSTED`; C-TRANSPORT-REFUSE (ABI-MIN3-INTERFACE §14) pins
-/// `emit(E_REFUSE, 429, "budget")` to `grpc-status` 8. A dialled far end's bare HTTP `429` still
-/// reads `UNAVAILABLE` ([`status_of_http`]), as gRPC's HTTP mapping says.
+/// Maps a core refusal status (`E_REFUSE`) to `grpc-status`.
+/// Maps `413` and `429` to `RESOURCE_EXHAUSTED` (core budget/rate limits), unlike upstream HTTP `429` (`UNAVAILABLE`).
 #[must_use]
 pub fn status_of_refusal(status: u32) -> u16 {
     match status {
@@ -426,7 +385,7 @@ pub fn status_of_refusal(status: u32) -> u16 {
     }
 }
 
-/// A `grpc-status` value, read: the canonical codes are `0..=16`; anything else is `UNKNOWN`.
+/// Parses canonical `grpc-status` codes `0..=16`; returns `UNKNOWN` otherwise.
 #[must_use]
 pub fn parse_status(v: &[u8]) -> u16 {
     match v.trim_ascii() {
@@ -436,9 +395,8 @@ pub fn parse_status(v: &[u8]) -> u16 {
     }
 }
 
-/// The fixed sentence a dialled far end's status `code` reaches core with as its `grpc-message`, in
-/// place of the far end's own words (empty for `OK`: no message). A far end's `grpc-message` and
-/// `grpc-status-details-bin` are its prose: they never reach core, another kind or a client.
+/// Fixed `grpc-message` text for an upstream status code (empty for `OK`).
+/// Replaces upstream `grpc-message`/`grpc-status-details-bin` so untrusted prose never reaches core or clients.
 #[must_use]
 pub fn far_status_text(code: u16) -> &'static str {
     match code {
@@ -462,12 +420,10 @@ pub fn far_status_text(code: u16) -> &'static str {
     }
 }
 
-/// The most bytes of the text core writes for a refusal (`emit(E_REFUSE)`) that its `grpc-message` carries.
+/// Maximum byte length of core refusal text encoded into `grpc-message`.
 pub const MESSAGE_TEXT_MAX: usize = 4096;
 
-/// The bytes a `grpc-message` this door writes escapes: every control, space, every non-ASCII byte
-/// and `"#%<>` `` ` `` `?{}` (a stricter set than gRPC's `%` plus outside `0x20..=0x7e`, so the
-/// value is a valid header value and a URL-safe one).
+/// Escapes controls, space, non-ASCII, and `"#%<>` `` ` `` `?{}` (stricter than gRPC's minimum for header/URL safety).
 const STATUS_MESSAGE_SET: &AsciiSet = &CONTROLS
     .add(b' ')
     .add(b'"')
@@ -480,8 +436,7 @@ const STATUS_MESSAGE_SET: &AsciiSet = &CONTROLS
     .add(b'{')
     .add(b'}');
 
-/// `text` as a `grpc-message` value, for every `grpc-message` this door writes, on either accept
-/// side.
+/// Percent-encodes `text` for a `grpc-message` header.
 #[must_use]
 pub fn encode_status_message(text: &[u8]) -> String {
     let mut out = Vec::with_capacity(encoded_len(text));
@@ -489,12 +444,10 @@ pub fn encode_status_message(text: &[u8]) -> String {
     String::from_utf8(out).expect("percent-encoding writes ASCII only")
 }
 
-/// The length of [`encode_status_message`]'s value for `text`.
 fn encoded_len(text: &[u8]) -> usize {
     percent_encode(text, STATUS_MESSAGE_SET).map(str::len).sum()
 }
 
-/// [`encode_status_message`], appended to `out`.
 fn encode_status_message_into(text: &[u8], out: &mut Vec<u8>) {
     for piece in percent_encode(text, STATUS_MESSAGE_SET) {
         out.extend_from_slice(piece.as_bytes());

@@ -169,3 +169,11 @@ hyper = { git = "https://github.com/MattJackson/hyper", rev = "9847bcc20dd22134c
 # (serde buffering, YAML) and an authenticated Value hand-off, offered upstream (cloudwego/sonic-rs).
 sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "1241c129cef83686109f820825206f56ff470f67" }
 # END RENDERED by `busbar-release plugin heal`
+
+[profile.release]
+# Fleet release profile: fat LTO, single CGU, stripped symbols; panic stays unwind for FFI catch_unwind.
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "unwind"

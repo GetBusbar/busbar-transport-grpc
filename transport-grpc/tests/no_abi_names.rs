@@ -1,20 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! LR-185 abi-names (busbar-release LINT-RULES): the plugin's source names no SDK wire path, so an ABI swap changes no
-//! line here (the SDK's typed trait and adapter own the wire). The scan is busbar-release's `abi_names`: paths rooted
-//! at `busbar_plugin_sdk`, written out or grouped; a plugin's own names are its own. Comments and string literals are
-//! left out, and `tests` directories and `*tests.rs` files are skipped.
+//! Ensures plugin source files do not reference internal `busbar_plugin_sdk` wire paths.
 
-/// The SDK's crate name: every banned path starts here.
 const ROOT: &str = "busbar_plugin_sdk";
 
-/// First segments under the root a plugin may not name: the wire modules.
 const MODULES: &[&str] = &[
     "__wire", "records", "ffi", "types", "call", "wire", "bridge", "kinds",
 ];
 
-/// Two-segment paths a plugin may not name: a kind's tags, the host table, the raw NEED surface.
 const PAIRS: &[(&str, &str)] = &[
     ("need", "need"),
     ("need", "ChainBytes"),
@@ -29,7 +23,6 @@ const PAIRS: &[(&str, &str)] = &[
     ("transport", "tag"),
 ];
 
-/// Items a plugin may not name directly under the root: the call and out shapes, the status, the host table.
 const ITEMS: &[&str] = &["Call", "RawOut", "Status", "HostFns"];
 
 #[derive(PartialEq)]
@@ -41,7 +34,6 @@ enum Tok {
     Comma,
 }
 
-/// Each banned SDK path in `src`, with its 1-based line (`busbar_plugin_sdk::records`, `..::secret::tag`).
 fn scan(src: &str) -> Vec<(usize, String)> {
     let toks = tokens(src);
     let mut found = Vec::new();
@@ -54,7 +46,6 @@ fn scan(src: &str) -> Vec<(usize, String)> {
     found
 }
 
-/// The use-tree at `toks[at..]` under `prefix`; returns the index past it.
 fn walk_tree(
     toks: &[(usize, Tok)],
     at: usize,
@@ -101,7 +92,6 @@ fn banned(path: &[String]) -> bool {
     }
 }
 
-/// Words, `::`, braces and commas with their line; comments and string, char and raw-string literals left out.
 fn tokens(src: &str) -> Vec<(usize, Tok)> {
     let mut out = Vec::new();
     let (mut line, mut chars) = (1, src.chars().peekable());
@@ -147,7 +137,6 @@ fn tokens(src: &str) -> Vec<(usize, Tok)> {
 
 type Chars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
 
-/// Past the next `end` (counting lines).
 fn skip_to(chars: &mut Chars<'_>, line: &mut usize, end: &str) {
     let mut tail = String::new();
     for c in chars.by_ref() {
@@ -161,7 +150,6 @@ fn skip_to(chars: &mut Chars<'_>, line: &mut usize, end: &str) {
     }
 }
 
-/// Past a string literal's closing quote (and `hashes` `#` for a raw one), counting lines.
 fn skip_string(chars: &mut Chars<'_>, line: &mut usize, hashes: usize) {
     while let Some(c) = chars.next() {
         match c {

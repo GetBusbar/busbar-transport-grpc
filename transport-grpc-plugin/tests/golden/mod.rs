@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The wire golden recorder (test code; the engine's busbar-plugin-test `golden::transport`, which this repository
-//! does not link): drives this plugin's linked image through its real entries, the crossings core makes, on a fixed
-//! clock, and records every answer byte for byte, one line per crossing: `<label> <status> <hex>`. Equal
-//! transcripts are identical wire bytes, save two per-run values written as fixed placeholders (see [`recorded`]).
+//! Wire golden recorder driving the linked plugin on a fixed clock (`<label> <status> <hex>` per crossing).
+//! Masks per-run heap handles and `date` headers and canonicalizes HPACK header blocks (see [`recorded`]).
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -17,9 +15,7 @@ use busbar_plugin_sdk::host::Host;
 use busbar_plugin_sdk::host_side::host_vt::{host, CryptoOut, HostCrypto, Req, StreamDigest};
 use busbar_plugin_sdk::transport as tp;
 use busbar_plugin_sdk::types::{Bytes, Call, Slice, Status};
-/// Deterministic stand-in crypto: every answer is a mix (FNV-1a lanes) of the algorithm, the key and the data, as long
-/// as that algorithm's real output, and `random` is a counter mix; so a transcript is the same on every run and a
-/// handshake that digests or draws random bytes still completes.
+/// Deterministic FNV-1a stand-in crypto so golden transcripts are reproducible across runs.
 struct NoCrypto;
 
 fn mix(alg: u32, key: &[u8], parts: &[&[u8]], len: usize) -> Vec<u8> {
@@ -93,10 +89,8 @@ impl HostCrypto for NoCrypto {
     }
 }
 
-/// The answer block every crossing writes into (16 MiB, the reply cap).
 const MAX_OUT: usize = 16 << 20;
 
-/// One crossing, recorded as a line. Returns its answer bytes.
 fn cross(
     log: &mut String,
     conn: &mut Conn,
@@ -114,15 +108,8 @@ fn cross(
     bytes
 }
 
-/// The answer as recorded. The records are parsed (tag u16, reserved u16, body length u32, body, padded to 8) and two
-/// per-run values are written as fixed placeholders; every other byte is kept as answered, save HTTP/2 header blocks:
-/// - an `open` answer's INSTANCE record body is the boxed instance's heap address (a per-run handle): zero;
-/// - the value of a `date` header the plugin or hyper made, in the session's connection bytes (its WIRE_PART tails),
-///   is the wall clock of the second it ran in: [`DATE_MASK`] ([`date_value`]; a date the steps supplied is kept);
-/// - an HTTP/2 HEADERS frame's header block is recorded in canonical form ([`Conn::canonical`]): its header list,
-///   free of the encoder's dynamic-table state, which a date crossing a second changes.
-///
-/// When a record's length (or a HEADERS frame's) changes, it is restated and the record padded again.
+/// Normalizes per-run variance: zeroes `open` INSTANCE handles, masks generated `date` headers,
+/// and canonicalizes HTTP/2 HEADERS blocks so dynamic-table drift does not break golden diffs.
 fn recorded(label: &str, answer: &[u8], conn: &mut Conn) -> Vec<u8> {
     let open = label == "open" || label.starts_with("open.");
     let mut out = Vec::with_capacity(answer.len());
@@ -145,7 +132,7 @@ fn recorded(label: &str, answer: &[u8], conn: &mut Conn) -> Vec<u8> {
             }
         } else {
             if rec_tag == tp::tag::WIRE_SEALED {
-                // Bytes the engine writes into the connection, unseen here: the frames that follow cannot be read.
+                // Sealed bytes are written by the engine outside our view; stop tracking HTTP/2 frames.
                 conn.lost = true;
             }
             out.extend_from_slice(whole);
@@ -156,14 +143,12 @@ fn recorded(label: &str, answer: &[u8], conn: &mut Conn) -> Vec<u8> {
     out
 }
 
-/// The record head at `at` (tag u16, reserved u16, body length u32; native-endian): its tag and body length.
 fn record_head(bytes: &[u8], at: usize) -> Option<(u16, usize)> {
     let rec_tag = u16::from_ne_bytes(bytes.get(at..at + 2)?.try_into().ok()?);
     let len = u32::from_ne_bytes(bytes.get(at + 4..at + 8)?.try_into().ok()?);
     Some((rec_tag, usize::try_from(len).ok()?))
 }
 
-/// A record with `head`'s tag and reserved half-word and a new `body`: its length restated, padded to 8 with zeros.
 fn push_record(out: &mut Vec<u8>, head: &[u8], body: &[u8]) {
     out.extend_from_slice(head.get(..4).unwrap_or_default());
     out.extend_from_slice(&u32::try_from(body.len()).unwrap_or(u32::MAX).to_ne_bytes());
@@ -171,19 +156,13 @@ fn push_record(out: &mut Vec<u8>, head: &[u8], body: &[u8]) {
     out.resize(out.len() + body.len().next_multiple_of(8) - body.len(), 0);
 }
 
-/// A WIRE_PART body's fixed head (stream u64, class u32, reserved u32); the connection bytes follow it.
 const WIRE_PART_HEAD: usize = 16;
 
-/// Every recorded `date` header value the plugin or hyper made: a fixed placeholder as long as an IMF-fixdate (29
-/// octets).
 const DATE_MASK: &[u8] = b"Thu, 01 Jan 1970 00:00:00 GMT";
 
-/// The `date` a transcript's own steps state on a head they hand the plugin. A head that carries it passes it
-/// through, so it is recorded as answered (never masked): the transcript shows a stated date goes out unchanged.
+/// Fixed date supplied by test steps; passed through unmasked to verify date preservation.
 const SUPPLIED_DATE: &[u8] = b"Sun, 06 Nov 1994 08:49:37 GMT";
 
-/// A `date` field's value as recorded: [`SUPPLIED_DATE`] as answered, any other (the wall clock of the second the
-/// run made it in) as [`DATE_MASK`].
 fn date_value(value: &[u8]) -> &[u8] {
     if value == SUPPLIED_DATE {
         value
@@ -192,24 +171,15 @@ fn date_value(value: &[u8]) -> &[u8] {
     }
 }
 
-/// The HTTP/2 client connection preface.
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
-/// What the recorder has read of the current session's connection bytes (its WIRE_PART tails, in order), to find
-/// every answer head in them.
 struct Conn {
-    /// Unknown before the first part: HTTP/1 (heads in text) or HTTP/2 (frames, heads in HPACK).
     h2: Option<bool>,
-    /// The bytes could not be followed (sealed bytes, or an HTTP/2 header block not whole in one part): nothing is
-    /// rewritten from here, so a `date` that follows stays as answered and the transcript shows it.
+    /// Set when framing cannot be followed (sealed bytes or split header blocks), disabling further masking.
     lost: bool,
-    /// HTTP/2: the bytes of the current frame (or of the preface) still to pass, which run on into later parts.
     skip: usize,
-    /// HTTP/2: the start of a frame header split across parts.
     partial: Vec<u8>,
-    /// HTTP/2: the HPACK dynamic table of these bytes as the encoder keeps it (newest first): name and value.
     table: VecDeque<(Vec<u8>, Vec<u8>)>,
-    /// HTTP/2: the dynamic table's size and its maximum.
     size: usize,
     max: usize,
 }
@@ -227,13 +197,11 @@ impl Conn {
         }
     }
 
-    /// A new session's connection: nothing read yet.
     fn renew(&mut self) -> &mut Self {
         *self = Self::new();
         self
     }
 
-    /// One WIRE_PART tail as recorded, or `None` when it is recorded as answered.
     fn part(&mut self, tail: &[u8]) -> Option<Vec<u8>> {
         if self.lost {
             return None;
@@ -245,7 +213,7 @@ impl Conn {
                 if preface {
                     self.skip = PREFACE.len();
                 }
-                // A server's HTTP/2 bytes open with its SETTINGS frame (type 4, stream 0).
+                // Server HTTP/2 streams begin with SETTINGS (type 4, stream 0).
                 let settings = tail.get(3) == Some(&4) && tail.get(5..9) == Some(&[0; 4][..]);
                 *self.h2.insert(preface || settings)
             }
@@ -259,8 +227,6 @@ impl Conn {
         changed.then_some(bytes)
     }
 
-    /// HTTP/2: walks the frames (length u24, type, flags, stream u32, payload) and records each HEADERS frame's
-    /// header block in its canonical form ([`Conn::canonical`]), the frame's length restated. True when one was.
     fn frames(&mut self, bytes: &mut Vec<u8>) -> bool {
         const HEADERS: u8 = 0x1;
         const CONTINUATION: u8 = 0x9;
@@ -278,7 +244,6 @@ impl Conn {
                 continue;
             }
             if !self.partial.is_empty() || left < 9 {
-                // A frame header split across parts: its payload starts in a later part.
                 let take = (9 - self.partial.len()).min(left);
                 self.partial
                     .extend_from_slice(bytes.get(at..at + take).unwrap_or_default());
@@ -311,7 +276,6 @@ impl Conn {
                 _ => None,
             };
             let Some(payload) = payload else {
-                // A header block not whole in this one frame of this one part.
                 self.lost = true;
                 return changed;
             };
@@ -330,8 +294,6 @@ impl Conn {
         }
     }
 
-    /// A HEADERS frame's payload (`flags`: PADDED adds a pad length and padding, PRIORITY five bytes) with its header
-    /// block in canonical form; `None` when the block continues in a CONTINUATION frame or cannot be read.
     fn block(&mut self, flags: u8, payload: &[u8]) -> Option<Vec<u8>> {
         const END_HEADERS: u8 = 0x4;
         const PADDED: u8 = 0x8;
@@ -352,26 +314,19 @@ impl Conn {
         Some([payload.get(..from)?, &canonical, payload.get(to..)?].concat())
     }
 
-    /// An HPACK header block (RFC 7541 §6) in canonical form: decoded through the static and dynamic tables (the
-    /// dynamic one kept as the encoder keeps it), then every field, in order, re-encoded as a literal without
-    /// indexing with a literal name and plain (not Huffman) strings, and no table size update. Why: h2's encoder
-    /// indexes `date` in its dynamic table, so when a run crosses a second between two answers on one connection
-    /// it adds a second entry and every later index moves; the canonical form holds the header list only, the
-    /// same on every run. The `date` value is then recorded by [`date_value`]. `None` when it cannot be read.
+    /// Re-encodes an HPACK block (RFC 7541 §6) as plain non-indexed literals with masked `date`.
+    /// Prevents dynamic-table index drift when a test run crosses a wall-clock second boundary.
     fn canonical(&mut self, block: &[u8]) -> Option<Vec<u8>> {
         let mut out = Vec::with_capacity(block.len() * 2);
         let mut at = 0;
         while let Some(&first) = block.get(at) {
             let (name, value) = if first & 0x80 != 0 {
-                // An indexed field.
                 self.entry(int(block, &mut at, 7)?)?
             } else if first & 0xe0 == 0x20 {
-                // A dynamic table size update.
                 self.max = int(block, &mut at, 5)?;
                 self.evict();
                 continue;
             } else {
-                // A literal field: with incremental indexing (01), without indexing (0000) or never indexed (0001).
                 let indexing = first & 0xc0 == 0x40;
                 let index = int(block, &mut at, if indexing { 6 } else { 4 })?;
                 let name = if index == 0 {
@@ -396,7 +351,6 @@ impl Conn {
         Some(out)
     }
 
-    /// Table entry `index` (1 to 61 the static table, then the dynamic table, newest first): name and value.
     fn entry(&self, index: usize) -> Option<(Vec<u8>, Vec<u8>)> {
         match index.checked_sub(STATIC_TABLE.len() + 1) {
             None => {
@@ -407,7 +361,6 @@ impl Conn {
         }
     }
 
-    /// A field added to the dynamic table (its size: name, value and 32 octets), the oldest evicted to fit.
     fn insert(&mut self, name: Vec<u8>, value: Vec<u8>) {
         self.size += name.len() + value.len() + 32;
         self.table.push_front((name, value));
@@ -424,12 +377,10 @@ impl Conn {
     }
 }
 
-/// An HTTP/2 frame header's payload length.
 fn frame_len(head: &[u8; 9]) -> usize {
     usize::try_from(u32::from_be_bytes([0, head[0], head[1], head[2]])).unwrap_or(usize::MAX)
 }
 
-/// A plain HPACK string literal (H = 0): its length (7-bit prefix integer, RFC 7541 §5.1) and its octets.
 fn literal(out: &mut Vec<u8>, octets: &[u8]) {
     let mut len = octets.len();
     if len < 0x7f {
@@ -446,9 +397,6 @@ fn literal(out: &mut Vec<u8>, octets: &[u8]) {
     out.extend_from_slice(octets);
 }
 
-/// HTTP/1: every answer head the part starts with (a status line `HTTP/1.x`, field lines, the empty line; an interim
-/// head may be followed by the final one): its `date` field's value is recorded by [`date_value`]. True when one
-/// was masked.
 fn heads(bytes: &mut Vec<u8>) -> bool {
     let mut masked = false;
     let mut at = 0;
@@ -493,13 +441,11 @@ fn heads(bytes: &mut Vec<u8>) -> bool {
     masked
 }
 
-/// Where the line starting at `from` ends (its CR LF).
 fn line_end(bytes: &[u8], from: usize) -> Option<usize> {
     let at = bytes.get(from..)?.windows(2).position(|w| w == b"\r\n")?;
     Some(from + at)
 }
 
-/// An HPACK integer with an `n`-bit prefix (RFC 7541 §5.1) at `at`, which moves past it.
 fn int(block: &[u8], at: &mut usize, n: u32) -> Option<usize> {
     let mask = (1_u8 << n) - 1;
     let mut value = usize::from(*block.get(*at)? & mask);
@@ -522,7 +468,6 @@ fn int(block: &[u8], at: &mut usize, n: u32) -> Option<usize> {
     }
 }
 
-/// An HPACK string literal (RFC 7541 §5.2) at `at`, which moves past it: its octets, Huffman-decoded when so coded.
 fn string(block: &[u8], at: &mut usize) -> Option<Vec<u8>> {
     let huffman = *block.get(*at)? & 0x80 != 0;
     let len = int(block, at, 7)?;
@@ -535,8 +480,6 @@ fn string(block: &[u8], at: &mut usize) -> Option<Vec<u8>> {
     }
 }
 
-/// The octets of an HPACK Huffman string (RFC 7541 §5.2, Appendix B): codes read bit by bit, then at most seven
-/// padding one-bits.
 fn unhuffman(raw: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let (mut code, mut bits) = (0_u32, 0_u8);
@@ -880,12 +823,11 @@ static HUFFMAN: [(u8, u32); 256] = [
     (26, 0x3ffffee),
 ];
 
-/// The clock a transport transcript reads: fixed, so WAKE_AT and clock-derived bytes never vary between runs.
+/// Fixed clock so `WAKE_AT` and time-derived wire bytes are deterministic.
 extern "C" fn fixed_clock(_: busbar_plugin_sdk::ffi::Ctx<'_>) -> u64 {
     1_000_000_000
 }
 
-/// The host a transport transcript runs on: `HOST`'s table with both clocks fixed.
 static FIXED: Host = {
     let base = host::<NoCrypto>();
     Host::new(
@@ -898,7 +840,6 @@ static FIXED: Host = {
     )
 };
 
-/// One crossing of a transport transcript (the session ones go to the session the last `Begin` opened).
 pub enum Step<'a> {
     Offer(u32),
     Begin(tp::ConnInfo<'a>),
@@ -911,16 +852,12 @@ pub enum Step<'a> {
         parts: &'a [&'a [u8]],
     },
     Timer,
-    /// Drop the session (core's cancel), recorded as its own line.
     Drop,
 }
 
-/// A transport image's transcript: describe; check, then open, with `settings`; then every step, one line each,
-/// on a fixed clock (`mono_ns` 1e9 in every call and from the host).
 pub fn transport(plugin: &'static LinkedPlugin, settings: &[u8], steps: &[Step<'_>]) -> String {
     const NOW: u64 = 1_000_000_000;
     let mut log = String::new();
-    // The current session's connection bytes, as the recorder follows them (a new one per `Begin`).
     let mut wire = Conn::new();
     let image = Admitted::linked(plugin).expect("a linked image");
     cross(&mut log, &mut wire, "describe", |lease| {
