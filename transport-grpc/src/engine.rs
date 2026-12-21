@@ -2583,4 +2583,39 @@ mod writable_tests {
         assert!(g.announced.is_empty());
         assert!(!g.writable_ready());
     }
+
+    #[test]
+    fn take_payload_transfers_uniquely_owned_bytes_without_copy_and_copies_shared_fallback() {
+        let mut unique_buf = bytes::BytesMut::with_capacity(64);
+        unique_buf.extend_from_slice(b"unique-grpc-payload");
+        let unique = unique_buf.freeze();
+        let unique_ptr = unique.as_ptr();
+        let mut taken = take_payload(unique);
+        assert_eq!(taken.as_slice(), b"unique-grpc-payload");
+        assert_eq!(
+            taken.as_slice().as_ptr(),
+            unique_ptr,
+            "uniquely owned Bytes must transfer into InboundPayload without copying"
+        );
+        taken.consume(7);
+        assert_eq!(taken.as_slice(), b"grpc-payload");
+        taken.consume(taken.len());
+        assert!(taken.is_empty());
+
+        let mut shared_buf = bytes::BytesMut::with_capacity(64);
+        shared_buf.extend_from_slice(b"shared-grpc-payload");
+        let shared = shared_buf.freeze();
+        let peer_ref = shared.clone();
+        let shared_ptr = shared.as_ptr();
+        let mut copied = take_payload(shared);
+        assert_eq!(copied.as_slice(), b"shared-grpc-payload");
+        assert_ne!(
+            copied.as_slice().as_ptr(),
+            shared_ptr,
+            "shared Bytes must copy into SecureVec custody"
+        );
+        copied.consume(7);
+        assert_eq!(copied.as_slice(), b"grpc-payload");
+        assert_eq!(peer_ref.as_ref(), b"shared-grpc-payload");
+    }
 }
