@@ -1,14 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The engine: gRPC over `hyper`'s HTTP/2, both sides, run over the SDK's `MemIo` (IF §9). Core owns the
-//! socket, TLS, routing and admission; this is the framer. Bytes arrive through `ingest`, tasks run inside
-//! `pump` with the time the host states, and everything the tasks produced leaves as records: WRITE bytes
-//! and one WAKE_AT (from `MemIo::flush`), and the streams' events (STREAM_HEAD, STREAM_BODY,
-//! STREAM_TRAILERS, STREAM_END, STREAM_RESET) from the shared event queue.
-//!
-//! The engine is generic over the typed record sink (`Answer`), so the plugin's `Wire` and a test's `Reply` drive the
-//! same code; it names no host and takes the monotonic time as an argument.
+//! gRPC-over-HTTP/2 session engine running `hyper` over `MemIo`.
+//! Generic over [`Answer`] so production `Wire` and test sinks drive identical logic.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::{poll_fn, Future};
@@ -45,85 +39,66 @@ use hyper::server::conn::http2 as server;
 use crate::chan::{Chan, ChanBody, ReplyFut, STREAM_HIGH_WATER};
 use crate::msg::{self, FrameCheck};
 
-/// What a session answers into: the typed record sink, and the SDK's output state writes into the same answer.
+/// Typed record sink shared by production `Wire` and test harnesses.
 pub trait Answer: WireSink + RecordPut {}
 impl<T: WireSink + RecordPut> Answer for T {}
 
-/// HTTP/2 flow-control windows a connection declares, in bytes: `SETTINGS_INITIAL_WINDOW_SIZE` per
-/// stream, and the connection window.
+/// Static HTTP/2 flow-control windows (in bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct H2Windows {
-    /// The per-stream window (`SETTINGS_INITIAL_WINDOW_SIZE`).
+    /// Per-stream window (`SETTINGS_INITIAL_WINDOW_SIZE`).
     pub stream: u32,
-    /// The connection window (raised from 65 535 by one `WINDOW_UPDATE` on stream 0).
+    /// Connection-level window.
     pub conn: u32,
 }
 
-/// The connection posture every session carries, from the instance's settings.
+/// Connection configuration derived from plugin settings.
 #[derive(Debug, Clone, Copy)]
 pub struct Posture {
-    /// HTTP/2 keep-alive ping interval on a dialled connection (`None` = no pings).
+    /// HTTP/2 keep-alive PING interval on dialled connections (`None` disables pings).
     pub keep_alive_interval: Option<Duration>,
-    /// How long a keep-alive ping may go unanswered.
+    /// Keep-alive PING acknowledgement timeout.
     pub keep_alive_timeout: Duration,
-    /// HTTP/2 static flow-control windows, both sides (no adaptive BDP window).
+    /// Static HTTP/2 flow-control windows shared by both sides.
     pub windows: H2Windows,
-    /// A dialled call's deadline when core states none (`H_BUDGET_NS` absent).
+    /// Default dialled call deadline when `H_BUDGET_NS` is absent.
     pub timeout: Duration,
-    /// The largest message payload, read from a far end or emitted by core.
+    /// Maximum gRPC message payload size in bytes.
     pub max_message_bytes: usize,
 }
 
-/// The `polls` one `pump` may spend on tasks before it asks to be called again.
+/// Max task polls per pump before yielding back to the host via `WAKE_AT`.
 const BUDGET: u32 = 256;
 
-/// The payload bytes one STREAM_BODY record carries at most: a message is delivered in pieces, so one
-/// answer's size never depends on a message's.
+/// Max payload bytes per `STREAM_BODY` record so answer size stays bounded regardless of message size.
 const CHUNK: usize = 32 * 1024;
 
-/// THE CORE'S OWN BACKPRESSURE, the other way: what a session holds for core (events not yet written
-/// into an answer), past which no stream's body is read until core's answers take them.
+/// Queued inbound event byte limit past which request/response body reads pause.
 const INBOUND_HIGH_WATER: usize = STREAM_HIGH_WATER;
 
-/// What one event held for core counts beside its bytes ([`INBOUND_HIGH_WATER`]).
+/// Per-event overhead charged against [`INBOUND_HIGH_WATER`] so many tiny events cannot bypass the bound.
 const EVENT_COST: usize = 64;
 
-/// The room a head block may take beside one whole message in a stream's outbound bound.
 const HEAD_ALLOWANCE: usize = 64 * 1024;
 
-/// HTTP/2's CANCEL, the code a reset core is told of carries when the framer ended the call itself.
 const H2_CANCEL: u32 = 8;
-
-/// HTTP/2's INTERNAL_ERROR.
 const H2_INTERNAL: u32 = 2;
-
-/// HTTP/2's ENHANCE_YOUR_CALM.
 const H2_CALM: u32 = 11;
 
-/// The most fields one head or one trailers block core writes may state: far above any peer's header
-/// list limit, and low enough that a head and its trailers merged into one trailers-only frame stay
-/// within what an `http::HeaderMap` holds (it panics past that).
+/// Cap on header/trailer fields per block so merged trailers-only frames stay below `http::HeaderMap`'s panic limit.
 const FIELDS_MAX: usize = 8192;
 
-/// A stream's bound: the payload bytes it may queue for the far end before a core that keeps emitting
-/// has it failed (the high-water mark, and one whole message with its head more).
 fn stream_bound(max_message_bytes: usize) -> usize {
     STREAM_HIGH_WATER
         .saturating_add(max_message_bytes)
         .saturating_add(HEAD_ALLOWANCE)
 }
 
-/// One thing a task has to tell core, queued until an answer carries it.
 enum Ev {
-    /// A request head (accepted) or a response head (dialled): the stream and its nested head records.
     Head { stream: u64, tail: HeadBuf },
-    /// Body bytes of a stream, from the far end (wiped as chunks advance and on drop).
     Body { stream: u64, data: SecureVec },
-    /// The far end's trailers: nested PAIR records.
     Trailers { stream: u64, tail: HeadBuf },
-    /// The far end's last byte on a stream.
     End { stream: u64 },
-    /// The stream is over without an orderly end: the HTTP/2 error code.
     Reset { stream: u64, code: u32 },
 }
 
@@ -138,45 +113,31 @@ impl Ev {
     }
 }
 
-/// Why a connection ended.
 enum Finish {
     Clean,
     Failed(String),
 }
 
-/// An accepted call: its reply's channel and what core has stated of it.
 struct Srv {
     chan: Chan,
     content_type: HeaderValue,
-    /// The head core stated, held until the first body, trailers or end so that a call that fails
-    /// before any message goes out as one trailers-only frame.
+    /// Held until first body/trailers/end so early errors send a single trailers-only frame.
     staged: Option<(StatusCode, HeaderMap)>,
-    /// The head went to `hyper`.
     committed: bool,
-    /// The reply is over: ended, failed or cut.
     over: bool,
-    /// The request side is over: its end, a failure or a reset was delivered to core.
     req_done: bool,
-    /// Hyper finished encoding the reply (or reset it) via `Sink::end`.
     reply_done: bool,
-    /// Core's reply bytes, judged as they pass.
     frames: FrameCheck,
-    /// Absolute deadline on the same host clock as the timer task.
     deadline: Option<Instant>,
-    /// The task watching this call's deadline, woken when the call is gone.
     watch: Option<Waker>,
-    /// The task reading the call's request, woken when the call is gone.
     reader: Option<Waker>,
-    /// The trailers core stated, kept until its E_END.
     trailers: Option<HeaderMap>,
-    /// The wire stream hyper labels the reply by, where it states one.
     wire: Option<u32>,
-    /// The committed HTTP status and the gRPC status fields reserved for final trailers.
+    /// Committed HTTP status and any gRPC status headers deferred to final trailers.
     sent: Option<(StatusCode, HeaderMap)>,
 }
 
 impl Srv {
-    /// Give `hyper` the head: the one core stated, else a plain 200.
     fn commit(&mut self) {
         if self.committed {
             return;
@@ -195,8 +156,7 @@ impl Srv {
         self.committed = true;
     }
 
-    /// End the reply with `trailers`: HTTP/2 trailers after a sent head, else one trailers-only frame
-    /// (the staged head kept when `keep_head`, else a bare 200).
+    /// Sends final trailers after a committed head, or a single trailers-only head otherwise.
     fn close(&mut self, trailers: HeaderMap, keep_head: bool) {
         if self.committed {
             self.chan.push(Frame::trailers(trailers));
@@ -213,57 +173,40 @@ impl Srv {
     }
 }
 
-/// A dialled call: its request body's channel.
 struct Cli {
     chan: Chan,
-    /// Core's request bytes, judged as they pass.
     frames: FrameCheck,
-    /// Request bytes still owed when core stated the body's length (`H_BODY_LEN`).
     left: Option<u64>,
-    /// The answer's head was queued for core: a failure from here on states no head of its own.
+    /// True once response head was queued; subsequent errors omit a synthetic head.
     answered: bool,
-    /// The task carrying the call, woken when the call is gone.
     task: Option<Waker>,
-    /// The answer hyper owes once the request is handed to it, kept here between the task's polls:
-    /// retiring the call drops it at once, so hyper's dispatch, even when it runs before the task,
-    /// finds the request cancelled and never sends it.
+    /// In-flight response future stored on the call so retirement drops it immediately,
+    /// cancelling `hyper` dispatch before the task next polls.
     answer: Option<Answering>,
 }
 
-/// The answer to a request handed to hyper.
 type Answering = Pin<Box<dyn Future<Output = hyper::Result<Response<Incoming>>> + Send>>;
 
 #[derive(Default)]
 struct Inner {
     events: VecDeque<Ev>,
-    /// What `events` holds, as [`Ev::cost`] counts it.
     held: usize,
-    /// Tasks parked until core's answers take the events ([`INBOUND_HIGH_WATER`]).
-    /// Keyed by call: a retired call takes its registration with it.
+    /// Tasks parked on `INBOUND_HIGH_WATER`, keyed by call id for cleanup on retirement.
     gate: BTreeMap<u64, Waker>,
     servers: foldhash::HashMap<u64, Srv>,
-    /// Wire stream id -> accepted call id, kept until `Sink::end` or retirement.
     wire_servers: foldhash::HashMap<u32, u64>,
     clients: foldhash::HashMap<u64, Cli>,
-    /// The streams answered STREAM_FULL that may still owe a STREAM_WRITABLE: what a writability
-    /// check walks, so its cost is the announced streams', not every open call's. A retired call
-    /// takes its entry with it.
+    /// Streams that emitted `STREAM_FULL`, avoiding an O(open calls) scan on writability checks.
     announced: BTreeSet<u64>,
-    /// The last stream id handed out.
     last: u64,
-    /// The dialled connection's request handle, once its handshake is done.
     sender: Option<client::SendRequest<ChanBody>>,
-    /// Calls waiting on the handshake.
-    /// Keyed by call: a retired call takes its registration with it.
+    /// Calls waiting on the client handshake, keyed by call id for cleanup on retirement.
     sender_gate: BTreeMap<u64, Waker>,
-    /// Core ended the dialled connection: no call starts.
     closing: bool,
     finished: Option<Finish>,
-    /// The output state of every call (transport 2.0): which stream each labelled run leaves under, and
-    /// every end mark. hyper labels by wire stream; this framer numbers its calls itself on both sides.
+    /// Translates `hyper` wire stream ids to framer call ids and tracks output end marks.
     out: Output,
-    /// Wire streams whose reply the framer ended itself (core was told a reset, so it states no E_END):
-    /// hyper's end for each is stated failed, and the stream leaves `out` there, not at the session's end.
+    /// Wire streams ended by the framer itself; reported as `Ended::Failed` when `hyper` finishes them.
     failed: foldhash::HashSet<u64>,
 }
 
@@ -273,7 +216,6 @@ impl Inner {
         self.events.push_back(ev);
     }
 
-    /// Whether `stream` now stands at its high-water mark, after the piece just taken.
     fn full(&mut self, stream: u64) -> bool {
         let full = flow_chan(&self.servers, &self.clients, stream).is_some_and(Chan::announce_full);
         if full {
@@ -282,8 +224,6 @@ impl Inner {
         full
     }
 
-    /// Whether a stream answered full has drained to its low-water mark: the streams
-    /// `Session::writable` scans, without consuming the announcement.
     fn writable_ready(&self) -> bool {
         self.announced.iter().any(|&id| {
             flow_chan(&self.servers, &self.clients, id).is_some_and(Chan::writable_ready)
@@ -295,14 +235,12 @@ impl Inner {
         self.last
     }
 
-    /// The call `id` is retired: nothing more is expected of it.
     fn retire(&mut self, id: u64) {
         if let Some(call) = self.servers.remove(&id) {
             if let Some(wire) = call.wire {
                 self.wire_servers.remove(&wire);
                 self.failed.remove(&u64::from(wire));
             }
-            // Its reader, woken below, no longer waits on the high-water gate.
             self.gate.remove(&id);
             self.announced.remove(&id);
             for waker in [call.watch, call.reader].into_iter().flatten() {
@@ -311,11 +249,8 @@ impl Inner {
         }
     }
 
-    /// The dialled call `id` is retired: its task, parked on the far end or the connection, is woken
-    /// to let the call go.
     fn retire_dialled(&mut self, id: u64) -> Option<Cli> {
         let mut call = self.clients.remove(&id)?;
-        // Its task, woken below, no longer waits on the handshake or the high-water gate.
         self.sender_gate.remove(&id);
         self.gate.remove(&id);
         self.announced.remove(&id);
@@ -325,7 +260,6 @@ impl Inner {
         Some(call)
     }
 
-    /// Retire the call once its reply is over, its request is over, and hyper finished the reply.
     fn reap(&mut self, id: u64) {
         if self.servers.get(&id).is_some_and(|call| {
             call.over && call.req_done && (call.reply_done || call.wire.is_none())
@@ -334,9 +268,7 @@ impl Inner {
         }
     }
 
-    /// The connection's credential was revoked (CR_REVOKED): every open accepted call ends UNAUTHENTICATED with
-    /// the reason, so the far end can tell it from a drain, which lets a call finish. Core is closing the
-    /// connection and is told nothing per call.
+    /// Ends open accepted calls with `UNAUTHENTICATED` so peers distinguish revocation from graceful drain.
     fn revoke_calls(&mut self) {
         self.wire_servers.clear();
         self.failed.clear();
@@ -353,7 +285,7 @@ impl Inner {
         }
     }
 
-    /// The timer and an emit at the deadline can both observe expiry. Only the first closes the call.
+    /// Both timer and emit may observe expiry; taking `deadline` ensures only the first closes the call.
     fn expire(&mut self, id: u64) {
         if self
             .servers
@@ -365,8 +297,6 @@ impl Inner {
         }
     }
 
-    /// End accepted call `id` failed: gRPC `code` and `why` to the far end (trailers-only before any
-    /// head), HTTP/2 error `reset` to core.
     fn fail_call(&mut self, id: u64, code: u16, why: &str, reset: u32) {
         let Some(call) = self.servers.get_mut(&id) else {
             return;
@@ -401,8 +331,6 @@ impl Inner {
         }
     }
 
-    /// The far end ended accepted call `id` (a reset, or its connection went): core hears the code, the
-    /// reply is dropped.
     fn lose_call(&mut self, id: u64, reset: u32, labels: &MemLabels) {
         let Some(call) = self.servers.get(&id) else {
             return;
@@ -421,11 +349,8 @@ impl Inner {
         self.retire(id);
     }
 
-    /// End dialled call `id` failed, as a trailers-only answer carrying gRPC `code` and `why`: its head
-    /// first when none was delivered. The request body is reset.
     fn fail_dialled(&mut self, id: u64, head_sent: bool, code: u16, why: &str) {
-        // A call whose request never got a stream on the wire ends failed here; one that did ends with
-        // the RST_STREAM hyper writes for it, or with the session.
+        // Clears unsent stream tracking; sent streams finish via RST_STREAM or session end.
         self.out.unsent(id);
         let Some(call) = self.retire_dialled(id) else {
             return;
@@ -443,8 +368,6 @@ impl Inner {
     }
 }
 
-/// The channel whose backpressure core hears of for stream `id`: a dialled request's, or an accepted
-/// reply's while it is not over. `None` for a stream that is gone or owes core no STREAM_WRITABLE.
 fn flow_chan<'a>(
     servers: &'a foldhash::HashMap<u64, Srv>,
     clients: &'a foldhash::HashMap<u64, Cli>,
@@ -456,7 +379,6 @@ fn flow_chan<'a>(
     }
 }
 
-/// What the tasks and the synchronous calls share.
 pub(crate) struct Shared {
     inner: Mutex<Inner>,
     dropped_reply: AtomicBool,
@@ -464,7 +386,7 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    /// Called with the channel locked, including during call retirement while Inner is locked.
+    /// Called with channel locked (possibly while `Inner` is locked during retirement), so uses an atomic flag.
     pub(crate) fn reply_dropped(&self) {
         self.dropped_reply.store(true, Ordering::Release);
     }
@@ -484,7 +406,6 @@ impl Shared {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Ready once core's answers have taken enough of the events held for it; call `id` waits.
     fn gate(&self, id: u64, cx: &mut Context<'_>) -> Poll<()> {
         let mut g = self.lock();
         if g.held < INBOUND_HIGH_WATER {
@@ -494,7 +415,7 @@ impl Shared {
         Poll::Pending
     }
 
-    /// A pending read must pass the gate again each time the body wakes it.
+    /// Rechecks the inbound high-water gate on every wake before polling the body.
     async fn next_frame<B: Body + Unpin>(
         &self,
         id: u64,
@@ -507,7 +428,6 @@ impl Shared {
         .await
     }
 
-    /// The dialled connection's handle once its handshake is done; call `id` waits.
     fn sender(
         &self,
         id: u64,
@@ -530,7 +450,6 @@ impl Shared {
         }
     }
 
-    /// The connection driver ended.
     fn finish(&self, result: hyper::Result<()>) {
         let wakers = {
             let mut g = self.lock();
@@ -550,7 +469,6 @@ impl Shared {
         }
     }
 
-    /// Queue events for dialled call `id`, if it is still live; `false` when core let it go.
     fn dialled(&self, id: u64, events: impl IntoIterator<Item = Ev>) -> bool {
         let mut g = self.lock();
         if !g.clients.contains_key(&id) {
@@ -569,7 +487,6 @@ impl Shared {
         true
     }
 
-    /// Whether accepted call `id` is live and still reading its request; if so, `waker` is kept as its reader's.
     fn keep_reader(&self, id: u64, waker: &Waker) -> bool {
         let mut g = self.lock();
         let Some(call) = g.servers.get_mut(&id).filter(|call| !call.req_done) else {
@@ -579,7 +496,6 @@ impl Shared {
         true
     }
 
-    /// Whether dialled call `id` is live; if so, `waker` is kept as its task's.
     fn keep_dialled(&self, id: u64, waker: &Waker) -> bool {
         let mut g = self.lock();
         let Some(call) = g.clients.get_mut(&id) else {
@@ -589,10 +505,8 @@ impl Shared {
         true
     }
 
-    /// Dialled call `id` ended in order: it takes no more of core's bytes.
     fn dialled_done(&self, id: u64) {
-        // A request core has not ended goes no further: its stream is reset, so hyper's request pipe
-        // is not left waiting on a body nobody will feed.
+        // Reset unfinished request body so hyper does not hang waiting for frames.
         let call = self.lock().retire_dialled(id);
         if let Some(call) = call {
             call.chan.cancel_if_open();
@@ -600,7 +514,6 @@ impl Shared {
     }
 }
 
-/// A future that yields once: it wakes itself, then completes on its next poll.
 #[derive(Default)]
 struct Yield(bool);
 
@@ -616,8 +529,7 @@ impl Future for Yield {
     }
 }
 
-/// `fut`, unless `sleep` passes first (`None`). The deadline is polled first: work that is ready once
-/// it has passed is not taken.
+/// Polls `sleep` before `fut` so work completing after expiry is discarded.
 async fn within<T>(sleep: &mut Pin<Box<dyn Sleep>>, fut: impl Future<Output = T>) -> Option<T> {
     let mut fut = std::pin::pin!(fut);
     poll_fn(|cx| {
@@ -629,8 +541,6 @@ async fn within<T>(sleep: &mut Pin<Box<dyn Sleep>>, fut: impl Future<Output = T>
     .await
 }
 
-/// `fut`, unless its call is retired first (`None`). `live` answers whether the call is still live and
-/// keeps the task's waker where retiring the call wakes it.
 async fn unless_retired<T>(
     live: impl Fn(&Waker) -> bool,
     fut: impl Future<Output = T>,
@@ -645,14 +555,12 @@ async fn unless_retired<T>(
     .await
 }
 
-/// Keep `waker` in `slot`, unless the one there wakes the same task.
 fn keep(slot: &mut Option<Waker>, waker: &Waker) {
     if slot.as_ref().is_none_or(|kept| !kept.will_wake(waker)) {
         *slot = Some(waker.clone());
     }
 }
 
-/// The label sink hyper writes into: the connection's labels, and which call each wire stream is.
 struct Sink {
     shared: Arc<Shared>,
     labels: MemLabels,
@@ -665,12 +573,10 @@ impl std::fmt::Debug for Sink {
 }
 
 impl hyper::serialization::Labels for Sink {
-    /// HTTP/1 only: this framer speaks HTTP/2 alone.
     fn message(&self) -> u64 {
         0
     }
 
-    /// A dial: the oldest call handed to hyper got wire stream `wire`, or none at all.
     fn request(&self, wire: Option<u32>) {
         self.shared.lock().out.assigned(wire);
     }
@@ -692,8 +598,7 @@ impl hyper::serialization::Labels for Sink {
         let how = {
             let mut g = self.shared.lock();
             g.out.finished(stream);
-            // A reply the framer ended itself is no end core asked for (rule L5): it ends failed.
-            // Read before the reap below: retiring the call clears its `failed` mark.
+            // Framer-initiated replies end as Failed; check before reap removes the wire entry.
             let how = if g.failed.remove(&stream) && !matches!(how, Ended::Failed(_)) {
                 Ended::Failed(0)
             } else {
@@ -714,36 +619,32 @@ impl hyper::serialization::Labels for Sink {
     }
 }
 
-/// How a call to the engine may answer (IF §8.7: which records each method's answer admits).
+/// Controls which record types `pump` emits for the current entrypoint.
 #[derive(Clone, Copy)]
 enum Flow {
-    /// `ingest`, `timer`: the streams' events, STREAM_WRITABLE.
     Events,
-    /// `emit` on a stream: STREAM_FULL for that stream only; events wait for a later call.
     Emit(u64),
-    /// `emit(E_CLOSE)`: WRITE* then CLOSE, running up to this many poll rounds to drain woken tasks.
     Close(usize),
 }
 
-/// Which side of the wire this session is.
+/// Connection side served by a [`Session`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Role {
-    /// Core accepted the connection: gRPC calls arrive.
+    /// Accepted inbound connection.
     Server,
-    /// Core dialled the connection: gRPC calls leave.
+    /// Dialled outbound connection.
     Client,
 }
 
-/// What a dialled call's head states about the connection when core's own head does not.
+/// Default scheme and authority for dialled requests when omitted from `E_HEAD`.
 #[derive(Clone)]
 pub struct Origin {
-    /// `http` or `https`.
+    /// URI scheme (`http` or `https`).
     pub scheme: &'static str,
-    /// The peer, `host:port`.
+    /// Peer authority (`host:port`).
     pub authority: String,
 }
 
-/// The control the connection driver reads: core's E_CLOSE on an accepted connection.
 struct Ctl {
     shutdown: AtomicBool,
     waker: Mutex<Option<Waker>>,
@@ -763,7 +664,6 @@ impl Ctl {
     }
 }
 
-/// An accepted connection's driver, and the graceful shutdown core's E_CLOSE asks for.
 struct Serving<C> {
     conn: Pin<Box<C>>,
     ctl: Arc<Ctl>,
@@ -800,7 +700,7 @@ impl<C: Future<Output = hyper::Result<()>>> Future for Serving<C> {
     }
 }
 
-/// One connection's gRPC machine.
+/// Single-connection gRPC-over-HTTP/2 session.
 pub struct Session {
     io: MemIo,
     shared: Arc<Shared>,
@@ -810,15 +710,12 @@ pub struct Session {
     ctl: Arc<Ctl>,
     exec: MemExec,
     timer: MemTimer,
-    /// The connection's label queue: where this session states that a reply hyper let go of will not be
-    /// completed, at that point of the encoding order.
     labels: MemLabels,
-    /// CLOSE was written.
     closed: bool,
 }
 
 impl Session {
-    /// An accepted connection.
+    /// Creates a server-side gRPC session.
     #[must_use]
     pub fn accept(posture: Posture, origin: Origin) -> Self {
         let mut io = MemIo::new();
@@ -841,8 +738,7 @@ impl Session {
             shared: shared.clone(),
             labels: labels.clone(),
         }));
-        // `adaptive_window(false)` first: `adaptive_window(true)` after the sizes would reset both to
-        // 65 535.
+        // Set adaptive_window(false) before window sizes; enabling it afterwards resets both to 65535.
         b.timer(timer.clone())
             .adaptive_window(false)
             .initial_stream_window_size(posture.windows.stream)
@@ -868,7 +764,7 @@ impl Session {
         }
     }
 
-    /// A dialled connection.
+    /// Creates a client-side gRPC session.
     #[must_use]
     pub fn dial(posture: Posture, origin: Origin) -> Self {
         let mut io = MemIo::new();
@@ -925,15 +821,13 @@ impl Session {
         }
     }
 
-    /// The session's first answer: the connection preface.
+    /// Emits initial session metadata, feeds leftover bytes, and pumps tasks.
     ///
     /// # Errors
     ///
-    /// The answer does not fit the output buffer.
+    /// Returns `F_LIMIT` if the output buffer overflows.
     pub fn open<W: Answer>(&mut self, bytes: &[u8], now: u64, out: &mut W) -> Result<(), Fail> {
-        // SESSION first. No S_MULTIPLEX is stated: core bounds what it holds by not reading the socket,
-        // and hyper reopens each window as a body is read. Credit per stream (S_MULTIPLEX with
-        // E_CONSUMED, per the transport contract) arrives together or not at all.
+        // No S_MULTIPLEX: backpressure relies on socket pause and hyper flow windows.
         out.session(false, 0, 0)?;
         if !bytes.is_empty() {
             self.io.feed(bytes);
@@ -941,36 +835,30 @@ impl Session {
         self.pump(now, out, Flow::Events)
     }
 
-    /// Bytes read from the connection (empty = EOF).
+    /// Feeds inbound connection bytes (empty slice signals EOF) and pumps tasks.
     ///
     /// # Errors
     ///
-    /// The answer does not fit the output buffer.
+    /// Returns `F_LIMIT` if the output buffer overflows.
     pub fn ingest<W: Answer>(&mut self, bytes: &[u8], now: u64, out: &mut W) -> Result<(), Fail> {
         self.io.feed(bytes);
         self.pump(now, out, Flow::Events)
     }
 
-    /// The WAKE_AT time passed.
+    /// Advances session timers to `now` and pumps tasks.
     ///
     /// # Errors
     ///
-    /// The answer does not fit the output buffer.
+    /// Returns `F_LIMIT` if the output buffer overflows.
     pub fn timer<W: Answer>(&mut self, now: u64, out: &mut W) -> Result<(), Fail> {
         self.pump(now, out, Flow::Events)
     }
 
-    /// Core sends `piece` on `stream` (IF §8.7 `emit`).
-    ///
-    /// Transport 2.0: `pieces` is a set. E_HEAD, E_BODY, E_TRAILERS and E_END may come together and are
-    /// taken in that order, one entry of `parts` each (E_END's is empty); E_RESET, E_REFUSE and E_CLOSE
-    /// come alone. `arg` is the body's flags when a body is in the set, else the head's. On a dial a head
-    /// comes on stream 0 and the rest of its set is for the stream it opens. This session states no
-    /// S_MULTIPLEX, so it is given no E_CONSUMED.
+    /// Emits one or more pieces (`E_HEAD`, `E_BODY`, `E_TRAILERS`, `E_END`, or a standalone control piece) on `stream`.
     ///
     /// # Errors
     ///
-    /// A piece or head core's records may not state here, or an answer that does not fit.
+    /// Returns `R_INVALID` or `R_UNSUPPORTED` for malformed records or illegal piece combinations, or `F_LIMIT` if output overflows.
     pub fn emit<W: Answer>(
         &mut self,
         stream: u64,
@@ -980,8 +868,7 @@ impl Session {
         now: u64,
         out: &mut W,
     ) -> Result<(), Fail> {
-        // The host's time first, polling nothing: a timer a piece arms (a dialled call's deadline) is
-        // measured from now, not from the last call that ran the tasks.
+        // Advance host clock without polling so newly armed deadlines measure from `now`.
         self.io.run(now, 0);
         if pieces == E_CLOSE {
             return self.close(arg, now, out);
@@ -1008,8 +895,6 @@ impl Session {
         self.pump(now, out, Flow::Emit(stream))
     }
 
-    /// Core is closing the connection by its own decision (E_CLOSE): the goodbye on the wire is an h2
-    /// GOAWAY, written as WRITE*, then CLOSE.
     fn close<W: Answer>(&mut self, reason: u32, now: u64, out: &mut W) -> Result<(), Fail> {
         let open_calls = match self.role {
             Role::Server => {
@@ -1046,7 +931,6 @@ impl Session {
         self.pump(now, out, Flow::Close(close_runs))
     }
 
-    /// The accepted call `stream`'s reply, as core states it.
     fn answer(&self, stream: u64, piece: u32, arg: u32, parts: &[&[u8]]) -> Result<(), Fail> {
         let mut g = self.shared.lock();
         let Some(call) = g.servers.get(&stream) else {
@@ -1108,8 +992,7 @@ impl Session {
                         "emit: a refusal's status is outside 400..=599",
                     ));
                 }
-                // Before any head is out this is a trailers-only frame, after it trailers: whatever
-                // core believes (`E_REFUSE_HEAD_SENT`), the wire is judged by what went out.
+                // Judge trailers-only vs trailers by whether a head actually went out, ignoring E_REFUSE_HEAD_SENT.
                 if !call.over {
                     call.chan.drop_queued();
                     let code = msg::status_of_refusal(status);
@@ -1169,8 +1052,6 @@ impl Session {
         if let Some(bytes) = set.body {
             g.out.given(stream, bytes.len());
             let held = call.chan.queued();
-            // Failed here, the call is retired at once (as `fail_call` does): core, told of the
-            // reset, hears nothing more of the stream.
             if held.saturating_add(bytes.len()) > stream_bound(max) {
                 g.fail_call(stream, msg::RESOURCE_EXHAUSTED, OVER_BOUND, H2_CALM);
                 return Ok(());
@@ -1186,7 +1067,7 @@ impl Session {
             }
         }
         if let Some(trailers) = set.trailers {
-            // A reply's trailers carry END_STREAM on the wire, so wait for core's E_END (rule L8).
+            // Defer reply trailers until E_END because HTTP/2 trailers carry END_STREAM.
             call.trailers = Some(trailers);
         }
         if set.end {
@@ -1202,8 +1083,6 @@ impl Session {
         Ok(())
     }
 
-    /// End accepted call `call`'s reply: with `trailers` core stated, else the status its message
-    /// bytes say. (Truncated bodies are caught via `fail_call` before calling `finish`.)
     fn finish(call: &mut Srv, trailers: Option<HeaderMap>) {
         let trailers = match trailers {
             Some(trailers) if trailers.contains_key(msg::GRPC_STATUS) => {
@@ -1212,10 +1091,7 @@ impl Session {
             }
             other => other,
         };
-        // No trailers, or trailers that state no status: a gRPC answer without a status is one the
-        // far end cannot read, so an orderly end states OK; a head that states another HTTP status is
-        // no gRPC answer and is left as it is.
-        // The head is read where it is: still staged, or already sent with a body.
+        // Preserve non-200 HTTP replies without grpc-status; otherwise default missing status to OK.
         let (status, mut closing) = match &call.staged {
             Some((status, fields)) => (*status, status_fields(fields)),
             None => call
@@ -1233,25 +1109,20 @@ impl Session {
             }
             return;
         }
-        // A head that states its own grpc-status keeps it: a staged head closes as the trailers-only
-        // answer it is, and a committed one sends its saved status in the trailers.
         closing
             .entry(msg::GRPC_STATUS)
             .or_insert(HeaderValue::from(msg::OK));
-        // Core's own trailers go with the status.
         if let Some(trailers) = trailers {
             closing.extend(trailers);
         }
         call.close(closing, true);
     }
 
-    /// Open a dialled call from core's E_HEAD: the request, its body channel, its deadline, and the
-    /// task that carries it. Answers the new stream's id.
     fn open_call<W: Answer>(&self, head: &Head<'_>, out: &mut W) -> Result<u64, Fail> {
         let chan = Chan::default();
         let id = {
             let mut g = self.shared.lock();
-            // Reserve the record before consuming an id, registering output or scheduling the request.
+            // Emit OPENED before allocating stream state so output overflow leaves no orphan call.
             let id = g.last + 1;
             out.opened(id)?;
             g.last = id;
@@ -1283,7 +1154,6 @@ impl Session {
                     .execute(Box::pin(run_call(shared, id, request, sleep, max)));
             }
             Err(why) => {
-                // Nothing was sent: the call was unbuildable, not the far end's fault.
                 self.shared
                     .lock()
                     .fail_dialled(id, false, msg::INTERNAL, &why);
@@ -1352,7 +1222,6 @@ impl Session {
         let mut g = self.shared.lock();
         let Inner { clients, out, .. } = &mut *g;
         let Some(call) = clients.get_mut(&stream) else {
-            // An unbuildable request has already failed the call.
             return Ok(stream);
         };
         if let Some(bytes) = set.body {
@@ -1390,7 +1259,6 @@ impl Session {
         Ok(stream)
     }
 
-    /// Run the tasks, then write what they produced.
     fn pump<W: Answer>(&mut self, now: u64, out: &mut W, flow: Flow) -> Result<(), Fail> {
         let mut ran = self.io.run(now, BUDGET);
         if let Flow::Close(max_runs) = flow {
@@ -1411,8 +1279,7 @@ impl Session {
                 let mut g = self.shared.lock();
                 owes = !g.events.is_empty();
                 let full = g.full(stream);
-                // The tasks this emit ran may have drained a stream answered full: STREAM_WRITABLE is
-                // an ingest or timer answer's, so this one asks to be called again at once.
+                // Emit cannot carry STREAM_WRITABLE; schedule an immediate re-poll if a stream drained.
                 if !owes {
                     owes = g.writable_ready();
                 }
@@ -1423,19 +1290,13 @@ impl Session {
             }
             Flow::Close(_) => {}
         }
-        // Tasks the budget left unpolled may yet end their own calls (`reap` waits for them): the
-        // session does not close itself before they ran, and asks to be called again at once. They
-        // are queued in `self.io` already: no yield is spawned for them. Core's E_CLOSE closes as asked.
+        // Defer session close while tasks remain unpolled within the poll budget (except on explicit E_CLOSE).
         let budget_left = ran == Ran::BudgetLeft && !matches!(flow, Flow::Close(_));
         if owes && !budget_left {
-            // Answer again at once: a task that yields leaves work queued, which `flush` states as a
-            // WAKE_AT of now.
+            // Yield once so MemIo::next_wake() requests an immediate host callback.
             self.io.spawn(Yield::default());
             self.io.run(now, 1);
         }
-        // The bytes the tasks wrote, each run under the label hyper stated for it, with the end marks hyper
-        // reached; then the end marks this session states itself (a call that never reached the wire, an
-        // end hyper reached before core's E_END). The goodbye ends every call still open, failed.
         let (left, ends_out) = {
             let mut g = self.shared.lock();
             let left = self.io.flush(out, &mut g.out);
@@ -1451,7 +1312,6 @@ impl Session {
             ));
         }
         match flow {
-            // The answer to E_CLOSE is parts, end marks, then CLOSE: no WAKE_AT.
             Flow::Close(_) => self.finish_close(out)?,
             _ => {
                 let again = left.full || !ends_out || budget_left;
@@ -1472,7 +1332,6 @@ impl Session {
         Ok(())
     }
 
-    /// Write CLOSE once.
     fn finish_close<W: Answer>(&mut self, out: &mut W) -> Result<(), Fail> {
         if self.closed {
             return Ok(());
@@ -1497,12 +1356,8 @@ impl Session {
         self.shared.lock().failed.len()
     }
 
-    /// Notice what the far end and the connection did: calls whose reply `hyper` let go of, and a
-    /// connection that ended with calls still open.
     fn reap(&mut self, ran: Ran) {
         let mut g = self.shared.lock();
-        // A clean body drop leaves no cancelled call. Every reply abandoned in this pump is reset,
-        // in whatever order the table yields them.
         if self.shared.dropped_reply.load(Ordering::Acquire)
             && self.shared.dropped_reply.swap(false, Ordering::Acquire)
         {
@@ -1513,13 +1368,11 @@ impl Session {
                 .map(|(id, _)| *id)
                 .collect();
             for id in gone {
-                // hyper let the reply go before it was whole: nothing more of it will be encoded. Said here,
-                // at this point of the encoding order, so the end mark follows every byte already encoded.
+                // Mark abandoned replies failed in encoding order so WIRE_END follows all encoded bytes.
                 g.lose_call(id, H2_CANCEL, &self.labels);
             }
         }
         if g.finished.is_none() || ran == Ran::BudgetLeft {
-            // Tasks still owed a poll may yet end their own calls.
             return;
         }
         let open: Vec<u64> = g.servers.keys().copied().collect();
@@ -1535,14 +1388,10 @@ impl Session {
         };
         let dialled: Vec<u64> = g.clients.keys().copied().collect();
         for id in dialled {
-            // A call whose task already ended it has gone from the table; the rest never got an
-            // answer from a connection that is over.
             g.fail_dialled(id, false, msg::UNAVAILABLE, &why);
         }
     }
 
-    /// Write the queued events into `out`, as many as fit. `true` when some are left, or when tasks
-    /// parked on the high-water gate were woken and still owe a poll.
     fn drain<W: Answer>(&mut self, out: &mut W) -> Result<bool, Fail> {
         let mut g = self.shared.lock();
         let mut wrote = false;
@@ -1557,7 +1406,6 @@ impl Session {
             };
             match write_event(out, ev) {
                 Ok(()) => {
-                    // Core now knows the stream: records may name it (rule L2).
                     if let Some(stream) = head {
                         g.out.told(stream);
                     }
@@ -1565,8 +1413,7 @@ impl Session {
                     g.held = g.held.saturating_sub(cost);
                 }
                 Err((rest, wrote_part)) => {
-                    // The first record of an empty answer not fitting is the host's limit, never
-                    // ours to dodge; later ones wait for the next call.
+                    // Failing on the first event means it exceeds the host buffer limit; later events wait for the next call.
                     wrote |= wrote_part;
                     g.held = g.held.saturating_sub(cost.saturating_sub(rest.cost()));
                     g.events.push_front(rest);
@@ -1580,8 +1427,7 @@ impl Session {
                 }
             }
         };
-        // Tasks woken here were not in the run that just ended: they are work left, so the answer asks
-        // to be called again (WAKE_AT now) rather than leave them unpolled.
+        // Woken tasks need another pump round; return true so pump schedules WAKE_AT(now).
         let mut woke = false;
         if g.held < INBOUND_HIGH_WATER {
             for waker in std::mem::take(&mut g.gate).into_values() {
@@ -1592,9 +1438,6 @@ impl Session {
         Ok(backlog || woke)
     }
 
-    /// STREAM_WRITABLE for every stream whose queue drained since it was answered full, as many as
-    /// fit. A stream's announcement is consumed only once its record is written: `true` when one did
-    /// not fit, so it stands for the next answer, which this one asks for at once (as `drain` does).
     fn writable<W: Answer>(&self, out: &mut W) -> bool {
         let mut g = self.shared.lock();
         let Inner {
@@ -1604,7 +1447,6 @@ impl Session {
             ..
         } = &mut *g;
         let mut left = false;
-        // An entry stays while its stream may still owe core a STREAM_WRITABLE.
         announced.retain(|&id| {
             let Some(chan) = flow_chan(servers, clients, id) else {
                 return false;
@@ -1623,7 +1465,6 @@ impl Session {
     }
 }
 
-/// What the service closure needs to take a call in.
 #[derive(Clone)]
 struct Ctx {
     shared: Arc<Shared>,
@@ -1633,7 +1474,6 @@ struct Ctx {
 }
 
 impl Ctx {
-    /// An accepted request: refused here when it is no gRPC call, else handed to core as a stream.
     fn accept_call(&self, req: Request<Incoming>) -> ReplyFut {
         let chan = Chan::accepted(&self.shared);
         let answer = ReplyFut {
@@ -1645,7 +1485,6 @@ impl Ctx {
             chan.end();
         };
         if req.method() != http::Method::POST {
-            // gRPC calls are POSTs (PROTOCOL-HTTP2.md): answered here, never handed up.
             let mut fields = HeaderMap::new();
             fields.insert(http::header::ALLOW, HeaderValue::from_static("POST"));
             refuse_with(StatusCode::METHOD_NOT_ALLOWED, fields);
@@ -1687,8 +1526,7 @@ impl Ctx {
             },
             None => None,
         };
-        // Core has not taken what this session holds for it: a new call is refused here, before its head
-        // adds to that, so a far end that opens calls faster than core takes them cannot grow it.
+        // Shed new calls when inbound queue is saturated so peers cannot grow memory unboundedly.
         if self.shared.lock().held >= INBOUND_HIGH_WATER {
             refuse_with(StatusCode::OK, closed_fields(msg::UNAVAILABLE, BACKLOGGED));
             return answer;
@@ -1703,7 +1541,6 @@ impl Ctx {
                 return answer;
             }
         };
-        // The reply's frames are labelled by wire stream; core knows the call by the number given here.
         let wire = req.body().wire_stream();
         let expires = timeout.map(|ns| self.timer.now() + Duration::from_nanos(ns));
         let id = {
@@ -1714,7 +1551,6 @@ impl Ctx {
                 g.out.bind(wire, id);
                 g.wire_servers.insert(wire, id);
             }
-            // hyper holds the reply from the start: it may reset the stream at any time.
             g.out.handed(id);
             g.servers.insert(
                 id,
@@ -1753,7 +1589,6 @@ impl Ctx {
     }
 }
 
-/// An accepted call's reply status as the fields a trailers-only answer carries, `content-type` first.
 fn closed_fields(code: u16, why: &str) -> HeaderMap {
     let mut fields = HeaderMap::new();
     fields.insert(
@@ -1764,8 +1599,6 @@ fn closed_fields(code: u16, why: &str) -> HeaderMap {
     fields
 }
 
-/// The fields of `fields` that carry a call's status: `grpc-status`, `grpc-message` and
-/// `grpc-status-details-bin`.
 fn status_fields(fields: &HeaderMap) -> HeaderMap {
     let mut status = HeaderMap::new();
     for name in [msg::GRPC_STATUS, msg::GRPC_MESSAGE, GRPC_STATUS_DETAILS] {
@@ -1776,7 +1609,6 @@ fn status_fields(fields: &HeaderMap) -> HeaderMap {
     status
 }
 
-/// `grpc-status` and `grpc-message` for `code` and `why`, in tonic 0.14's order.
 fn status_trailers(code: u16, why: &str) -> HeaderMap {
     let mut fields = HeaderMap::new();
     fields.insert(msg::GRPC_STATUS, HeaderValue::from(code));
@@ -1788,14 +1620,9 @@ fn status_trailers(code: u16, why: &str) -> HeaderMap {
     fields
 }
 
-/// The field a status's details (a `google.rpc.Status`, its message included) travel in.
 const GRPC_STATUS_DETAILS: &str = "grpc-status-details-bin";
 
-/// A dialled answer's `fields` (a head, or trailers) as core is told them: the far end's
-/// `grpc-message` and `grpc-status-details-bin` are dropped, and a `grpc-status` it states is read
-/// as its code and stated again with this framer's fixed sentence for it
-/// ([`msg::far_status_text`]). No text a far end wrote as its status reaches core, so none reaches
-/// another kind or a client (S-GRPC-MSG).
+/// Strips upstream `grpc-message` and `grpc-status-details-bin`, replacing status text with fixed local strings.
 fn fixed_status(fields: &mut HeaderMap) {
     let code = fields
         .get(msg::GRPC_STATUS)
@@ -1850,12 +1677,8 @@ impl<'a> EmitSet<'a> {
     }
 }
 
-/// `text` core wrote for a refusal, cut to what a `grpc-message` should carry: its lossy UTF-8 reading
-/// (each invalid sequence one U+FFFD), cut at the last char boundary within [`msg::MESSAGE_TEXT_MAX`].
-///
-/// Only a bounded prefix is read. Each byte read gives at least one byte of text (an invalid sequence
-/// of one to three bytes gives the three of U+FFFD), so every char the cut keeps, and the first one it
-/// drops, starts within the first `MESSAGE_TEXT_MAX` bytes and is read whole within three bytes more.
+/// Truncates refusal text to valid UTF-8 within [`msg::MESSAGE_TEXT_MAX`] from a bounded prefix.
+/// Reading `MAX + 3` bytes suffices because every input byte yields >= 1 output byte (including U+FFFD).
 fn core_text(bytes: &[u8]) -> String {
     const MAX: usize = msg::MESSAGE_TEXT_MAX;
     let bytes = bytes.get(..MAX + 3).unwrap_or(bytes);
@@ -1882,8 +1705,6 @@ fn core_text(bytes: &[u8]) -> String {
     text
 }
 
-/// A late piece: the call ended already (`last` stream ids have been handed out, so `stream` was one),
-/// which is no fault, or core names a stream this session never opened.
 fn late(stream: u64, last: u64) -> Result<(), Fail> {
     if stream <= last {
         Ok(())
@@ -1895,7 +1716,6 @@ fn late(stream: u64, last: u64) -> Result<(), Fail> {
     }
 }
 
-/// A far end's header field `name`: lower case already as `http` holds it.
 fn field(name: &str, value: &[u8]) -> Result<(HeaderName, HeaderValue), Fail> {
     let n = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
         Fail::refused_because(
@@ -1912,16 +1732,13 @@ fn field(name: &str, value: &[u8]) -> Result<(HeaderName, HeaderValue), Fail> {
     Ok((n, v))
 }
 
-/// Fields the transport owns or HTTP/2 forbids on an answer: `content-type`, `content-length` and the
-/// connection-specific ones (RFC 9113 §8.2.2).
+/// Filters transport-owned headers and connection-specific headers forbidden in HTTP/2 (RFC 9113 §8.2.2).
 fn not_the_cores(name: &str) -> bool {
     name.eq_ignore_ascii_case("content-type")
         || name.eq_ignore_ascii_case("content-length")
         || connection_specific(name)
 }
 
-/// The connection-specific field names HTTP/2 forbids in every field block (`te` aside, which may say
-/// `trailers`).
 fn connection_specific(name: &str) -> bool {
     [
         "connection",
@@ -1935,7 +1752,6 @@ fn connection_specific(name: &str) -> bool {
     .any(|forbidden| name.eq_ignore_ascii_case(forbidden))
 }
 
-/// A head core wrote (E_HEAD's bytes): nested head records.
 #[derive(Default)]
 struct Head<'a> {
     status: Option<u32>,
@@ -2017,15 +1833,12 @@ fn parse_head(bytes: &[u8]) -> Result<Head<'_>, Fail> {
                     "emit: sealed query values are not supported on a gRPC call in this release",
                 ));
             }
-            // The method (a gRPC call is a POST, whatever is stated) and fields this transport does not
-            // read.
             _ => {}
         }
     }
     Ok(head)
 }
 
-/// Trailers core wrote (E_TRAILERS' bytes): PAIR records.
 fn parse_trailers(bytes: &[u8]) -> Result<HeaderMap, Fail> {
     let mut fields = HeaderMap::new();
     let mut count = 0_usize;
@@ -2050,8 +1863,7 @@ fn parse_trailers(bytes: &[u8]) -> Result<HeaderMap, Fail> {
     }
     Ok(fields)
 }
-/// A dialled call's request from core's head: POST, the connection's scheme and authority unless the
-/// head states its own, `grpc-timeout` from the budget core wrote.
+
 fn dialled_request(
     head: &Head<'_>,
     chan: &Chan,
@@ -2073,19 +1885,15 @@ fn dialled_request(
         .version(http::Version::HTTP_2);
     let mut content_type = false;
     for (name, value) in &head.pairs {
+        // grpc-timeout is derived solely from core's budget; grpc-accept-encoding is fixed to identity.
         if name.eq_ignore_ascii_case("content-length")
             || (connection_specific(name))
             || (name.eq_ignore_ascii_case("te") && !value.eq_ignore_ascii_case(b"trailers"))
-            // The wire's deadline line is the framer's alone, from core's budget: one core's head
-            // states is never sent on, budget or none.
             || name.eq_ignore_ascii_case(msg::GRPC_TIMEOUT)
-            // The encodings the answer may use are the framer's to state: it reads identity alone,
-            // whatever the accepted client that core relays from takes.
             || name.eq_ignore_ascii_case(msg::GRPC_ACCEPT_ENCODING)
         {
             continue;
         }
-        // The request body is never compressed: a head that says it is cannot be sent as it stands.
         if name.eq_ignore_ascii_case(msg::GRPC_ENCODING) {
             if let Some(bad) = msg::unsupported_encoding(value) {
                 return Err(msg::words(format_args!("request: {bad}")));
@@ -2108,7 +1916,7 @@ fn dialled_request(
     }
     builder = builder.header(msg::GRPC_ACCEPT_ENCODING, msg::ACCEPT_ENCODING);
     if let Some(ns) = head.budget_ns {
-        // The wire's deadline line, from core's fact: added after auth, outside every signed set.
+        // Derived from core's budget after auth, outside signed header sets.
         builder = builder.header(msg::GRPC_TIMEOUT, msg::timeout_value(ns));
     }
     builder
@@ -2116,7 +1924,6 @@ fn dialled_request(
         .map_err(|e| msg::words(format_args!("request: {e}")))
 }
 
-/// The request head of an accepted call as head fields.
 fn request_head(req: &Request<Incoming>) -> Result<HeadBuf, Full> {
     let mut w = HeadBuf::new();
     w.method("POST")?;
@@ -2139,7 +1946,6 @@ fn request_head(req: &Request<Incoming>) -> Result<HeadBuf, Full> {
     Ok(w)
 }
 
-/// A response head's fields: the status and, where `fields` are stated, each as a pair.
 fn status_head(status: StatusCode, fields: Option<&HeaderMap>) -> Result<HeadBuf, Full> {
     let mut w = HeadBuf::new();
     w.status(u32::from(status.as_u16()))?;
@@ -2151,7 +1957,6 @@ fn status_head(status: StatusCode, fields: Option<&HeaderMap>) -> Result<HeadBuf
     Ok(w)
 }
 
-/// `fields` as pairs.
 fn pairs_of(fields: &HeaderMap) -> Result<HeadBuf, Full> {
     let mut w = HeadBuf::new();
     for (name, value) in fields {
@@ -2159,8 +1964,7 @@ fn pairs_of(fields: &HeaderMap) -> Result<HeadBuf, Full> {
     }
     Ok(w)
 }
-/// Write `ev` as its record(s). On a record that does not fit: what is left of the event to try again,
-/// and whether part of it was written.
+
 fn write_event<W: Answer>(out: &mut W, ev: Ev) -> Result<(), (Ev, bool)> {
     match ev {
         Ev::Head { stream, tail } => out
@@ -2190,7 +1994,6 @@ fn write_event<W: Answer>(out: &mut W, ev: Ev) -> Result<(), (Ev, bool)> {
     }
 }
 
-/// The HTTP/2 error code behind `e`, where it names one; CANCEL else.
 fn reset_code(e: &(dyn std::error::Error + 'static)) -> u32 {
     let mut at = Some(e);
     while let Some(err) = at {
@@ -2202,7 +2005,6 @@ fn reset_code(e: &(dyn std::error::Error + 'static)) -> u32 {
     H2_CANCEL
 }
 
-/// A STREAM'S FAILURE BELOW gRPC, as the status it stands for and this framer's own text for it.
 fn wire_failure(e: &(dyn std::error::Error + 'static)) -> (u16, String) {
     let mut at = Some(e);
     while let Some(err) = at {
@@ -2234,21 +2036,16 @@ fn wire_failure(e: &(dyn std::error::Error + 'static)) -> (u16, String) {
     )
 }
 
-/// Copy inbound `hyper`/`h2` payload bytes into a wiping [`SecureVec`] and best-effort wipe the
-/// source [`Bytes`] allocation when this plugin holds the sole reference. Shared buffers retained
-/// by `h2` remain under `hyper`/`h2` ownership and cannot be wiped here.
+/// Copies inbound bytes into a zeroizing `SecureVec` and wipes the source `Bytes` buffer if solely owned.
 fn take_payload(bytes: Bytes) -> SecureVec {
     let payload = SecureVec::from(bytes.as_ref());
     crate::chan::wipe_shared_bytes(bytes);
     payload
 }
 
-/// Read an accepted call's request body, handing core its bytes as they pass a frame check.
 async fn read_request(shared: Arc<Shared>, id: u64, mut body: Incoming, max: usize) {
     let mut frames = FrameCheck::new(max);
     loop {
-        // A call retired while this waits (core reset or refused it, or it failed) wakes it, and the
-        // request is let go of.
         let read = unless_retired(
             |waker| shared.keep_reader(id, waker),
             shared.next_frame(id, &mut body),
@@ -2267,7 +2064,6 @@ async fn read_request(shared: Arc<Shared>, id: u64, mut body: Incoming, max: usi
         match next {
             Some(Ok(frame)) => {
                 let Ok(data) = frame.into_data() else {
-                    // Request trailers: a gRPC request has none that mean anything.
                     continue;
                 };
                 let data = take_payload(data);
@@ -2300,7 +2096,6 @@ async fn read_request(shared: Arc<Shared>, id: u64, mut body: Incoming, max: usi
     }
 }
 
-/// Fail an accepted call `DEADLINE_EXCEEDED` when `sleep` passes, unless the call is gone first.
 async fn deadline(shared: Arc<Shared>, id: u64, mut sleep: Pin<Box<dyn Sleep>>) {
     let expired = poll_fn(|cx| {
         {
@@ -2318,7 +2113,6 @@ async fn deadline(shared: Arc<Shared>, id: u64, mut sleep: Pin<Box<dyn Sleep>>) 
     }
 }
 
-/// Carry one dialled call: send its request, then hand core the answer's head, messages and trailers.
 async fn run_call(
     shared: Arc<Shared>,
     id: u64,
@@ -2326,7 +2120,6 @@ async fn run_call(
     mut sleep: Pin<Box<dyn Sleep>>,
     max: usize,
 ) {
-    // A call retired while its task waits (core reset it, or it was failed) is let go of at once.
     let live = |waker: &Waker| shared.keep_dialled(id, waker);
     let sent = within(&mut sleep, unless_retired(live, send(&shared, id, request))).await;
     let response = match sent {
@@ -2341,7 +2134,6 @@ async fn run_call(
     let (mut parts, mut body) = response.into_parts();
     let stated = parts.headers.contains_key(msg::GRPC_STATUS);
     if !stated {
-        // A head that states no status carries none of the far end's status text either.
         fixed_status(&mut parts.headers);
     }
     let is_grpc = parts
@@ -2349,9 +2141,7 @@ async fn run_call(
         .get(http::header::CONTENT_TYPE)
         .is_some_and(|v| msg::is_grpc_content_type(v.as_bytes()));
     if !stated && parts.status != StatusCode::OK && (!is_grpc || body.is_end_stream()) {
-        // A far end (or a proxy or auth wall in front of it) answering with an HTTP status and no
-        // `grpc-status` (either non-gRPC or already ended with no trailers): its head, then the
-        // status that HTTP status stands for.
+        // Non-200 response without grpc-status (non-gRPC or already ended): map HTTP status to grpc-status.
         let code = parts.status.as_u16();
         let Ok(tail) = status_head(parts.status, Some(&parts.headers)) else {
             shared
@@ -2412,7 +2202,6 @@ async fn run_call(
         return;
     }
     if let Some(status) = status {
-        // Trailers-only: the status travels in the head's own fields.
         if !body.is_end_stream() {
             shared.lock().fail_dialled(
                 id,
@@ -2486,7 +2275,6 @@ async fn run_call(
                             finish_dialled_trailers(&shared, id, true, &fallback);
                             return;
                         }
-                        // As an answer that ends with no trailers at all: no status, no gRPC answer.
                         shared.lock().fail_dialled(
                             id,
                             true,
@@ -2497,9 +2285,7 @@ async fn run_call(
                     }
                     let end_bad = frames.end().err();
                     if non_grpc_body || end_bad.is_some() {
-                        // The far end truncated or malformed the message stream. The trailers' own
-                        // status stands when it is not OK; a broken stream that claims success is
-                        // the framer's INTERNAL, not the far end's OK.
+                        // Truncated or malformed body: keep non-OK peer status, but override bogus OK with INTERNAL.
                         let code = trailers
                             .get(msg::GRPC_STATUS)
                             .map_or(msg::UNKNOWN, |v| msg::parse_status(v.as_bytes()));
@@ -2544,8 +2330,7 @@ async fn run_call(
     }
 }
 
-/// Deliver `trailers` on dialled stream `id` and mark it done, or fail the call with `INTERNAL`
-/// when encoding `trailers` exceeds `HeadBuf` so `grpc-status` is never silently dropped.
+/// Emits dialled trailers and ends the stream, failing with `INTERNAL` if encoding overflows `HeadBuf`.
 fn finish_dialled_trailers(shared: &Shared, id: u64, head_sent: bool, trailers: &HeaderMap) {
     let Ok(tail) = pairs_of(trailers) else {
         shared
@@ -2560,14 +2345,12 @@ fn finish_dialled_trailers(shared: &Shared, id: u64, head_sent: bool, trailers: 
     shared.dialled_done(id);
 }
 
-/// A dialled call's deadline passed.
 fn give_up(shared: &Shared, id: u64, head_sent: bool) {
     shared
         .lock()
         .fail_dialled(id, head_sent, msg::DEADLINE_EXCEEDED, DEADLINE_TEXT);
 }
 
-/// Wait for the connection, then send `request` and wait for the answer's head.
 async fn send(
     shared: &Shared,
     id: u64,
@@ -2579,10 +2362,7 @@ async fn send(
     poll_fn(|cx| sender.poll_ready(cx))
         .await
         .map_err(|e| (msg::UNAVAILABLE, msg::words(format_args!("{e}"))))?;
-    // Handed to hyper in this order: the label sink is told the wire stream of each call, in order. The
-    // call is checked live and handed over under one lock: a call retired while it waited for the
-    // connection is never sent. The answer is kept on the call, so a call retired from here on drops it
-    // at once (see `Cli::answer`).
+    // Check liveness, submit to output tracker, and store response future under one lock so retirement cancels immediately.
     {
         let mut g = shared.lock();
         if !g.clients.contains_key(&id) {
@@ -2596,13 +2376,11 @@ async fn send(
     }
     match poll_fn(|cx| poll_answer(shared, id, cx)).await {
         Some(answer) => answer.map_err(|e| wire_failure(&e)),
-        // Retired while it waited: the answer went with the call, and core hears no more of it.
         None => Err((msg::UNAVAILABLE, NOT_SENT.into())),
     }
 }
 
-/// Poll dialled call `id`'s answer, taken off the call for the poll (unlocked) and put back while it is
-/// still owed; `None` once the call is retired, its answer dropped with it.
+/// Temporarily removes the response future to poll unlocked; if retired mid-poll, it drops here.
 fn poll_answer(
     shared: &Shared,
     id: u64,
@@ -2618,7 +2396,6 @@ fn poll_answer(
     };
     let polled = answer.as_mut().poll(cx);
     if polled.is_pending() {
-        // A call retired during the poll drops its answer here.
         if let Some(call) = shared.lock().clients.get_mut(&id) {
             call.answer = Some(answer);
         }
@@ -2626,7 +2403,6 @@ fn poll_answer(
     polled.map(Some)
 }
 
-/// What a dialled answer that is no message stream is called, in this framer's own words.
 fn dial_bad_text(e: &msg::Bad) -> String {
     match e {
         msg::Bad::TooLarge(n, limit) => msg::words(format_args!(
@@ -2697,7 +2473,6 @@ mod dialled_trailer_tests {
             HeaderName::from_static(msg::GRPC_STATUS),
             HeaderValue::from_static("7"),
         );
-        // Overflow `HeadBuf` (16 MiB `REPLY_CAP`) so `pairs_of` returns `Err(Full)`.
         let pad = HeaderValue::from_str(&"x".repeat(16_384)).expect("ascii");
         for i in 0..1_050 {
             oversized.insert(
@@ -2754,7 +2529,6 @@ mod writable_tests {
         Session::dial(posture, origin)
     }
 
-    /// Dialled call `id`, answered STREAM_FULL, whose queue has drained since: its channel.
     fn drained_after_full(session: &Session, id: u64) -> Chan {
         let chan = Chan::default();
         chan.push(Frame::data(Bytes::from(vec![0_u8; STREAM_HIGH_WATER])));
@@ -2779,12 +2553,9 @@ mod writable_tests {
 
     #[test]
     fn a_stream_writable_that_does_not_fit_keeps_its_announcement_for_the_next_answer() {
-        // Guards: the announcement is consumed only once its STREAM_WRITABLE is written, and an answer
-        // with no room for it asks to be called again rather than failing.
         let session = session();
         let chan = drained_after_full(&session, 1);
 
-        // An answer with no room left for one more STREAM_WRITABLE.
         let mut full = Backlog::new();
         full.part(0, 0, &vec![0_u8; (16 << 20) - (64 << 10)])
             .expect("room for the filler");
@@ -2804,7 +2575,6 @@ mod writable_tests {
 
     #[test]
     fn a_retired_call_takes_its_announcement_with_it() {
-        // Guards: the writability scan walks announced streams only, and a retired one leaves the set.
         let session = session();
         let _chan = drained_after_full(&session, 1);
         let mut g = session.shared.lock();

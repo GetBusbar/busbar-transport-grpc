@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The gRPC transport: gRPC calls over HTTP/2, accepted and dialled, as a framer on the transport
-//! kind (IF §8.7). Core owns the listener, the socket, TLS and ALPN; this turns the connection's
-//! bytes into streams and streams into bytes, over `hyper`'s HTTP/2 driven by the SDK's `MemIo`.
+//! gRPC-over-HTTP/2 transport framer (accepted and dialled) over `hyper` and `MemIo`.
+//! Core owns sockets, TLS, and ALPN; this crate frames bytes into streams and streams into bytes.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -23,7 +22,7 @@ use busbar_plugin_sdk::typed::{Ctx, Fail, Plugin};
 pub use engine::{Answer, H2Windows, Origin, Posture, Role, Session};
 pub use meta::{setting, KEY};
 
-/// The `grpc` transport: the instance's settings, and a [`Session`] per connection.
+/// The gRPC transport plugin instance.
 pub struct Grpc {
     posture: Posture,
 }
@@ -32,8 +31,6 @@ impl Plugin for Grpc {
     const SCHEMA: &'static str = meta::SETTINGS_SCHEMA;
 
     fn open(_cx: Ctx<'static>, settings: &[u8]) -> Result<Self, Fail> {
-        // `open` is the plugin's migration (IF §47): this plugin's settings have one shape, so there
-        // is nothing to convert and nothing to settle.
         Ok(Self {
             posture: meta::read_settings(settings)?,
         })
@@ -58,7 +55,7 @@ impl Transport for Grpc {
         out: &mut Wire<'_, '_>,
     ) -> Result<Session, Fail> {
         let alpn = conn.alpn();
-        // `h2` agreed, or no agreement at all (cleartext: HTTP/2 by prior knowledge).
+        // Empty ALPN permits cleartext HTTP/2 by prior knowledge.
         if !(alpn.is_empty() || alpn == "h2") {
             return Err(Fail::refused_because(
                 refused::R_INVALID,
@@ -90,8 +87,7 @@ impl Transport for Grpc {
         rx: &[u8],
         out: &mut Wire<'_, '_>,
     ) -> Result<(), Fail> {
-        // Row 18: every byte goes to hyper's HTTP/2 connection, which keeps what it has not yet framed, so the
-        // session takes its whole input. The one TAKEN of the answer, its first record (an error owes none).
+        // hyper buffers unframed bytes internally, so every call consumes all of rx; TAKEN must be first.
         taken(out, rx.len())?;
         s.ingest(rx, cx.services().mono_ns(), out)
     }
@@ -103,7 +99,6 @@ impl Transport for Grpc {
         e: &Emit<'_>,
         out: &mut Wire<'_, '_>,
     ) -> Result<(), Fail> {
-        // At most four entries: one per piece of a set (E_END's is empty). Borrowed, on the stack.
         let (lent, n) = e.lend::<4>();
         s.emit(
             e.stream,
@@ -116,7 +111,7 @@ impl Transport for Grpc {
     }
 
     fn timer(&self, cx: Ctx<'_>, s: &mut Session, out: &mut Wire<'_, '_>) -> Result<(), Fail> {
-        // Row 18: a timer has no input: TAKEN 0, the answer's first record.
+        // TAKEN must precede all other records even with no input.
         taken(out, 0)?;
         s.timer(cx.services().mono_ns(), out)
     }
@@ -126,12 +121,6 @@ impl Transport for Grpc {
     }
 }
 
-/// Row 18: the one TAKEN of an `ingest` or `timer` answer, the bytes of the call's input the session consumed.
-/// Written by the trait methods only, first, before the session writes anything.
-///
-/// # Errors
-///
-/// F_LIMIT for an input longer than TAKEN can state; the answer does not fit the output buffer.
 fn taken(out: &mut impl Sink, n: usize) -> Result<(), Fail> {
     let value = u32::try_from(n).map_err(|_| {
         Fail::failed_because(failed::F_LIMIT, "an input longer than TAKEN can state")
@@ -140,13 +129,11 @@ fn taken(out: &mut impl Sink, n: usize) -> Result<(), Fail> {
     Ok(())
 }
 
-/// The offer on `role` (IF §8.7 `offer`): ALPN `h2` alone, the protocol a gRPC client negotiates over
-/// TLS; and on the dialling side the framer's own default head lines, which core adds to every call
-/// that does not carry them before authentication signs the head.
+/// Declares supported ALPN (`h2`) and default client gRPC headers for `role`.
 ///
 /// # Errors
 ///
-/// REFUSED `R_UNSUPPORTED` for a role this transport does not serve.
+/// Returns `R_UNSUPPORTED` for roles other than server or client.
 pub fn offer(role: Side, out: &mut impl Sink) -> Result<(), Fail> {
     match role {
         Side::Server => out.alpn("h2")?,
@@ -160,8 +147,6 @@ pub fn offer(role: Side, out: &mut impl Sink) -> Result<(), Fail> {
     Ok(())
 }
 
-// The one `typed_plugin!` line: this plugin's header, its stamp and its kind table. `former_names` is the
-// 1.5.5 `module:` word `grpc` (IF §12.10 item 2).
 busbar_plugin_sdk::typed_plugin!(Transport, Grpc, former_names: "grpc");
 
 #[cfg(test)]
