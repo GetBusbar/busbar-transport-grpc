@@ -6,14 +6,13 @@
 
 use std::borrow::Cow;
 
+use http::HeaderValue;
 use percent_encoding::{percent_encode, AsciiSet, CONTROLS};
 
 /// Length-prefixed gRPC message header size (1 flag byte + 4-byte length).
 pub const PREFIX: usize = 5;
 
-pub(crate) fn words(args: std::fmt::Arguments<'_>) -> String {
-    std::fmt::format(args)
-}
+pub(crate) use crate::cold::words;
 
 /// Base gRPC `content-type` media type.
 pub const CONTENT_TYPE: &str = "application/grpc";
@@ -63,7 +62,7 @@ impl Bad {
     /// Returns the percent-encoded `grpc-message` for this error.
     #[must_use]
     pub fn encoded_message(&self) -> String {
-        encode_status_message(self.to_string().as_bytes())
+        encode_status_message(words(format_args!("{self}")).as_bytes())
     }
 }
 
@@ -75,10 +74,11 @@ pub fn unsupported_encoding(v: &[u8]) -> Option<Bad> {
     }
     // Truncate echoed encoding name so refusal headers stay bounded.
     let shown = &v[..v.len().min(ENCODING_NAME_MAX)];
-    let mut name = shown.escape_ascii().to_string();
-    if shown.len() < v.len() {
-        name.push_str("...");
-    }
+    let name = if shown.len() < v.len() {
+        words(format_args!("{}...", shown.escape_ascii()))
+    } else {
+        words(format_args!("{}", shown.escape_ascii()))
+    };
     Some(Bad::Encoding(name))
 }
 
@@ -242,6 +242,7 @@ pub(crate) fn timeout_ns(value: &[u8]) -> Result<u64, &'static str> {
 }
 
 /// Formats remaining nanoseconds using the finest unit fitting 8 digits without extending the budget; 0 renders as `0n`.
+#[cfg(test)]
 pub(crate) fn timeout_value(remaining_ns: u64) -> String {
     let mut text = [0_u8; TIMEOUT_TEXT_MAX];
     String::from_utf8(timeout_text(remaining_ns, &mut text).to_vec()).expect("digits and a unit")
@@ -420,6 +421,41 @@ pub fn far_status_text(code: u16) -> &'static str {
     }
 }
 
+/// Pre-encoded static `grpc-status` header value for canonical codes `0..=16`.
+pub(crate) fn status_header(code: u16) -> HeaderValue {
+    const CODES: [&str; 17] = [
+        "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
+    ];
+    match CODES.get(usize::from(code)) {
+        Some(&s) => HeaderValue::from_static(s),
+        None => HeaderValue::from(code),
+    }
+}
+
+/// Pre-encoded static `grpc-message` header value matching [`far_status_text`] (empty for `OK`).
+pub(crate) fn far_status_header(code: u16) -> Option<HeaderValue> {
+    let encoded = match code {
+        OK => return None,
+        CANCELLED => "the%20far%20end%20cancelled%20the%20call",
+        INVALID_ARGUMENT => "the%20far%20end%20refused%20the%20call's%20argument%20as%20invalid",
+        DEADLINE_EXCEEDED => "the%20far%20end's%20deadline%20for%20the%20call%20passed",
+        5 => "the%20far%20end%20found%20no%20such%20entity",
+        6 => "the%20far%20end%20says%20the%20entity%20already%20exists",
+        PERMISSION_DENIED => "the%20far%20end%20denied%20permission%20for%20the%20call",
+        RESOURCE_EXHAUSTED => "the%20far%20end%20ran%20out%20of%20a%20resource%20for%20the%20call",
+        9 => "the%20far%20end%20refused%20the%20call%20in%20its%20current%20state",
+        10 => "the%20far%20end%20aborted%20the%20call",
+        11 => "the%20far%20end%20says%20the%20call%20is%20out%20of%20range",
+        UNIMPLEMENTED => "the%20far%20end%20does%20not%20implement%20the%20call",
+        INTERNAL => "the%20far%20end%20failed%20the%20call%20with%20an%20internal%20error",
+        UNAVAILABLE => "the%20far%20end%20is%20unavailable",
+        15 => "the%20far%20end%20lost%20data%20for%20the%20call",
+        UNAUTHENTICATED => "the%20far%20end%20did%20not%20authenticate%20the%20call",
+        _ => "the%20far%20end%20failed%20the%20call%20for%20an%20unknown%20reason",
+    };
+    Some(HeaderValue::from_static(encoded))
+}
+
 /// Maximum byte length of core refusal text encoded into `grpc-message`.
 pub const MESSAGE_TEXT_MAX: usize = 4096;
 
@@ -439,17 +475,5 @@ const STATUS_MESSAGE_SET: &AsciiSet = &CONTROLS
 /// Percent-encodes `text` for a `grpc-message` header.
 #[must_use]
 pub fn encode_status_message(text: &[u8]) -> String {
-    let mut out = Vec::with_capacity(encoded_len(text));
-    encode_status_message_into(text, &mut out);
-    String::from_utf8(out).expect("percent-encoding writes ASCII only")
-}
-
-fn encoded_len(text: &[u8]) -> usize {
-    percent_encode(text, STATUS_MESSAGE_SET).map(str::len).sum()
-}
-
-fn encode_status_message_into(text: &[u8], out: &mut Vec<u8>) {
-    for piece in percent_encode(text, STATUS_MESSAGE_SET) {
-        out.extend_from_slice(piece.as_bytes());
-    }
+    words(format_args!("{}", percent_encode(text, STATUS_MESSAGE_SET)))
 }

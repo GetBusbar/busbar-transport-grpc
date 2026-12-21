@@ -4,8 +4,10 @@
 //! Outbound frame queue bridging synchronous framer calls and `hyper` body polling,
 //! tracking per-stream backpressure across queued and in-flight frames.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 
@@ -45,6 +47,8 @@ struct State {
     in_hand: usize,
     /// `STREAM_FULL` emitted; waiting for drain to `STREAM_LOW_WATER` to emit `STREAM_WRITABLE`.
     announced: bool,
+    /// Shared session-level hint flipped when an announced stream drains to `STREAM_LOW_WATER`.
+    writable_hint: Option<Arc<AtomicBool>>,
     waker: Option<Waker>,
     head: Option<(StatusCode, HeaderMap)>,
     head_waker: Option<Waker>,
@@ -54,6 +58,14 @@ impl State {
     fn waiting(&self) -> usize {
         self.queued.saturating_add(self.in_hand)
     }
+
+    fn notify_writable(&self) {
+        if self.announced && self.waiting() <= STREAM_LOW_WATER {
+            if let Some(hint) = &self.writable_hint {
+                hint.store(true, Ordering::Release);
+            }
+        }
+    }
 }
 
 impl Drop for State {
@@ -62,16 +74,75 @@ impl Drop for State {
     }
 }
 
+const RECYCLE_MAX_SLOTS: usize = 8;
+const RECYCLE_MAX_CAP: usize = 64 * 1024;
+
+thread_local! {
+    static OUTBOUND_POOL: RefCell<Vec<SecureVec>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Zeroizing `SecureVec` owner that wipes on final `Bytes` drop and recycles bounded buffers.
+struct RecycledSecureVec(SecureVec);
+
+impl AsRef<[u8]> for RecycledSecureVec {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_ref()
+    }
+}
+
+impl Drop for RecycledSecureVec {
+    fn drop(&mut self) {
+        self.0.clear();
+        if self.0.capacity() <= RECYCLE_MAX_CAP {
+            let buf = std::mem::take(&mut self.0);
+            let _ = OUTBOUND_POOL.try_with(|pool| {
+                if let Ok(mut pool) = pool.try_borrow_mut() {
+                    if pool.len() < RECYCLE_MAX_SLOTS {
+                        pool.push(buf);
+                    }
+                }
+            });
+        }
+    }
+}
+
 /// Wraps outbound payload bytes in a zeroizing [`SecureVec`] owner so wiping survives `Bytes` clones/slices through `hyper`/`h2`.
 /// Covers plugin-owned outbound payloads only; `hyper`/`h2` internal buffers are outside plugin custody (see [`wipe_shared_bytes`]).
 pub(crate) fn secure_bytes(bytes: &[u8]) -> Bytes {
-    Bytes::from_owner(SecureVec::from(bytes))
+    if bytes.len() > RECYCLE_MAX_CAP {
+        return Bytes::from_owner(SecureVec::from(bytes));
+    }
+    let recycled = OUTBOUND_POOL
+        .try_with(|pool| {
+            let mut pool = pool.try_borrow_mut().ok()?;
+            let pos = pool.iter().position(|v| v.capacity() >= bytes.len())?;
+            Some(pool.swap_remove(pos))
+        })
+        .ok()
+        .flatten();
+    let buf = match recycled {
+        Some(mut buf) => {
+            if buf.extend(bytes).is_ok() {
+                buf
+            } else {
+                SecureVec::from(bytes)
+            }
+        }
+        None => SecureVec::from(bytes),
+    };
+    Bytes::from_owner(RecycledSecureVec(buf))
 }
 
 /// Zeroes `buf` with an optimization barrier so freed payload bytes do not linger in heap memory.
-fn wipe_bytes(buf: &mut [u8]) {
+pub(crate) fn wipe_bytes(buf: &mut [u8]) {
     buf.fill(0);
     std::hint::black_box(buf);
+}
+
+fn keep_waker(slot: &mut Option<Waker>, waker: &Waker) {
+    if slot.as_ref().is_none_or(|kept| !kept.will_wake(waker)) {
+        *slot = Some(waker.clone());
+    }
 }
 
 /// Best-effort zero of `hyper`/`h2`-owned bytes when solely owned.
@@ -109,14 +180,18 @@ impl Chan {
     }
 
     pub(crate) fn push(&self, frame: Frame<Bytes>) {
-        let mut s = self.state();
-        if s.ended || s.gone || s.reset {
-            wipe_frame(frame);
-            return;
-        }
-        s.queued += frame_cost(&frame);
-        s.frames.push_back(frame);
-        if let Some(waker) = s.waker.take() {
+        let waker = {
+            let mut s = self.state();
+            if s.ended || s.gone || s.reset {
+                drop(s);
+                wipe_frame(frame);
+                return;
+            }
+            s.queued += frame_cost(&frame);
+            s.frames.push_back(frame);
+            s.waker.take()
+        };
+        if let Some(waker) = waker {
             waker.wake();
         }
     }
@@ -126,41 +201,74 @@ impl Chan {
     }
 
     pub(crate) fn drop_queued(&self) {
-        let mut s = self.state();
-        wipe_frames(&mut s.frames);
-        s.queued = 0;
+        let mut frames = {
+            let mut s = self.state();
+            s.queued = 0;
+            s.notify_writable();
+            std::mem::take(&mut s.frames)
+        };
+        wipe_frames(&mut frames);
     }
 
     pub(crate) fn reset(&self) {
-        let mut s = self.state();
-        s.reset = true;
-        s.head = None;
-        wipe_frames(&mut s.frames);
-        s.queued = 0;
-        s.in_hand = 0;
-        if let Some(waker) = s.waker.take() {
+        let (mut frames, head, waker, head_waker) = {
+            let mut s = self.state();
+            s.reset = true;
+            s.queued = 0;
+            s.in_hand = 0;
+            s.notify_writable();
+            (
+                std::mem::take(&mut s.frames),
+                s.head.take(),
+                s.waker.take(),
+                s.head_waker.take(),
+            )
+        };
+        drop(head);
+        wipe_frames(&mut frames);
+        if let Some(waker) = waker {
             waker.wake();
         }
-        if let Some(waker) = s.head_waker.take() {
+        if let Some(waker) = head_waker {
             waker.wake();
         }
     }
 
     /// Resets the stream unless already ended and fully handed off to `hyper` (including `in_hand`).
     pub(crate) fn cancel_if_open(&self) {
-        let drained = {
-            let s = self.state();
-            s.ended && s.frames.is_empty() && s.in_hand == 0
+        let (mut frames, head, waker, head_waker) = {
+            let mut s = self.state();
+            if s.ended && s.frames.is_empty() && s.in_hand == 0 {
+                return;
+            }
+            s.reset = true;
+            s.queued = 0;
+            s.in_hand = 0;
+            s.notify_writable();
+            (
+                std::mem::take(&mut s.frames),
+                s.head.take(),
+                s.waker.take(),
+                s.head_waker.take(),
+            )
         };
-        if !drained {
-            self.reset();
+        drop(head);
+        wipe_frames(&mut frames);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        if let Some(waker) = head_waker {
+            waker.wake();
         }
     }
 
-    pub(crate) fn announce_full(&self) -> bool {
+    pub(crate) fn announce_full(&self, hint: &Arc<AtomicBool>) -> bool {
         let mut s = self.state();
         let full = s.waiting() >= STREAM_HIGH_WATER;
-        s.announced |= full;
+        if full {
+            s.announced = true;
+            s.writable_hint = Some(Arc::clone(hint));
+        }
         full
     }
 
@@ -171,13 +279,18 @@ impl Chan {
     }
 
     pub(crate) fn writable_told(&self) {
-        self.state().announced = false;
+        let mut s = self.state();
+        s.announced = false;
+        s.writable_hint = None;
     }
 
     pub(crate) fn end(&self) {
-        let mut s = self.state();
-        s.ended = true;
-        if let Some(waker) = s.waker.take() {
+        let waker = {
+            let mut s = self.state();
+            s.ended = true;
+            s.waker.take()
+        };
+        if let Some(waker) = waker {
             waker.wake();
         }
     }
@@ -191,16 +304,20 @@ impl Chan {
     }
 
     pub(crate) fn let_go(&self) {
-        let mut s = self.state();
-        s.in_hand = 0;
-        if !(s.gone || (!s.reset && s.ended && s.frames.is_empty())) {
-            s.gone = true;
-            if let Some(session) = s.session.upgrade() {
-                session.reply_dropped();
+        let (session, mut frames) = {
+            let mut s = self.state();
+            s.in_hand = 0;
+            if s.gone || (!s.reset && s.ended && s.frames.is_empty()) {
+                return;
             }
-            wipe_frames(&mut s.frames);
+            s.gone = true;
             s.queued = 0;
+            (s.session.upgrade(), std::mem::take(&mut s.frames))
+        };
+        if let Some(session) = session {
+            session.reply_dropped();
         }
+        wipe_frames(&mut frames);
     }
 
     pub(crate) fn body(&self) -> ChanBody {
@@ -208,12 +325,15 @@ impl Chan {
     }
 
     pub(crate) fn head(&self, status: StatusCode, fields: HeaderMap) {
-        let mut s = self.state();
-        if s.reset || s.gone {
-            return;
-        }
-        s.head = Some((status, fields));
-        if let Some(waker) = s.head_waker.take() {
+        let waker = {
+            let mut s = self.state();
+            if s.reset || s.gone {
+                return;
+            }
+            s.head = Some((status, fields));
+            s.head_waker.take()
+        };
+        if let Some(waker) = waker {
             waker.wake();
         }
     }
@@ -233,6 +353,7 @@ impl Body for ChanBody {
         let mut s = self.0.state();
         // Next poll means hyper handed the previous frame to h2.
         s.in_hand = 0;
+        s.notify_writable();
         if s.reset {
             return Poll::Ready(Some(Err(h2::Error::from(h2::Reason::CANCEL))));
         }
@@ -240,15 +361,13 @@ impl Body for ChanBody {
             let cost = frame_cost(&frame);
             s.queued -= cost;
             s.in_hand = cost;
-            if s.waker.as_ref().is_none_or(|w| !w.will_wake(cx.waker())) {
-                s.waker = Some(cx.waker().clone());
-            }
+            keep_waker(&mut s.waker, cx.waker());
             return Poll::Ready(Some(Ok(frame)));
         }
         if s.ended {
             return Poll::Ready(None);
         }
-        s.waker = Some(cx.waker().clone());
+        keep_waker(&mut s.waker, cx.waker());
         Poll::Pending
     }
 
@@ -282,7 +401,7 @@ impl std::future::Future for ReplyFut {
             return Poll::Ready(Err(h2::Error::from(h2::Reason::CANCEL)));
         }
         let Some((status, fields)) = s.head.take() else {
-            s.head_waker = Some(cx.waker().clone());
+            keep_waker(&mut s.head_waker, cx.waker());
             return Poll::Pending;
         };
         drop(s);
@@ -304,8 +423,6 @@ impl Drop for ReplyFut {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     use super::*;
 
     struct TrackedOwner {
@@ -382,11 +499,51 @@ mod tests {
     }
 
     #[test]
+    fn secure_bytes_recycles_wiped_backing_within_cap_and_skips_oversize() {
+        std::thread::spawn(|| {
+            let first = secure_bytes(b"first-grpc-frame-payload");
+            assert_eq!(first.as_ref(), b"first-grpc-frame-payload");
+            drop(first);
+            OUTBOUND_POOL.with(|pool| {
+                let p = pool.borrow();
+                assert_eq!(p.len(), 1);
+                assert!(p[0].is_empty(), "pooled SecureVec must be wiped empty");
+            });
+
+            let second = secure_bytes(b"second-frame");
+            assert_eq!(second.as_ref(), b"second-frame");
+            OUTBOUND_POOL.with(|pool| {
+                assert_eq!(
+                    pool.borrow().len(),
+                    0,
+                    "matching pooled slot must be reused"
+                );
+            });
+            drop(second);
+
+            let huge = vec![0x41_u8; RECYCLE_MAX_CAP + 1];
+            let big = secure_bytes(&huge);
+            assert_eq!(big.len(), huge.len());
+            drop(big);
+            OUTBOUND_POOL.with(|pool| {
+                assert_eq!(
+                    pool.borrow().len(),
+                    1,
+                    "oversize payload must not be retained in the recycling pool"
+                );
+            });
+        })
+        .join()
+        .expect("recycle thread");
+    }
+
+    #[test]
     fn small_frames_charge_per_frame_cost_toward_high_water() {
         let chan = Chan::default();
+        let hint = Arc::new(AtomicBool::new(false));
         let tiny = [0_u8, 0, 0, 0, 0];
         let mut pushed = 0_usize;
-        while !chan.announce_full() {
+        while !chan.announce_full(&hint) {
             chan.push(Frame::data(secure_bytes(&tiny)));
             pushed += 1;
             assert!(
@@ -401,6 +558,7 @@ mod tests {
         let mut cx = Context::from_waker(waker);
         while let Poll::Ready(Some(Ok(_))) = Pin::new(&mut body).poll_frame(&mut cx) {}
         assert!(chan.writable_ready());
+        assert!(hint.load(Ordering::Acquire));
     }
 
     #[test]
