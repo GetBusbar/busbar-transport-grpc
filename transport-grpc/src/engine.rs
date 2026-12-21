@@ -4,6 +4,8 @@
 //! gRPC-over-HTTP/2 session engine running `hyper` over `MemIo`.
 //! Generic over [`Answer`] so production `Wire` and test sinks drive identical logic.
 
+use std::borrow::Cow;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::{poll_fn, Future};
 use std::pin::Pin;
@@ -28,7 +30,7 @@ use busbar_plugin_sdk::typed::transport::{
     Field, Head as HeadView, HeadBuf, HeadWrite, Name, Sink as WireSink,
 };
 use busbar_plugin_sdk::typed::Full;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode};
 use http_body::{Body, Frame};
 use hyper::body::Incoming;
@@ -94,9 +96,56 @@ fn stream_bound(max_message_bytes: usize) -> usize {
         .saturating_add(HEAD_ALLOWANCE)
 }
 
+/// Inbound payload custody: transfers uniquely owned `BytesMut` without copying, falling back to `SecureVec` when shared.
+enum InboundPayload {
+    Owned { buf: BytesMut, head: usize },
+    Copied(SecureVec),
+}
+
+impl InboundPayload {
+    fn len(&self) -> usize {
+        match self {
+            Self::Owned { buf, head } => buf.len().saturating_sub(*head),
+            Self::Copied(data) => data.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned { buf, head } => &buf[*head..],
+            Self::Copied(data) => data.as_slice(),
+        }
+    }
+
+    fn consume(&mut self, n: usize) {
+        match self {
+            Self::Owned { buf, head } => {
+                let take = n.min(buf.len().saturating_sub(*head));
+                crate::chan::wipe_bytes(&mut buf[*head..*head + take]);
+                *head += take;
+            }
+            Self::Copied(data) => data.consume(n),
+        }
+    }
+}
+
+impl Drop for InboundPayload {
+    fn drop(&mut self) {
+        if let Self::Owned { buf, head } = self {
+            if *head < buf.len() {
+                crate::chan::wipe_bytes(&mut buf[*head..]);
+            }
+        }
+    }
+}
+
 enum Ev {
     Head { stream: u64, tail: HeadBuf },
-    Body { stream: u64, data: SecureVec },
+    Body { stream: u64, data: InboundPayload },
     Trailers { stream: u64, tail: HeadBuf },
     End { stream: u64 },
     Reset { stream: u64, code: u32 },
@@ -208,6 +257,8 @@ struct Inner {
     out: Output,
     /// Wire streams ended by the framer itself; reported as `Ended::Failed` when `hyper` finishes them.
     failed: foldhash::HashSet<u64>,
+    /// Reusable scratch for retiring/draining call id sets without per-call allocations.
+    scratch_ids: Vec<u64>,
 }
 
 impl Inner {
@@ -411,7 +462,7 @@ impl Shared {
         if g.held < INBOUND_HIGH_WATER {
             return Poll::Ready(());
         }
-        g.gate.insert(id, cx.waker().clone());
+        keep_map_waker(&mut g.gate, id, cx.waker());
         Poll::Pending
     }
 
@@ -444,14 +495,14 @@ impl Shared {
             Some(Finish::Failed(why)) => Poll::Ready(Err(why.clone())),
             Some(Finish::Clean) => Poll::Ready(Err("the connection ended before the call".into())),
             None => {
-                g.sender_gate.insert(id, cx.waker().clone());
+                keep_map_waker(&mut g.sender_gate, id, cx.waker());
                 Poll::Pending
             }
         }
     }
 
     fn finish(&self, result: hyper::Result<()>) {
-        let wakers = {
+        let (sender_gate, gate) = {
             let mut g = self.lock();
             g.finished = Some(match result {
                 Ok(()) => Finish::Clean,
@@ -460,11 +511,12 @@ impl Shared {
                 ))),
             });
             g.sender = None;
-            let mut wakers: Vec<Waker> = std::mem::take(&mut g.sender_gate).into_values().collect();
-            wakers.extend(std::mem::take(&mut g.gate).into_values());
-            wakers
+            (
+                std::mem::take(&mut g.sender_gate),
+                std::mem::take(&mut g.gate),
+            )
         };
-        for waker in wakers {
+        for waker in sender_gate.into_values().chain(gate.into_values()) {
             waker.wake();
         }
     }
@@ -558,6 +610,19 @@ async fn unless_retired<T>(
 fn keep(slot: &mut Option<Waker>, waker: &Waker) {
     if slot.as_ref().is_none_or(|kept| !kept.will_wake(waker)) {
         *slot = Some(waker.clone());
+    }
+}
+
+fn keep_map_waker(map: &mut BTreeMap<u64, Waker>, id: u64, waker: &Waker) {
+    match map.entry(id) {
+        Entry::Occupied(mut entry) => {
+            if !entry.get().will_wake(waker) {
+                entry.insert(waker.clone());
+            }
+        }
+        Entry::Vacant(entry) => {
+            entry.insert(waker.clone());
+        }
     }
 }
 
@@ -687,11 +752,14 @@ impl<C: Future<Output = hyper::Result<()>>> Future for Serving<C> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = &mut *self;
-        *this
-            .ctl
-            .waker
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(cx.waker().clone());
+        keep(
+            &mut this
+                .ctl
+                .waker
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            cx.waker(),
+        );
         if this.ctl.shutdown.load(Ordering::Acquire) && !this.asked {
             this.asked = true;
             (this.graceful)(this.conn.as_mut());
@@ -908,20 +976,27 @@ impl Session {
                 open
             }
             Role::Client => {
-                let mut g = self.shared.lock();
-                let open = g.clients.len();
-                g.closing = true;
-                g.sender = None;
-                let dialled: Vec<u64> = g.clients.keys().copied().collect();
-                for id in dialled {
-                    g.out.unsent(id);
-                    if let Some(call) = g.retire_dialled(id) {
-                        call.chan.reset();
+                let (open, clients, sender_gate) = {
+                    let mut g = self.shared.lock();
+                    let open = g.clients.len();
+                    g.closing = true;
+                    g.sender = None;
+                    let clients = std::mem::take(&mut g.clients);
+                    let sender_gate = std::mem::take(&mut g.sender_gate);
+                    g.gate.clear();
+                    g.announced.clear();
+                    for &id in clients.keys() {
+                        g.out.unsent(id);
                     }
+                    (open, clients, sender_gate)
+                };
+                for (_, mut call) in clients {
+                    if let Some(waker) = call.task.take() {
+                        waker.wake();
+                    }
+                    call.chan.reset();
                 }
-                let wakers: Vec<Waker> = std::mem::take(&mut g.sender_gate).into_values().collect();
-                drop(g);
-                for waker in wakers {
+                for waker in sender_gate.into_values() {
                     waker.wake();
                 }
                 open
@@ -1057,7 +1132,12 @@ impl Session {
                 return Ok(());
             }
             if let Err(bad) = call.frames.push(bytes) {
-                g.fail_call(stream, bad.status(), &bad.to_string(), H2_INTERNAL);
+                g.fail_call(
+                    stream,
+                    bad.status(),
+                    &msg::words(format_args!("{bad}")),
+                    H2_INTERNAL,
+                );
                 return Ok(());
             }
             call.commit();
@@ -1111,7 +1191,7 @@ impl Session {
         }
         closing
             .entry(msg::GRPC_STATUS)
-            .or_insert(HeaderValue::from(msg::OK));
+            .or_insert_with(|| msg::status_header(msg::OK));
         if let Some(trailers) = trailers {
             closing.extend(trailers);
         }
@@ -1233,7 +1313,12 @@ impl Session {
                 return Ok(stream);
             }
             if let Err(bad) = call.frames.push(bytes) {
-                g.fail_dialled(stream, false, bad.status(), &bad.to_string());
+                g.fail_dialled(
+                    stream,
+                    false,
+                    bad.status(),
+                    &msg::words(format_args!("{bad}")),
+                );
                 return Ok(stream);
             }
             if !bytes.is_empty() {
@@ -1248,7 +1333,12 @@ impl Session {
         // Exact length closes the request only after any trailers in this set have been queued.
         if set.end || set.trailers.is_some() || (set.body.is_some() && left == Some(0)) {
             if let Err(bad) = call.frames.end() {
-                g.fail_dialled(stream, false, bad.status(), &bad.to_string());
+                g.fail_dialled(
+                    stream,
+                    false,
+                    bad.status(),
+                    &msg::words(format_args!("{bad}")),
+                );
                 return Ok(stream);
             }
             if let Some(trailers) = set.trailers {
@@ -1361,35 +1451,46 @@ impl Session {
         if self.shared.dropped_reply.load(Ordering::Acquire)
             && self.shared.dropped_reply.swap(false, Ordering::Acquire)
         {
-            let gone: Vec<u64> = g
-                .servers
-                .iter()
-                .filter(|(_, call)| !call.reply_done && call.chan.gone())
-                .map(|(id, _)| *id)
-                .collect();
-            for id in gone {
+            let mut gone = std::mem::take(&mut g.scratch_ids);
+            gone.clear();
+            gone.extend(
+                g.servers
+                    .iter()
+                    .filter(|(_, call)| !call.reply_done && call.chan.gone())
+                    .map(|(&id, _)| id),
+            );
+            for &id in &gone {
                 // Mark abandoned replies failed in encoding order so WIRE_END follows all encoded bytes.
                 g.lose_call(id, H2_CANCEL, &self.labels);
             }
+            gone.clear();
+            g.scratch_ids = gone;
         }
         if g.finished.is_none() || ran == Ran::BudgetLeft {
             return;
         }
-        let open: Vec<u64> = g.servers.keys().copied().collect();
-        for id in open {
+        let mut open = std::mem::take(&mut g.scratch_ids);
+        open.clear();
+        open.extend(g.servers.keys().copied());
+        for &id in &open {
             g.lose_call(id, H2_CANCEL, &self.labels);
         }
         if g.clients.is_empty() {
+            open.clear();
+            g.scratch_ids = open;
             return;
         }
-        let why = match &g.finished {
-            Some(Finish::Failed(why)) => why.clone(),
-            _ => "the connection to the far end ended".to_owned(),
+        let why: Cow<'static, str> = match &g.finished {
+            Some(Finish::Failed(why)) => Cow::Owned(why.clone()),
+            _ => Cow::Borrowed("the connection to the far end ended"),
         };
-        let dialled: Vec<u64> = g.clients.keys().copied().collect();
-        for id in dialled {
+        open.clear();
+        open.extend(g.clients.keys().copied());
+        for &id in &open {
             g.fail_dialled(id, false, msg::UNAVAILABLE, &why);
         }
+        open.clear();
+        g.scratch_ids = open;
     }
 
     fn drain<W: Answer>(&mut self, out: &mut W) -> Result<bool, Fail> {
@@ -1444,23 +1545,32 @@ impl Session {
             announced,
             servers,
             clients,
+            scratch_ids,
             ..
         } = &mut *g;
+        if announced.is_empty() {
+            return false;
+        }
+        scratch_ids.clear();
         let mut left = false;
-        announced.retain(|&id| {
+        for &id in announced.iter() {
             let Some(chan) = flow_chan(servers, clients, id) else {
-                return false;
+                scratch_ids.push(id);
+                continue;
             };
             if left || !chan.writable_ready() {
-                return true;
+                continue;
             }
             if out.writable(id).is_err() {
                 left = true;
-                return true;
+                continue;
             }
             chan.writable_told();
-            false
-        });
+            scratch_ids.push(id);
+        }
+        for id in scratch_ids.drain(..) {
+            announced.remove(&id);
+        }
         left
     }
 }
@@ -1504,7 +1614,7 @@ impl Ctx {
             .get(msg::GRPC_ENCODING)
             .and_then(|v| msg::unsupported_encoding(v.as_bytes()))
         {
-            let mut fields = status_trailers(bad.status(), &bad.to_string());
+            let mut fields = status_trailers(bad.status(), &msg::words(format_args!("{bad}")));
             fields.insert(
                 http::header::CONTENT_TYPE,
                 HeaderValue::from_static(msg::CONTENT_TYPE),
@@ -1611,7 +1721,7 @@ fn status_fields(fields: &HeaderMap) -> HeaderMap {
 
 fn status_trailers(code: u16, why: &str) -> HeaderMap {
     let mut fields = HeaderMap::new();
-    fields.insert(msg::GRPC_STATUS, HeaderValue::from(code));
+    fields.insert(msg::GRPC_STATUS, msg::status_header(code));
     if !why.is_empty() {
         if let Ok(text) = HeaderValue::from_str(&msg::encode_status_message(why.as_bytes())) {
             fields.insert(msg::GRPC_MESSAGE, text);
@@ -1630,8 +1740,10 @@ fn fixed_status(fields: &mut HeaderMap) {
     fields.remove(msg::GRPC_MESSAGE);
     fields.remove(GRPC_STATUS_DETAILS);
     if let Some(code) = code {
-        fields.remove(msg::GRPC_STATUS);
-        fields.extend(status_trailers(code, msg::far_status_text(code)));
+        fields.insert(msg::GRPC_STATUS, msg::status_header(code));
+        if let Some(text) = msg::far_status_header(code) {
+            fields.insert(msg::GRPC_MESSAGE, text);
+        }
     }
 }
 
@@ -1740,16 +1852,14 @@ fn not_the_cores(name: &str) -> bool {
 }
 
 fn connection_specific(name: &str) -> bool {
-    [
-        "connection",
-        "proxy-connection",
-        "keep-alive",
-        "transfer-encoding",
-        "upgrade",
-        "host",
-    ]
-    .iter()
-    .any(|forbidden| name.eq_ignore_ascii_case(forbidden))
+    match name.len() {
+        4 => name.eq_ignore_ascii_case("host"),
+        7 => name.eq_ignore_ascii_case("upgrade"),
+        10 => name.eq_ignore_ascii_case("connection") || name.eq_ignore_ascii_case("keep-alive"),
+        16 => name.eq_ignore_ascii_case("proxy-connection"),
+        17 => name.eq_ignore_ascii_case("transfer-encoding"),
+        _ => false,
+    }
 }
 
 #[derive(Default)]
@@ -1917,7 +2027,10 @@ fn dialled_request(
     builder = builder.header(msg::GRPC_ACCEPT_ENCODING, msg::ACCEPT_ENCODING);
     if let Some(ns) = head.budget_ns {
         // Derived from core's budget after auth, outside signed header sets.
-        builder = builder.header(msg::GRPC_TIMEOUT, msg::timeout_value(ns));
+        let mut text = [0_u8; msg::TIMEOUT_TEXT_MAX];
+        let value = HeaderValue::from_bytes(msg::timeout_text(ns, &mut text))
+            .expect("timeout_text writes ASCII digits and unit");
+        builder = builder.header(msg::GRPC_TIMEOUT, value);
     }
     builder
         .body(chan.body())
@@ -2036,11 +2149,16 @@ fn wire_failure(e: &(dyn std::error::Error + 'static)) -> (u16, String) {
     )
 }
 
-/// Copies inbound bytes into a zeroizing `SecureVec` and wipes the source `Bytes` buffer if solely owned.
-fn take_payload(bytes: Bytes) -> SecureVec {
-    let payload = SecureVec::from(bytes.as_ref());
-    crate::chan::wipe_shared_bytes(bytes);
-    payload
+/// Transfers uniquely owned inbound `Bytes` into zeroizing custody without copying, falling back to `SecureVec` when shared.
+fn take_payload(bytes: Bytes) -> InboundPayload {
+    match bytes.try_into_mut() {
+        Ok(buf) => InboundPayload::Owned { buf, head: 0 },
+        Err(shared) => {
+            let payload = SecureVec::from(shared.as_ref());
+            crate::chan::wipe_shared_bytes(shared);
+            InboundPayload::Copied(payload)
+        }
+    }
 }
 
 async fn read_request(shared: Arc<Shared>, id: u64, mut body: Incoming, max: usize) {
@@ -2068,7 +2186,12 @@ async fn read_request(shared: Arc<Shared>, id: u64, mut body: Incoming, max: usi
                 };
                 let data = take_payload(data);
                 if let Err(bad) = frames.push(data.as_slice()) {
-                    g.fail_call(id, bad.status(), &bad.to_string(), H2_INTERNAL);
+                    g.fail_call(
+                        id,
+                        bad.status(),
+                        &msg::words(format_args!("{bad}")),
+                        H2_INTERNAL,
+                    );
                     return;
                 }
                 if !data.is_empty() {
@@ -2088,7 +2211,12 @@ async fn read_request(shared: Arc<Shared>, id: u64, mut body: Incoming, max: usi
                         }
                         g.reap(id);
                     }
-                    Err(bad) => g.fail_call(id, bad.status(), &bad.to_string(), H2_INTERNAL),
+                    Err(bad) => g.fail_call(
+                        id,
+                        bad.status(),
+                        &msg::words(format_args!("{bad}")),
+                        H2_INTERNAL,
+                    ),
                 }
                 return;
             }
@@ -2102,7 +2230,7 @@ async fn deadline(shared: Arc<Shared>, id: u64, mut sleep: Pin<Box<dyn Sleep>>) 
             let mut g = shared.lock();
             match g.servers.get_mut(&id) {
                 None => return Poll::Ready(false),
-                Some(call) => call.watch = Some(cx.waker().clone()),
+                Some(call) => keep(&mut call.watch, cx.waker()),
             }
         }
         sleep.as_mut().poll(cx).map(|()| true)
@@ -2290,11 +2418,11 @@ async fn run_call(
                             .get(msg::GRPC_STATUS)
                             .map_or(msg::UNKNOWN, |v| msg::parse_status(v.as_bytes()));
                         if code == msg::OK {
-                            let (status, text) = match end_bad {
-                                Some(bad) => (bad.status(), dial_bad_text(&bad)),
+                            let (status, text): (u16, Cow<'static, str>) = match end_bad {
+                                Some(bad) => (bad.status(), Cow::Owned(dial_bad_text(&bad))),
                                 None => (
                                     msg::INTERNAL,
-                                    "the answer body is not a gRPC message".to_owned(),
+                                    Cow::Borrowed("the answer body is not a gRPC message"),
                                 ),
                             };
                             shared.lock().fail_dialled(id, true, status, &text);
@@ -2617,5 +2745,16 @@ mod writable_tests {
         copied.consume(7);
         assert_eq!(copied.as_slice(), b"grpc-payload");
         assert_eq!(peer_ref.as_ref(), b"shared-grpc-payload");
+    }
+
+    #[test]
+    fn far_status_header_matches_percent_encoded_far_status_text() {
+        for code in 0..=20_u16 {
+            let expected = msg::encode_status_message(msg::far_status_text(code).as_bytes());
+            let got = msg::far_status_header(code)
+                .map(|v| v.to_str().expect("ascii").to_owned())
+                .unwrap_or_default();
+            assert_eq!(got, expected, "mismatch for gRPC status {code}");
+        }
     }
 }
