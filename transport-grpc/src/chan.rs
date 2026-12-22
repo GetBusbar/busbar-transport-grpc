@@ -308,10 +308,12 @@ impl Chan {
             let mut s = self.state();
             s.in_hand = 0;
             if s.gone || (!s.reset && s.ended && s.frames.is_empty()) {
+                s.notify_writable();
                 return;
             }
             s.gone = true;
             s.queued = 0;
+            s.notify_writable();
             (s.session.upgrade(), std::mem::take(&mut s.frames))
         };
         if let Some(session) = session {
