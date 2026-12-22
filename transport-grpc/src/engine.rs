@@ -1500,7 +1500,13 @@ impl Session {
             _ => Cow::Borrowed("the connection to the far end ended"),
         };
         open.clear();
-        open.extend(g.clients.keys().copied());
+        // A call parked at the inbound gate may hold a whole answer h2 already received; drain releases it.
+        open.extend(
+            g.clients
+                .keys()
+                .copied()
+                .filter(|id| !g.gate.contains_key(id)),
+        );
         for &id in &open {
             g.fail_dialled(id, false, msg::UNAVAILABLE, &why);
         }

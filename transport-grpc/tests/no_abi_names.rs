@@ -41,6 +41,13 @@ fn scan(src: &str) -> Vec<(usize, String)> {
         if toks[i].1 == Tok::Word(ROOT.into()) && toks.get(i + 1).is_some_and(|t| t.1 == Tok::Path)
         {
             walk_tree(&toks, i + 2, &mut vec![ROOT.to_owned()], &mut found);
+        } else if toks[i].1 == Tok::Word(ROOT.into())
+            && toks
+                .get(i + 1)
+                .is_some_and(|t| t.1 == Tok::Word("as".into()))
+        {
+            // Paths through a renamed root are not followed, so the rename itself is refused.
+            found.push((toks[i].0, format!("{ROOT} as")));
         }
     }
     found
@@ -57,6 +64,14 @@ fn walk_tree(
             prefix.push(seg.clone());
             if banned(&prefix[1..]) {
                 found.push((*line, prefix.join("::")));
+            }
+            if prefix.len() == 2
+                && seg == "self"
+                && toks
+                    .get(at + 1)
+                    .is_some_and(|t| t.1 == Tok::Word("as".into()))
+            {
+                found.push((*line, format!("{ROOT}::self as")));
             }
             let end = if toks.get(at + 1).is_some_and(|t| t.1 == Tok::Path) {
                 walk_tree(toks, at + 2, prefix, found)
@@ -118,14 +133,22 @@ fn tokens(src: &str) -> Vec<(usize, Tok)> {
                 while let Some(c) = chars.next_if(|c| c.is_alphanumeric() || *c == '_') {
                     word.push(c);
                 }
-                if matches!(word.as_str(), "r" | "br") && matches!(chars.peek(), Some('#' | '"')) {
+                if matches!(word.as_str(), "r" | "br") {
+                    let mut ahead = chars.clone();
                     let mut hashes = 0;
-                    while chars.next_if_eq(&'#').is_some() {
+                    while ahead.next_if_eq(&'#').is_some() {
                         hashes += 1;
                     }
-                    chars.next();
-                    skip_string(&mut chars, &mut line, hashes);
-                    continue;
+                    if ahead.next_if_eq(&'"').is_some() {
+                        chars = ahead;
+                        skip_string(&mut chars, &mut line, hashes);
+                        continue;
+                    }
+                    if word == "r" && hashes == 1 {
+                        // A raw identifier: drop the prefix and lex the name as an ordinary word.
+                        chars = ahead;
+                        continue;
+                    }
                 }
                 out.push((line, Tok::Word(word)));
             }
@@ -181,6 +204,27 @@ fn scan_dir(dir: &std::path::Path, found: &mut Vec<String>) {
             }
         }
     }
+}
+
+#[test]
+fn a_renamed_sdk_root_is_found() {
+    for src in [
+        "use busbar_plugin_sdk as sdk;\nfn f(_: sdk::ffi::X) {}",
+        "use busbar_plugin_sdk::{self as sdk};\nfn f(_: sdk::__wire::Y) {}",
+        "extern crate busbar_plugin_sdk as sdk;",
+    ] {
+        assert!(!scan(src).is_empty(), "{src}");
+    }
+    assert!(scan("use busbar_plugin_sdk::{self, json};").is_empty());
+}
+
+#[test]
+fn a_raw_identifier_does_not_hide_the_source_after_it() {
+    let found = scan("fn f(r#type: u8) {}\nuse busbar_plugin_sdk::ffi::X;");
+    assert_eq!(found, [(2, "busbar_plugin_sdk::ffi".to_owned())]);
+    let found = scan("use busbar_plugin_sdk::r#ffi::X;");
+    assert_eq!(found, [(1, "busbar_plugin_sdk::ffi".to_owned())]);
+    assert!(scan("const S: &str = r#\"busbar_plugin_sdk::ffi\"#;").is_empty());
 }
 
 #[test]
