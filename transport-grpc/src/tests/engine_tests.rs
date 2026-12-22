@@ -2964,6 +2964,64 @@ fn collect_reply(
 }
 
 #[test]
+fn answers_received_whole_before_an_eof_reach_core_whole_past_the_inbound_gate() {
+    // Four 900 KiB answers fit the connection window but hold over three times the 1 MiB inbound gate.
+    const CALLS: usize = 4;
+    let whole = frame(&vec![7_u8; 900 * 1024]);
+    let mut wire = ClientWire::with(posture(), Answer::Message(whole.clone()));
+    let streams: Vec<u64> = (0..CALLS).map(|_| wire.open(&dial_head(None))).collect();
+    for &stream in &streams {
+        wire.send(stream, E_END, b"");
+    }
+    let far = peer_bytes(&mut wire.peer.io, wire.now);
+    assert!(
+        far.len() > CALLS * whole.len(),
+        "the far end wrote every answer whole"
+    );
+
+    let mut out = Reply::new();
+    wire.session
+        .ingest(&far, wire.now, &mut out)
+        .expect("ingest");
+    collect_reply(&out, &mut wire.peer.io, &mut wire.core, &mut Vec::new());
+    assert!(
+        streams
+            .iter()
+            .any(|&stream| count_of(&wire.core, tag::STREAM_END, stream) == 0),
+        "no call was parked at the inbound gate"
+    );
+    eof(
+        &mut wire.session,
+        &mut wire.peer.io,
+        wire.now,
+        &mut wire.core,
+    );
+    wire.settle();
+
+    for &stream in &streams {
+        assert_eq!(
+            status_told(&wire.core, stream).as_deref(),
+            Some("0"),
+            "stream {stream}"
+        );
+        let got: usize = wire
+            .core
+            .iter()
+            .filter(|(tg, _)| *tg == tag::STREAM_BODY)
+            .map(|(tg, body)| Rec { tag: *tg, body }.pod_tail::<StreamBody>().unwrap())
+            .filter(|(b, _)| b.stream == stream)
+            .map(|(_, tail)| tail.len())
+            .sum();
+        assert_eq!(got, whole.len(), "stream {stream}");
+        assert_eq!(
+            count_of(&wire.core, tag::STREAM_END, stream),
+            1,
+            "stream {stream}"
+        );
+    }
+}
+
+#[test]
 fn peer_reset_on_open_accepted_request_emits_wire_end_failed_and_empties_output() {
     let mut wire = ServerWire::new(posture());
     let call = wire.peer.call("POST", "/svc.Echo/Call", GRPC);

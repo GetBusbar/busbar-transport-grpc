@@ -562,6 +562,44 @@ mod tests {
     }
 
     #[test]
+    fn a_body_dropped_early_sets_the_writable_hint_of_an_announced_stream() {
+        let chan = Chan::default();
+        let hint = Arc::new(AtomicBool::new(false));
+        chan.push(Frame::data(Bytes::from(vec![0_u8; STREAM_HIGH_WATER])));
+        assert!(chan.announce_full(&hint));
+        drop(chan.body());
+        assert!(chan.gone());
+        assert!(chan.writable_ready());
+        assert!(
+            hint.load(Ordering::Acquire),
+            "the drain must set the shared hint"
+        );
+    }
+
+    #[test]
+    fn an_ended_body_dropped_with_its_last_frame_in_hand_sets_the_writable_hint() {
+        let chan = Chan::default();
+        let hint = Arc::new(AtomicBool::new(false));
+        chan.push(Frame::data(Bytes::from(vec![0_u8; STREAM_HIGH_WATER])));
+        chan.end();
+        assert!(chan.announce_full(&hint));
+        let mut body = chan.body();
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut body).poll_frame(&mut cx),
+            Poll::Ready(Some(Ok(_)))
+        ));
+        assert!(!chan.writable_ready(), "the frame in hand still counts");
+        drop(body);
+        assert!(!chan.gone(), "the body was taken whole");
+        assert!(chan.writable_ready());
+        assert!(
+            hint.load(Ordering::Acquire),
+            "the drain must set the shared hint"
+        );
+    }
+
+    #[test]
     fn reset_before_poll_cancels_a_staged_head_and_discards_late_data() {
         use std::future::Future as _;
 
