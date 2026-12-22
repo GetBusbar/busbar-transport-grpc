@@ -10,11 +10,27 @@ fn git_urls(text: &str) -> Vec<String> {
     let mut urls = Vec::new();
     for line in text.lines() {
         let mut rest = line;
-        while let Some(at) = rest.find("git = \"") {
-            let after = &rest[at + "git = \"".len()..];
-            let Some(end) = after.find('"') else { break };
-            urls.push(after[..end].to_owned());
-            rest = &after[end..];
+        while let Some(at) = rest.find("git") {
+            let starts_key = !rest[..at]
+                .ends_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+            rest = &rest[at + "git".len()..];
+            if !starts_key {
+                continue;
+            }
+            // A quoted key closes its quote before the `=`.
+            let key_end = rest.strip_prefix(['"', '\'']).unwrap_or(rest);
+            let Some(value) = key_end.trim_start().strip_prefix('=') else {
+                continue;
+            };
+            let value = value.trim_start();
+            let Some(quote) = value.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+                continue;
+            };
+            let Some((url, after)) = value[1..].split_once(quote) else {
+                break;
+            };
+            urls.push(url.to_owned());
+            rest = after;
         }
     }
     urls
@@ -54,6 +70,20 @@ fn no_manifest_depends_on_another_plugin_repository() {
         "a manifest depends on another plugin's repository (the SDK is core's `busbar.git`):\n{}",
         offending.join("\n")
     );
+}
+
+#[test]
+fn every_toml_spelling_of_a_git_dependency_is_read() {
+    let url = "https://github.com/GetBusbar/busbar-transport-http.git";
+    for line in [
+        format!("x = {{ git=\"{url}\" }}"),
+        format!("x = {{ git  =  \"{url}\" }}"),
+        format!("x = {{ git = '{url}' }}"),
+        format!("x = {{ \"git\" = \"{url}\" }}"),
+        format!("git = \"{url}\""),
+    ] {
+        assert_eq!(git_urls(&line), [url], "{line}");
+    }
 }
 
 #[test]
