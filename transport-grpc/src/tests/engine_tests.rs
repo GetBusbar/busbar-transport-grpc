@@ -3461,3 +3461,399 @@ fn a_dialled_session_sends_keep_alive_ping_at_300s_and_fails_unavailable_past_31
     }
     assert_eq!(status_told(&wire.core, stream).as_deref(), Some("14"));
 }
+
+/// Feeds raw far-end bytes in one `ingest`; the stream ends told, with the bytes written back.
+fn ingest_raw(
+    session: &mut Session,
+    peer: &mut MemIo,
+    core: &mut Vec<Raw>,
+    now: u64,
+    bytes: &[u8],
+) -> (Vec<u8>, Vec<(u64, u32)>) {
+    let mut out = Reply::new();
+    session.ingest(bytes, now, &mut out).expect("ingest");
+    let mut ends = Vec::new();
+    let (written, _) = collect_reply(&out, peer, core, &mut ends);
+    (written, ends)
+}
+
+/// One piece from core; the stream ends told, with the bytes written.
+fn emit_raw(
+    session: &mut Session,
+    peer: &mut MemIo,
+    core: &mut Vec<Raw>,
+    now: u64,
+    (stream, pieces, arg): (u64, u32, u32),
+    parts: &[&[u8]],
+) -> (Vec<u8>, Vec<(u64, u32)>) {
+    let mut out = Reply::new();
+    session
+        .emit(stream, pieces, arg, parts, now, &mut out)
+        .expect("emit");
+    let mut ends = Vec::new();
+    let (written, _) = collect_reply(&out, peer, core, &mut ends);
+    (written, ends)
+}
+
+/// Answers `stream` whole with a message five bytes past the peer's 1 MiB window: `hyper` takes all of it and
+/// finishes, and the message's last bytes and the trailers wait inside `h2`.
+fn reply_past_the_window(wire: &mut ServerWire, stream: u64) {
+    let head = status_head(200, &[]);
+    let message = frame(&vec![0xAB; 1 << 20]);
+    let trailers = trailers_bytes(&[("grpc-status", "0")]);
+    let (_, ends) = emit_raw(
+        &mut wire.session,
+        &mut wire.peer.io,
+        &mut wire.core,
+        wire.now,
+        (stream, E_HEAD | E_BODY | E_TRAILERS | E_END, 0),
+        &[&head, &message, &trailers, b""],
+    );
+    assert!(ends.is_empty(), "the reply's tail is still owed: {ends:?}");
+    wire.settle();
+    assert_eq!(wire.session.open_output_streams(), 1);
+    assert_eq!(wire.session.wire_servers_len(), 1);
+}
+
+/// Emits messages on an accepted call whose far end reads nothing, until core is told `STREAM_FULL`.
+fn stall_reply(wire: &mut ServerWire, stream: u64) {
+    wire.emit(stream, E_HEAD, 0, &status_head(200, &[]))
+        .unwrap();
+    let piece = frame(&vec![0xAB; 64 * 1024]);
+    for _ in 0..64 {
+        let answer = wire.emit(stream, E_BODY, 0, &piece).unwrap();
+        wire.settle();
+        if answer.iter().any(|(tg, _)| *tg == tag::STREAM_FULL) {
+            return;
+        }
+    }
+    panic!("the stream was never full");
+}
+
+#[test]
+fn a_cancel_after_the_replys_tail_left_the_queue_ends_the_call() {
+    let mut wire = ServerWire::new(posture());
+    let call = wire.peer.call("POST", "/svc.Echo/Call", GRPC);
+    call.request.end();
+    let stream = wire.stream();
+    reply_past_the_window(&mut wire, stream);
+
+    let rst = h2_frame(0x3, 0, 1, &8_u32.to_be_bytes());
+    let mut ends = Vec::new();
+    for (part, open) in [(&rst[..10], 1), (&rst[10..], 0)] {
+        let (_, told) = ingest_raw(
+            &mut wire.session,
+            &mut wire.peer.io,
+            &mut wire.core,
+            wire.now,
+            part,
+        );
+        ends.extend(told);
+        assert_eq!(wire.session.open_output_streams(), open);
+        assert_eq!(wire.session.wire_servers_len(), open);
+    }
+    assert_eq!(ends, [(stream, 3)], "one WIRE_END failed");
+    drop(call);
+}
+
+#[test]
+fn a_cancel_and_the_deadline_in_one_pump_end_the_call() {
+    let mut wire = ServerWire::new(posture());
+    let mut headers = GRPC.to_vec();
+    headers.push(("grpc-timeout", "50m"));
+    let call = wire.peer.call("POST", "/svc.Echo/Call", &headers);
+    call.request.end();
+    let stream = wire.stream();
+    wire.take();
+    wire.advance(100_000_000);
+
+    let (_, ends) = ingest_raw(
+        &mut wire.session,
+        &mut wire.peer.io,
+        &mut wire.core,
+        wire.now,
+        &h2_frame(0x3, 0, 1, &8_u32.to_be_bytes()),
+    );
+    assert_eq!(ends, [(stream, 3)], "one WIRE_END failed");
+    assert_eq!(count_of(&wire.core, tag::STREAM_RESET, stream), 1);
+    assert_eq!(wire.session.open_output_streams(), 0);
+    assert_eq!(wire.session.wire_servers_len(), 0);
+    assert_eq!(wire.session.failed_len(), 0);
+    drop(call);
+}
+
+#[test]
+fn core_resetting_a_stalled_reply_resets_it_on_the_wire_and_spares_its_sibling() {
+    let mut wire = ServerWire::new(posture());
+    let call = wire.peer.call("POST", "/svc.Echo/Call", GRPC);
+    call.request.end();
+    let stream = wire.stream();
+    wire.take();
+    let sibling = wire.peer.call("POST", "/svc.Echo/Other", GRPC);
+    sibling.request.end();
+    let other = wire.stream();
+    stall_reply(&mut wire, stream);
+
+    let (written, ends) = emit_raw(
+        &mut wire.session,
+        &mut wire.peer.io,
+        &mut wire.core,
+        wire.now,
+        (stream, E_RESET, RESET_STALLED),
+        &[b""],
+    );
+    assert!(
+        frame_types(&written).contains(&0x3),
+        "expected RST_STREAM: {:?}",
+        frame_types(&written)
+    );
+    assert_eq!(ends, [(stream, 3)], "one WIRE_END failed");
+
+    wire.emit(other, E_HEAD, 0, &status_head(200, &[])).unwrap();
+    wire.emit(other, E_BODY, 0, &frame(b"sibling")).unwrap();
+    wire.emit(
+        other,
+        E_TRAILERS,
+        0,
+        &trailers_bytes(&[("grpc-status", "0")]),
+    )
+    .unwrap();
+    wire.peer.read(&sibling);
+    wire.settle();
+    assert_eq!(sibling.data(), frame(b"sibling"));
+    assert_eq!(sibling.trailer("grpc-status").as_deref(), Some("0"));
+    assert_eq!(wire.session.open_output_streams(), 0);
+    assert_eq!(wire.session.wire_servers_len(), 0);
+}
+
+#[test]
+fn a_deadline_on_a_stalled_reply_resets_it_on_the_wire() {
+    let mut wire = ServerWire::new(posture());
+    let mut headers = GRPC.to_vec();
+    headers.push(("grpc-timeout", "50m"));
+    let call = wire.peer.call("POST", "/svc.Echo/Call", &headers);
+    call.request.end();
+    let stream = wire.stream();
+    stall_reply(&mut wire, stream);
+    wire.take();
+    wire.advance(100_000_000);
+
+    let mut out = Reply::new();
+    wire.session.timer(wire.now, &mut out).expect("timer");
+    let mut ends = Vec::new();
+    let (written, _) = collect_reply(&out, &mut wire.peer.io, &mut wire.core, &mut ends);
+    assert!(
+        frame_types(&written).contains(&0x3),
+        "expected RST_STREAM: {:?}",
+        frame_types(&written)
+    );
+    assert_eq!(ends, [(stream, 3)], "one WIRE_END failed");
+    assert_eq!(count_of(&wire.core, tag::STREAM_RESET, stream), 1);
+    assert_eq!(wire.session.open_output_streams(), 0);
+    assert_eq!(wire.session.failed_len(), 0);
+    drop(call);
+}
+
+#[test]
+fn core_resetting_a_reply_whose_tail_waits_in_h2_is_told_its_end_at_once() {
+    let mut wire = ServerWire::new(posture());
+    let call = wire.peer.call("POST", "/svc.Echo/Call", GRPC);
+    call.request.end();
+    let stream = wire.stream();
+    reply_past_the_window(&mut wire, stream);
+
+    let (_, ends) = emit_raw(
+        &mut wire.session,
+        &mut wire.peer.io,
+        &mut wire.core,
+        wire.now,
+        (stream, E_RESET, 0),
+        &[b""],
+    );
+    assert_eq!(ends, [(stream, 3)], "one WIRE_END failed");
+    assert_eq!(wire.session.open_output_streams(), 0);
+    assert_eq!(wire.session.wire_servers_len(), 0);
+    drop(call);
+}
+
+#[test]
+fn core_resetting_a_stalled_dialled_request_resets_it_on_the_wire() {
+    let held: Shared<Vec<Chan>> = Arc::default();
+    let mut wire = ClientWire::with(posture(), Answer::Held(held.clone()));
+    let stream = wire.open(&dial_head(None));
+    wire.settle();
+    assert_eq!(count_of(&wire.core, tag::STREAM_HEAD, stream), 1);
+    let piece = frame(&vec![0xAB; 64 * 1024]);
+    let full = (0..64).any(|_| {
+        let mut told = Vec::new();
+        emit_raw(
+            &mut wire.session,
+            &mut wire.peer.io,
+            &mut told,
+            wire.now,
+            (stream, E_BODY, 0),
+            &[&piece],
+        );
+        wire.settle();
+        told.iter().any(|(tg, _)| *tg == tag::STREAM_FULL)
+    });
+    assert!(full, "the request was never full");
+
+    let (written, ends) = emit_raw(
+        &mut wire.session,
+        &mut wire.peer.io,
+        &mut wire.core,
+        wire.now,
+        (stream, E_RESET, RESET_STALLED),
+        &[b""],
+    );
+    assert!(
+        frame_types(&written).contains(&0x3),
+        "expected RST_STREAM: {:?}",
+        frame_types(&written)
+    );
+    assert_eq!(ends, [(stream, 3)], "one WIRE_END failed");
+    assert_eq!(wire.session.open_output_streams(), 0);
+}
+
+#[test]
+fn a_dialled_call_the_far_end_resets_before_its_request_ended_ends_its_output() {
+    let mut wire = ClientWire::new(false);
+    let stream = wire.open(&dial_head(None));
+    wire.settle();
+    assert_eq!(wire.session.open_output_streams(), 1);
+
+    let (_, ends) = ingest_raw(
+        &mut wire.session,
+        &mut wire.peer.io,
+        &mut wire.core,
+        wire.now,
+        &h2_frame(0x3, 0, 1, &0_u32.to_be_bytes()),
+    );
+    assert_eq!(ends, [(stream, 3)], "one WIRE_END failed");
+    assert_eq!(wire.session.open_output_streams(), 0);
+}
+
+#[test]
+fn an_early_answer_then_a_reset_ends_the_output_of_a_request_still_in_h2() {
+    let mut wire = ClientWire::new(true);
+    let stream = wire.open(&dial_head(None));
+    // Past the 65,535-byte window that stands until the far end's SETTINGS arrive.
+    let (_, ends) = emit_raw(
+        &mut wire.session,
+        &mut wire.peer.io,
+        &mut wire.core,
+        wire.now,
+        (stream, E_BODY | E_END, 0),
+        &[&frame(&vec![0xAB; 100 * 1024]), b""],
+    );
+    assert!(ends.is_empty(), "the request's tail is still owed");
+    let mut far = peer_bytes(&mut wire.peer.io, wire.now);
+    far.extend(h2_frame(0x3, 0, 1, &0_u32.to_be_bytes()));
+
+    let (_, ends) = ingest_raw(
+        &mut wire.session,
+        &mut wire.peer.io,
+        &mut wire.core,
+        wire.now,
+        &far,
+    );
+    assert_eq!(status_told(&wire.core, stream).as_deref(), Some("0"));
+    assert_eq!(ends, [(stream, 3)], "one WIRE_END failed");
+    assert_eq!(wire.session.open_output_streams(), 0);
+}
+
+#[test]
+fn a_call_h2_itself_resets_is_told_to_core_and_retired() {
+    let mut wire = ServerWire::new(posture());
+    let call = wire.peer.call("POST", "/svc.Echo/Call", GRPC);
+    call.request.end();
+    let stream = wire.stream();
+    wire.take();
+
+    // Overflows the stream's send window: h2 answers RST_STREAM(FLOW_CONTROL_ERROR).
+    let (_, ends) = ingest_raw(
+        &mut wire.session,
+        &mut wire.peer.io,
+        &mut wire.core,
+        wire.now,
+        &h2_frame(0x8, 0, 1, &0x7FFF_FFFF_u32.to_be_bytes()),
+    );
+    assert_eq!(ends, [(stream, 3)], "one WIRE_END failed");
+    let codes: Vec<(u64, u32)> = wire
+        .core
+        .iter()
+        .filter(|(tg, _)| *tg == tag::STREAM_RESET)
+        .map(|(tg, body)| Rec { tag: *tg, body }.pod::<StreamReset>().unwrap())
+        .map(|reset| (reset.stream, reset.code))
+        .collect();
+    assert_eq!(codes, [(stream, 3)], "one STREAM_RESET");
+    assert_eq!(wire.session.wire_servers_len(), 0);
+    assert_eq!(wire.session.open_output_streams(), 0);
+    drop(call);
+}
+
+#[test]
+fn a_trailers_only_reply_takes_its_whole_status_from_the_trailers() {
+    let mut wire = ServerWire::new(posture());
+    let call = wire.peer.call("POST", "/svc.Echo/Call", GRPC);
+    call.request.end();
+    let stream = wire.stream();
+    let head = status_head(
+        200,
+        &[
+            ("grpc-status", "3"),
+            ("grpc-message", "bad"),
+            ("grpc-status-details-bin", "AAAA"),
+            ("x-served", "1"),
+        ],
+    );
+    wire.emit(stream, E_HEAD, 0, &head).unwrap();
+    wire.emit(
+        stream,
+        E_TRAILERS,
+        0,
+        &trailers_bytes(&[("grpc-status", "0")]),
+    )
+    .unwrap();
+    wire.peer.read(&call);
+    wire.settle();
+    assert_eq!(call.header("grpc-status").as_deref(), Some("0"));
+    assert_eq!(call.header("grpc-message"), None);
+    assert_eq!(call.header("grpc-status-details-bin"), None);
+    assert_eq!(call.header("x-served").as_deref(), Some("1"));
+}
+
+#[test]
+fn every_grpc_encoding_an_accepted_call_states_is_checked() {
+    let mut wire = ServerWire::new(posture());
+    let mut headers = GRPC.to_vec();
+    headers.extend([("grpc-encoding", "identity"), ("grpc-encoding", "gzip")]);
+    let call = wire.peer.call("POST", "/svc.Echo/Call", &headers);
+    call.request.end();
+    wire.settle();
+    assert_eq!(call.header("grpc-status").as_deref(), Some("12"));
+    assert_eq!(
+        call.header("grpc-accept-encoding").as_deref(),
+        Some("identity")
+    );
+    assert!(wire.take().iter().all(|(tg, _)| *tg != tag::STREAM_HEAD));
+}
+
+#[test]
+fn a_call_stating_more_than_one_grpc_timeout_is_answered_invalid_argument() {
+    for second in ["1S", "soon"] {
+        let mut wire = ServerWire::new(posture());
+        let mut headers = GRPC.to_vec();
+        headers.extend([("grpc-timeout", "60S"), ("grpc-timeout", second)]);
+        let call = wire.peer.call("POST", "/svc.Echo/Call", &headers);
+        call.request.end();
+        wire.settle();
+        assert_eq!(
+            call.header("grpc-status").as_deref(),
+            Some("3"),
+            "second grpc-timeout: {second}"
+        );
+        assert!(wire.take().iter().all(|(tg, _)| *tg != tag::STREAM_HEAD));
+    }
+}

@@ -540,6 +540,27 @@ mod tests {
     }
 
     #[test]
+    fn a_full_pool_trades_its_smallest_buffer_for_a_larger_one() {
+        std::thread::spawn(|| {
+            let small: Vec<Bytes> = (0..RECYCLE_MAX_SLOTS)
+                .map(|_| secure_bytes(&[0x41; 16]))
+                .collect();
+            drop(small);
+            drop(secure_bytes(&vec![0x42; 16 * 1024]));
+            OUTBOUND_POOL.with(|pool| {
+                let pool = pool.borrow();
+                assert_eq!(pool.len(), RECYCLE_MAX_SLOTS);
+                assert!(
+                    pool.iter().any(|buf| buf.capacity() >= 16 * 1024),
+                    "the larger buffer was dropped"
+                );
+            });
+        })
+        .join()
+        .expect("pool thread");
+    }
+
+    #[test]
     fn small_frames_charge_per_frame_cost_toward_high_water() {
         let chan = Chan::default();
         let hint = Arc::new(AtomicBool::new(false));

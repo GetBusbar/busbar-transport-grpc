@@ -2726,6 +2726,22 @@ mod writable_tests {
     }
 
     #[test]
+    fn a_check_with_no_drain_hinted_visits_no_announced_stream() {
+        let session = session();
+        let chan = drained_after_full(&session, 1);
+        session
+            .shared
+            .lock()
+            .writable_hint
+            .store(false, Ordering::Release);
+
+        let mut room = Backlog::new();
+        assert!(!session.writable(&mut room));
+        assert!(room.is_empty(), "an unhinted check scanned the streams");
+        assert!(chan.writable_ready(), "the announcement still stands");
+    }
+
+    #[test]
     fn a_retired_call_takes_its_announcement_with_it() {
         let session = session();
         let _chan = drained_after_full(&session, 1);
