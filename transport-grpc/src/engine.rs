@@ -212,6 +212,12 @@ impl Srv {
         } else {
             let staged = self.staged.take().filter(|_| keep_head);
             let (status, mut fields) = staged.unwrap_or_else(|| (StatusCode::OK, HeaderMap::new()));
+            if trailers.contains_key(msg::GRPC_STATUS) {
+                // The trailers' status replaces the head's whole: its text and details describe another code.
+                for name in STATUS_FIELDS {
+                    fields.remove(name);
+                }
+            }
             fields.extend(trailers);
             fields.insert(http::header::CONTENT_TYPE, self.content_type.clone());
             self.chan.head(status, fields);
@@ -257,6 +263,12 @@ struct Inner {
     out: Output,
     /// Wire streams ended by the framer itself; reported as `Ended::Failed` when `hyper` finishes them.
     failed: foldhash::HashSet<u64>,
+    /// Calls whose output the framer reset. One `hyper` states no end for is ended by [`Inner::end_cut`].
+    cut: Vec<u64>,
+    /// Dialled calls handed to `hyper`, oldest first, until it assigns each a wire stream.
+    submitted: VecDeque<u64>,
+    /// Dialled calls by wire stream, until their output ends.
+    wire_clients: foldhash::HashMap<u32, u64>,
     /// O(1) hint set when any stream in `announced` drains to `STREAM_LOW_WATER`.
     writable_hint: Arc<AtomicBool>,
     /// Reusable scratch for retiring/draining call id sets without per-call allocations.
@@ -356,7 +368,9 @@ impl Inner {
             return;
         };
         let was_open = !(call.over && call.req_done);
-        if !call.over {
+        // Trailers cannot pass a message parked on the peer's window: past the deadline only a reset reaches it.
+        let parked = code == msg::DEADLINE_EXCEEDED && call.committed && call.chan.parked();
+        if !call.over && !parked {
             call.chan.drop_queued();
             call.close(status_trailers(code, why), false);
             if let Some(wire) = call.wire {
@@ -364,6 +378,8 @@ impl Inner {
             }
         } else if !call.reply_done {
             call.chan.reset();
+            call.over = true;
+            self.cut.push(id);
         }
         call.req_done = true;
         let done = call.reply_done || call.wire.is_none();
@@ -403,13 +419,35 @@ impl Inner {
         self.retire(id);
     }
 
+    /// Ends the output of every reset stream `h2` stated no end for: one the far end reset (`resets`), or one whose
+    /// tail `h2` still holds after `hyper` finished with it. Call once the tasks are idle, so a stated end is seen.
+    fn end_cut(&mut self, resets: &mut Vec<u32>, labels: &MemLabels) {
+        let mut cut = std::mem::take(&mut self.cut);
+        cut.extend(resets.drain(..).filter_map(|wire| {
+            let id = self.wire_servers.get(&wire);
+            id.or_else(|| self.wire_clients.get(&wire)).copied()
+        }));
+        for id in cut.drain(..) {
+            if self.servers.contains_key(&id) {
+                self.lose_call(id, H2_CANCEL, labels);
+            } else if let Some(label) = self.out.dropped(id) {
+                if let Ok(wire) = u32::try_from(label) {
+                    self.wire_clients.remove(&wire);
+                }
+                labels.end(label, Ended::Failed(0));
+            }
+        }
+        self.cut = cut;
+    }
+
     fn fail_dialled(&mut self, id: u64, head_sent: bool, code: u16, why: &str) {
-        // Clears unsent stream tracking; sent streams finish via RST_STREAM or session end.
+        // Clears unsent stream tracking; sent streams finish via RST_STREAM, `end_cut` or session end.
         self.out.unsent(id);
         let Some(call) = self.retire_dialled(id) else {
             return;
         };
         call.chan.reset();
+        self.cut.push(id);
         if !(head_sent || call.answered) {
             if let Ok(tail) = status_head(StatusCode::OK, None) {
                 self.queue(Ev::Head { stream: id, tail });
@@ -437,6 +475,8 @@ pub(crate) struct Shared {
     inner: Mutex<Inner>,
     dropped_reply: AtomicBool,
     labels: MemLabels,
+    /// The stream whose task `hyper` spawns next (see [`StreamExec`]).
+    spawning: Mutex<Option<Chan>>,
 }
 
 impl Shared {
@@ -445,10 +485,21 @@ impl Shared {
         self.dropped_reply.store(true, Ordering::Release);
     }
 
+    /// `hyper` is about to spawn the task sending `chan`'s stream. Takes no other lock.
+    pub(crate) fn spawns(&self, chan: Chan) {
+        *self.spawning.lock().unwrap_or_else(PoisonError::into_inner) = Some(chan);
+    }
+
+    fn spawned(&self) -> Option<Chan> {
+        let mut spawning = self.spawning.lock().unwrap_or_else(PoisonError::into_inner);
+        spawning.take()
+    }
+
     fn new(labels: MemLabels) -> Self {
         Self {
             dropped_reply: AtomicBool::new(false),
             labels,
+            spawning: Mutex::new(None),
             inner: Mutex::new(Inner {
                 out: Output::translating(),
                 ..Inner::default()
@@ -563,8 +614,95 @@ impl Shared {
     fn dialled_done(&self, id: u64) {
         // Reset unfinished request body so hyper does not hang waiting for frames.
         let call = self.lock().retire_dialled(id);
-        if let Some(call) = call {
-            call.chan.cancel_if_open();
+        if call.is_some_and(|call| call.chan.cancel_if_open()) {
+            self.lock().cut.push(id);
+        }
+    }
+}
+
+/// Spawns `hyper`'s stream tasks so that resetting a stream's [`Chan`] ends its task. `hyper` polls no body while it
+/// waits on the far end's window, so a reset the body reports would wait for a far end that is not reading. Dropping
+/// the task instead has `h2` send RST_STREAM.
+#[derive(Clone)]
+struct StreamExec {
+    exec: MemExec,
+    shared: Arc<Shared>,
+}
+
+impl<F> Executor<F> for StreamExec
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    fn execute(&self, fut: F) {
+        let Some(chan) = self.shared.spawned() else {
+            self.exec.execute(fut);
+            return;
+        };
+        self.exec.execute(async move {
+            let mut fut = std::pin::pin!(fut);
+            poll_fn(|cx| {
+                if fut.as_mut().poll(cx).is_ready() || chan.stopped(cx.waker()) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+        });
+    }
+}
+
+/// Follows inbound HTTP/2 frame boundaries to see each RST_STREAM. `hyper` reports a peer's reset only to a stream
+/// task still running, and `h2` states no end for what it then drops.
+struct ResetScan {
+    /// Bytes left of the connection preface or of a frame's payload.
+    skip: usize,
+    head: [u8; 9],
+    have: usize,
+    /// The stream of the RST_STREAM frame being read.
+    reset: Option<u32>,
+    /// Streams reset since the last [`Inner::end_cut`].
+    seen: Vec<u32>,
+}
+
+impl ResetScan {
+    const PREFACE: usize = 24;
+    const RST_STREAM: u8 = 0x3;
+
+    fn new(skip: usize) -> Self {
+        Self {
+            skip,
+            head: [0; 9],
+            have: 0,
+            reset: None,
+            seen: Vec::new(),
+        }
+    }
+
+    fn feed(&mut self, mut bytes: &[u8]) {
+        loop {
+            let skipped = self.skip.min(bytes.len());
+            self.skip -= skipped;
+            bytes = &bytes[skipped..];
+            if self.skip == 0 {
+                self.seen.extend(self.reset.take());
+            }
+            if bytes.is_empty() {
+                return;
+            }
+            let taken = (self.head.len() - self.have).min(bytes.len());
+            self.head[self.have..self.have + taken].copy_from_slice(&bytes[..taken]);
+            self.have += taken;
+            bytes = &bytes[taken..];
+            if self.have < self.head.len() {
+                return;
+            }
+            self.have = 0;
+            let [a, b, c, kind, _, stream @ ..] = self.head;
+            self.skip = u32::from_be_bytes([0, a, b, c]) as usize;
+            if kind == Self::RST_STREAM {
+                self.reset = Some(u32::from_be_bytes(stream) & 0x7FFF_FFFF);
+            }
         }
     }
 }
@@ -646,7 +784,12 @@ impl hyper::serialization::Labels for Sink {
     }
 
     fn request(&self, wire: Option<u32>) {
-        self.shared.lock().out.assigned(wire);
+        let mut g = self.shared.lock();
+        g.out.assigned(wire);
+        let id = g.submitted.pop_front();
+        if let (Some(wire), Some(id)) = (wire, id) {
+            g.wire_clients.insert(wire, id);
+        }
     }
 
     fn span(&self, stream: u64, payload: bool, len: usize) {
@@ -672,14 +815,25 @@ impl hyper::serialization::Labels for Sink {
             } else {
                 how
             };
-            if let Some(id) = u32::try_from(stream)
-                .ok()
-                .and_then(|wire| g.wire_servers.remove(&wire))
-            {
+            let wire = u32::try_from(stream).ok();
+            if let Some(wire) = wire {
+                g.wire_clients.remove(&wire);
+            }
+            if let Some(id) = wire.and_then(|wire| g.wire_servers.remove(&wire)) {
+                let mut reset = None;
                 if let Some(call) = g.servers.get_mut(&id) {
                     call.reply_done = true;
+                    if let Ended::Failed(code) = how {
+                        reset = (!call.over).then_some(code);
+                    }
                 }
-                g.reap(id);
+                if let Some(code) = reset {
+                    // `h2` reset a call neither side had ended; nothing later would tell core.
+                    g.queue(Ev::Reset { stream: id, code });
+                    g.retire(id);
+                } else {
+                    g.reap(id);
+                }
             }
             how
         };
@@ -782,6 +936,7 @@ pub struct Session {
     exec: MemExec,
     timer: MemTimer,
     labels: MemLabels,
+    resets: ResetScan,
     closed: bool,
 }
 
@@ -804,7 +959,10 @@ impl Session {
             max: posture.max_message_bytes,
         };
         let svc = hyper::service::service_fn(move |req: Request<Incoming>| ctx.accept_call(req));
-        let mut b = server::Builder::new(exec.clone());
+        let mut b = server::Builder::new(StreamExec {
+            exec: exec.clone(),
+            shared: shared.clone(),
+        });
         b.labels(Arc::new(Sink {
             shared: shared.clone(),
             labels: labels.clone(),
@@ -831,6 +989,7 @@ impl Session {
             exec,
             timer,
             labels,
+            resets: ResetScan::new(ResetScan::PREFACE),
             closed: false,
         }
     }
@@ -842,7 +1001,10 @@ impl Session {
         let labels = io.labels();
         let shared = Arc::new(Shared::new(labels.clone()));
         let (exec, timer) = (io.executor(), io.timer());
-        let mut b = client::Builder::new(exec.clone());
+        let mut b = client::Builder::new(StreamExec {
+            exec: exec.clone(),
+            shared: shared.clone(),
+        });
         b.labels(Arc::new(Sink {
             shared: shared.clone(),
             labels: labels.clone(),
@@ -888,6 +1050,7 @@ impl Session {
             exec,
             timer,
             labels,
+            resets: ResetScan::new(0),
             closed: false,
         }
     }
@@ -901,6 +1064,7 @@ impl Session {
         // No S_MULTIPLEX: backpressure relies on socket pause and hyper flow windows.
         out.session(false, 0, 0)?;
         if !bytes.is_empty() {
+            self.resets.feed(bytes);
             self.io.feed(bytes);
         }
         self.pump(now, out, Flow::Events)
@@ -912,6 +1076,7 @@ impl Session {
     ///
     /// Returns `F_LIMIT` if the output buffer overflows.
     pub fn ingest<W: Answer>(&mut self, bytes: &[u8], now: u64, out: &mut W) -> Result<(), Fail> {
+        self.resets.feed(bytes);
         self.io.feed(bytes);
         self.pump(now, out, Flow::Events)
     }
@@ -1037,6 +1202,7 @@ impl Session {
         match piece {
             E_RESET => {
                 let mut fail_wire = None;
+                let mut cut = false;
                 if arg == RESET_STALLED && !call.committed {
                     call.chan.drop_queued();
                     call.close(status_trailers(msg::RESOURCE_EXHAUSTED, STALLED), false);
@@ -1044,12 +1210,16 @@ impl Session {
                 } else {
                     call.chan.reset();
                     call.over = true;
+                    cut = true;
                 }
                 call.req_done = true;
                 let done = call.reply_done || call.wire.is_none();
                 let reader = if done { None } else { call.reader.take() };
                 if let Some(wire) = fail_wire {
                     g.failed.insert(u64::from(wire));
+                }
+                if cut {
+                    g.cut.push(stream);
                 }
                 if done {
                     g.retire(stream);
@@ -1214,7 +1384,7 @@ impl Session {
     }
 
     fn open_call<W: Answer>(&self, head: &Head<'_>, out: &mut W) -> Result<u64, Fail> {
-        let chan = Chan::default();
+        let chan = Chan::dialled(&self.shared);
         let id = {
             let mut g = self.shared.lock();
             // Emit OPENED before allocating stream state so output overflow leaves no orphan call.
@@ -1283,6 +1453,7 @@ impl Session {
                 g.out.engine_reset(stream);
                 if let Some(call) = g.retire_dialled(stream) {
                     call.chan.reset();
+                    g.cut.push(stream);
                 }
                 return Ok(stream);
             }
@@ -1471,7 +1642,7 @@ impl Session {
             gone.extend(
                 g.servers
                     .iter()
-                    .filter(|(_, call)| !call.reply_done && call.chan.gone())
+                    .filter(|(_, call)| call.chan.gone())
                     .map(|(&id, _)| id),
             );
             for &id in &gone {
@@ -1481,7 +1652,11 @@ impl Session {
             gone.clear();
             g.scratch_ids = gone;
         }
-        if g.finished.is_none() || ran == Ran::BudgetLeft {
+        if ran == Ran::BudgetLeft {
+            return;
+        }
+        if g.finished.is_none() {
+            g.end_cut(&mut self.resets.seen, &self.labels);
             return;
         }
         let mut open = std::mem::take(&mut g.scratch_ids);
@@ -1574,7 +1749,9 @@ impl Session {
             writable_hint.store(false, Ordering::Release);
             return false;
         }
-        writable_hint.store(false, Ordering::Release);
+        if !writable_hint.swap(false, Ordering::AcqRel) {
+            return false;
+        }
         scratch_ids.clear();
         let mut left = false;
         for &id in announced.iter() {
@@ -1611,6 +1788,7 @@ struct Ctx {
 impl Ctx {
     fn accept_call(&self, req: Request<Incoming>) -> ReplyFut {
         let chan = Chan::accepted(&self.shared);
+        self.shared.spawns(chan.clone());
         let answer = ReplyFut {
             chan: chan.clone(),
             answered: false,
@@ -1636,8 +1814,9 @@ impl Ctx {
         };
         if let Some(bad) = req
             .headers()
-            .get(msg::GRPC_ENCODING)
-            .and_then(|v| msg::unsupported_encoding(v.as_bytes()))
+            .get_all(msg::GRPC_ENCODING)
+            .iter()
+            .find_map(|v| msg::unsupported_encoding(v.as_bytes()))
         {
             let mut fields = status_trailers(bad.status(), &msg::words(format_args!("{bad}")));
             fields.insert(
@@ -1651,15 +1830,23 @@ impl Ctx {
             refuse_with(StatusCode::OK, fields);
             return answer;
         }
-        let timeout = match req.headers().get(msg::GRPC_TIMEOUT) {
-            Some(value) => match msg::timeout_ns(value.as_bytes()) {
+        let mut timeouts = req.headers().get_all(msg::GRPC_TIMEOUT).iter();
+        let timeout = match (timeouts.next(), timeouts.next()) {
+            (Some(_), Some(_)) => {
+                refuse_with(
+                    StatusCode::OK,
+                    closed_fields(msg::INVALID_ARGUMENT, REPEATED_TIMEOUT),
+                );
+                return answer;
+            }
+            (Some(value), None) => match msg::timeout_ns(value.as_bytes()) {
                 Ok(ns) => Some(ns),
                 Err(why) => {
                     refuse_with(StatusCode::OK, closed_fields(msg::INVALID_ARGUMENT, why));
                     return answer;
                 }
             },
-            None => None,
+            (None, _) => None,
         };
         // Shed new calls when inbound queue is saturated so peers cannot grow memory unboundedly.
         if self.shared.lock().held >= INBOUND_HIGH_WATER {
@@ -1736,7 +1923,7 @@ fn closed_fields(code: u16, why: &str) -> HeaderMap {
 
 fn status_fields(fields: &HeaderMap) -> HeaderMap {
     let mut status = HeaderMap::new();
-    for name in [msg::GRPC_STATUS, msg::GRPC_MESSAGE, GRPC_STATUS_DETAILS] {
+    for name in STATUS_FIELDS {
         for value in fields.get_all(name) {
             status.append(HeaderName::from_static(name), value.clone());
         }
@@ -1756,6 +1943,9 @@ fn status_trailers(code: u16, why: &str) -> HeaderMap {
 }
 
 const GRPC_STATUS_DETAILS: &str = "grpc-status-details-bin";
+
+/// The fields that together state a call's status.
+const STATUS_FIELDS: [&str; 3] = [msg::GRPC_STATUS, msg::GRPC_MESSAGE, GRPC_STATUS_DETAILS];
 
 /// Strips upstream `grpc-message` and `grpc-status-details-bin`, replacing status text with fixed local strings.
 fn fixed_status(fields: &mut HeaderMap) {
@@ -1780,6 +1970,7 @@ const REVOKED: &str = "the connection's credential was revoked";
 const STALLED: &str = "the stream stalled: the far end is not reading";
 const BACKLOGGED: &str = "the server is not keeping up with the calls on this connection";
 const REPLY_TRUNCATED: &str = "the reply ended inside a message";
+const REPEATED_TIMEOUT: &str = "grpc-timeout is stated more than once";
 const NOT_SENT: &str = "the call ended before it was sent";
 const BODY_FLAGS: &str = "emit: a gRPC stream is a byte stream, so a body piece states no flags";
 const BODY_PAST_LENGTH: &str = "emit: the body runs past the length its head stated";
@@ -2521,6 +2712,7 @@ async fn send(
             return Err((msg::UNAVAILABLE, NOT_SENT.into()));
         }
         g.out.submit(id);
+        g.submitted.push_back(id);
         let answer: Answering = Box::pin(sender.send_request(request));
         if let Some(call) = g.clients.get_mut(&id) {
             call.answer = Some(answer);
