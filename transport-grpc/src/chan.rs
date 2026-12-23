@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 
 use busbar_plugin_sdk::secure::SecureVec;
@@ -39,6 +39,8 @@ struct State {
     gone: bool,
     /// Notifies the session on early drop of an accepted reply body.
     session: Weak<Shared>,
+    /// The session of a dialled request, until `hyper` first polls the body (just before it spawns the task sending it).
+    dial: Option<Weak<Shared>>,
     /// Stream failed; `poll_frame` yields `CANCEL` so the peer sees a reset instead of clean EOF.
     reset: bool,
     queued: usize,
@@ -50,6 +52,8 @@ struct State {
     /// Shared session-level hint flipped when an announced stream drains to `STREAM_LOW_WATER`.
     writable_hint: Option<Arc<AtomicBool>>,
     waker: Option<Waker>,
+    /// The `hyper` task sending this stream, woken by a reset even when it waits on the far end's window.
+    task: Option<Waker>,
     head: Option<(StatusCode, HeaderMap)>,
     head_waker: Option<Waker>,
 }
@@ -99,6 +103,12 @@ impl Drop for RecycledSecureVec {
                 if let Ok(mut pool) = pool.try_borrow_mut() {
                     if pool.len() < RECYCLE_MAX_SLOTS {
                         pool.push(buf);
+                    } else if let Some(smallest) = pool
+                        .iter_mut()
+                        .min_by_key(|kept| kept.capacity())
+                        .filter(|kept| kept.capacity() < buf.capacity())
+                    {
+                        *smallest = buf;
                     }
                 }
             });
@@ -175,7 +185,13 @@ impl Chan {
         Self(Arc::new(Mutex::new(state)))
     }
 
-    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+    pub(crate) fn dialled(session: &Arc<Shared>) -> Self {
+        let mut state = State::default();
+        state.dial = Some(Arc::downgrade(session));
+        Self(Arc::new(Mutex::new(state)))
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -211,55 +227,48 @@ impl Chan {
     }
 
     pub(crate) fn reset(&self) {
-        let (mut frames, head, waker, head_waker) = {
-            let mut s = self.state();
-            s.reset = true;
-            s.queued = 0;
-            s.in_hand = 0;
-            s.notify_writable();
-            (
-                std::mem::take(&mut s.frames),
-                s.head.take(),
-                s.waker.take(),
-                s.head_waker.take(),
-            )
-        };
+        Self::cancel(self.state());
+    }
+
+    /// Resets the stream unless already ended and fully handed off to `hyper` (including `in_hand`).
+    /// True when it was reset.
+    pub(crate) fn cancel_if_open(&self) -> bool {
+        let s = self.state();
+        let open = !(s.ended && s.frames.is_empty() && s.in_hand == 0);
+        if open {
+            Self::cancel(s);
+        }
+        open
+    }
+
+    fn cancel(mut s: MutexGuard<'_, State>) {
+        s.reset = true;
+        s.queued = 0;
+        s.in_hand = 0;
+        s.notify_writable();
+        let mut frames = std::mem::take(&mut s.frames);
+        let head = s.head.take();
+        let wakers = [s.waker.take(), s.head_waker.take(), s.task.take()];
+        drop(s);
         drop(head);
         wipe_frames(&mut frames);
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-        if let Some(waker) = head_waker {
+        for waker in wakers.into_iter().flatten() {
             waker.wake();
         }
     }
 
-    /// Resets the stream unless already ended and fully handed off to `hyper` (including `in_hand`).
-    pub(crate) fn cancel_if_open(&self) {
-        let (mut frames, head, waker, head_waker) = {
-            let mut s = self.state();
-            if s.ended && s.frames.is_empty() && s.in_hand == 0 {
-                return;
-            }
-            s.reset = true;
-            s.queued = 0;
-            s.in_hand = 0;
-            s.notify_writable();
-            (
-                std::mem::take(&mut s.frames),
-                s.head.take(),
-                s.waker.take(),
-                s.head_waker.take(),
-            )
-        };
-        drop(head);
-        wipe_frames(&mut frames);
-        if let Some(waker) = waker {
-            waker.wake();
+    /// Whether the stream was reset; until then `task` is woken by the reset.
+    pub(crate) fn stopped(&self, task: &Waker) -> bool {
+        let mut s = self.state();
+        if !s.reset {
+            keep_waker(&mut s.task, task);
         }
-        if let Some(waker) = head_waker {
-            waker.wake();
-        }
+        s.reset
+    }
+
+    /// True while `hyper` holds a frame the far end's window has no room for.
+    pub(crate) fn parked(&self) -> bool {
+        self.state().in_hand > 0
     }
 
     pub(crate) fn announce_full(&self, hint: &Arc<AtomicBool>) -> bool {
@@ -353,6 +362,9 @@ impl Body for ChanBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, h2::Error>>> {
         let mut s = self.0.state();
+        if let Some(session) = s.dial.take().and_then(|dial| dial.upgrade()) {
+            session.spawns(self.0.clone());
+        }
         // Next poll means hyper handed the previous frame to h2.
         s.in_hand = 0;
         s.notify_writable();
@@ -537,6 +549,27 @@ mod tests {
         })
         .join()
         .expect("recycle thread");
+    }
+
+    #[test]
+    fn a_full_pool_trades_its_smallest_buffer_for_a_larger_one() {
+        std::thread::spawn(|| {
+            let small: Vec<Bytes> = (0..RECYCLE_MAX_SLOTS)
+                .map(|_| secure_bytes(&[0x41; 16]))
+                .collect();
+            drop(small);
+            drop(secure_bytes(&vec![0x42; 16 * 1024]));
+            OUTBOUND_POOL.with(|pool| {
+                let pool = pool.borrow();
+                assert_eq!(pool.len(), RECYCLE_MAX_SLOTS);
+                assert!(
+                    pool.iter().any(|buf| buf.capacity() >= 16 * 1024),
+                    "the larger buffer was dropped"
+                );
+            });
+        })
+        .join()
+        .expect("pool thread");
     }
 
     #[test]
