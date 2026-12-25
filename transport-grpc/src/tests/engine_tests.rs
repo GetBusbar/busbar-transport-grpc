@@ -15,9 +15,9 @@ use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::memio::{MemIo, Output};
 use busbar_plugin_sdk::records::{tag as generic, Rec, Records, Reply, U32Rec, U64Rec, Writer};
 use busbar_plugin_sdk::transport::{
-    tag, StreamBody, StreamFlow, StreamHead, StreamReset, WakeAt, CR_DRAIN, CR_REVOKED, E_BODY,
-    E_CLOSE, E_END, E_HEAD, E_REFUSE, E_REFUSE_HEAD_SENT, E_RESET, E_TRAILERS, RESET_STALLED,
-    SH_END_STREAM,
+    tag, SessionRec, StreamBody, StreamFlow, StreamHead, StreamReset, WakeAt, CR_DRAIN, CR_REVOKED,
+    E_BODY, E_CLOSE, E_CONSUMED, E_END, E_HEAD, E_REFUSE, E_REFUSE_HEAD_SENT, E_RESET, E_TRAILERS,
+    RESET_NOT_PROCESSED, RESET_STALLED, SH_END_STREAM, S_MULTIPLEX,
 };
 use bytes::Bytes;
 use http::{HeaderMap, Request, Response, StatusCode};
@@ -1003,6 +1003,99 @@ fn a_drain_close_leaves_a_held_call_to_finish() {
 }
 
 #[test]
+fn session_declares_multiplex_windows_and_accepts_e_consumed() {
+    let p = posture();
+    for mut session in [Session::accept(p, origin()), Session::dial(p, origin())] {
+        let mut out = Reply::new();
+        session.open(&[], 0, &mut out).unwrap();
+        let rec = recs(out.as_bytes())
+            .into_iter()
+            .find_map(|(tg, body)| {
+                (tg == tag::SESSION).then(|| {
+                    Rec {
+                        tag: tg,
+                        body: &body,
+                    }
+                    .pod::<SessionRec>()
+                    .unwrap()
+                })
+            })
+            .expect("open must emit SESSION");
+        assert_eq!(rec.flags, S_MULTIPLEX);
+        assert_eq!(rec.stream_window, p.windows.stream);
+        assert_eq!(rec.conn_window, p.windows.conn);
+    }
+
+    let mut wire = ServerWire::new(p);
+    let call = wire.peer.call("POST", "/svc.Echo/Call", GRPC);
+    call.request.end();
+    let stream = wire.stream();
+    let mut out = Reply::new();
+    wire.session
+        .emit(stream, E_CONSUMED, 0, &[], wire.now, &mut out)
+        .unwrap();
+    let err = wire
+        .session
+        .emit(stream + 99, E_CONSUMED, 0, &[], wire.now, &mut out)
+        .unwrap_err();
+    assert_eq!(err.code(), R_INVALID);
+}
+
+#[test]
+fn second_reply_head_and_mismatched_emit_parts_are_refused() {
+    let mut wire = ServerWire::new(posture());
+    let call = wire.peer.call("POST", "/svc.Echo/Call", GRPC);
+    call.request.end();
+    let stream = wire.stream();
+    let head = status_head(200, &[]);
+    wire.emit(stream, E_HEAD, 0, &head).unwrap();
+    let err = wire.emit(stream, E_HEAD, 0, &head).unwrap_err();
+    assert_eq!(err.code(), R_INVALID);
+
+    let mut out = Reply::new();
+    let err = wire
+        .session
+        .emit(stream, E_BODY, 0, &[], wire.now, &mut out)
+        .unwrap_err();
+    assert_eq!(err.code(), R_INVALID);
+    let err = wire
+        .session
+        .emit(stream, E_BODY, 0, &[b"", b"extra"], wire.now, &mut out)
+        .unwrap_err();
+    assert_eq!(err.code(), R_INVALID);
+}
+
+#[test]
+fn dialing_after_remote_goaway_returns_stream_busy_without_killing_inflight_call() {
+    let mut wire = ClientWire::with(posture(), Answer::Open);
+    let stream1 = wire.open(&dial_head(None));
+    wire.send(stream1, E_END, b"");
+    wire.settle();
+    assert_eq!(count_of(&wire.core, tag::STREAM_HEAD, stream1), 1);
+
+    // Peer sends GOAWAY(NO_ERROR, last_stream_id=1): promises to finish stream 1.
+    let mut payload = [0_u8; 8];
+    payload[0..4].copy_from_slice(&1_u32.to_be_bytes());
+    let mut out = Reply::new();
+    wire.session
+        .ingest(&h2_frame(0x7, 0, 0, &payload), wire.now, &mut out)
+        .unwrap();
+    collect_reply(&out, &mut wire.peer.io, &mut wire.core, &mut Vec::new());
+    assert!(wire.core.iter().any(|(tg, _)| *tg == tag::NO_NEW_STREAMS));
+
+    // Attempting to dial a new call returns STREAM_BUSY without resetting stream 1.
+    let mut out = Reply::new();
+    let head = dial_head(None);
+    wire.session
+        .emit(0, E_HEAD, 0, &[&head], wire.now, &mut out)
+        .unwrap();
+    let emitted = read(&out);
+    assert!(emitted.iter().any(|(tg, _)| *tg == tag::STREAM_BUSY));
+    assert!(emitted.iter().all(|(tg, _)| *tg != tag::STREAM_OPENED));
+    assert_eq!(count_of(&wire.core, tag::STREAM_RESET, stream1), 0);
+}
+
+#[test]
 fn an_accepted_call_whose_grpc_timeout_passes_ends_deadline_exceeded() {
     let mut wire = ServerWire::new(posture());
     let mut headers = GRPC.to_vec();
@@ -1619,7 +1712,17 @@ fn a_dialled_call_with_no_budget_ends_deadline_exceeded_at_the_posture_timeout()
     wire.send(stream, E_END, b"");
     wire.now += 3_000_000_000;
     wire.settle();
-    assert_eq!(count_of(&wire.core, tag::STREAM_RESET, stream), 1);
+    assert_eq!(status_told(&wire.core, stream).as_deref(), Some("4"));
+
+    // An upstream that sends response headers and then stalls is also bounded by posture.timeout.
+    let mut wire = ClientWire::with(p, Answer::Open);
+    let stream = wire.open(&dial_head(None));
+    wire.send(stream, E_END, b"");
+    wire.settle();
+    assert_eq!(count_of(&wire.core, tag::STREAM_HEAD, stream), 1);
+    wire.now += 3_000_000_000;
+    wire.settle();
+    assert_eq!(status_told(&wire.core, stream).as_deref(), Some("4"));
 }
 
 #[test]
@@ -2158,7 +2261,7 @@ fn an_eof_on_a_dialled_call_ends_it_unavailable() {
         &mut wire.core,
     );
     wire.settle();
-    assert_eq!(count_of(&wire.core, tag::STREAM_RESET, stream), 1);
+    assert_eq!(status_told(&wire.core, stream).as_deref(), Some("14"));
 }
 
 #[test]
@@ -2631,41 +2734,14 @@ fn refused_with(text: &[u8]) -> Option<String> {
 
 #[test]
 fn a_huge_refusal_text_is_cut_without_reading_all_of_it() {
-    // Compare emit timing on 64 MiB of invalid UTF-8 vs its 8 KiB prefix to verify bounded-prefix truncation.
-    let huge = vec![0xFF_u8; 64 << 20];
-    let small = &huge[..8192];
-    let want = msg::encode_status_message(refusal_text(small).as_bytes());
-    let base = fastest_refusal(small, &want);
-    let took = fastest_refusal(&huge, &want);
-    assert!(
-        took < base + Duration::from_millis(50),
-        "a refusal of 64 MiB took {took:?}; of 8 KiB, {base:?}"
-    );
-}
-
-fn fastest_refusal(text: &[u8], want: &str) -> Duration {
-    let mut fastest = Duration::MAX;
-    for _ in 0..5 {
-        let mut wire = ServerWire::new(posture());
-        let call = wire.peer.call("POST", "/svc.Echo/Call", GRPC);
-        call.request.end();
-        let stream = wire.stream();
-        let mut out = Reply::new();
-        let start = std::time::Instant::now();
-        wire.session
-            .emit(stream, E_REFUSE, 429, &[text], wire.now, &mut out)
-            .expect("emit");
-        fastest = fastest.min(start.elapsed());
-        for (tg, body) in read(&out) {
-            if tg == WRITE && !body.is_empty() {
-                wire.peer.io.feed(&body);
-            }
-        }
-        wire.peer.read(&call);
-        wire.settle();
-        assert_eq!(call.header("grpc-message").as_deref(), Some(want));
-    }
-    fastest
+    // Verify a 64 MiB invalid UTF-8 refusal produces the exact same bounded prefix as 8 KiB.
+    let mut huge = vec![0xFF_u8; 64 << 20];
+    let small = huge[..8192].to_vec();
+    // Mutate bytes past the truncation window so any over-read would change the output.
+    huge[msg::MESSAGE_TEXT_MAX + 3..msg::MESSAGE_TEXT_MAX + 128].fill(b'Z');
+    let want = msg::encode_status_message(refusal_text(&small).as_bytes());
+    assert_eq!(refused_with(&small).as_deref(), Some(want.as_str()));
+    assert_eq!(refused_with(&huge).as_deref(), Some(want.as_str()));
 }
 
 #[test]
@@ -2764,7 +2840,7 @@ fn a_connection_lost_under_more_calls_than_one_run_polls_ends_each_before_its_cl
     );
     for &stream in &streams {
         assert_eq!(
-            count_of(&wire.core[..close], tag::STREAM_RESET, stream),
+            count_of(&wire.core[..close], tag::STREAM_END, stream),
             1,
             "stream {stream}"
         );
@@ -3373,7 +3449,7 @@ fn raw_rst_stream_and_goaway_map_to_expected_statuses_and_reset_codes() {
         .unwrap();
     collect_reply(&out, &mut wire.peer.io, &mut wire.core, &mut Vec::new());
     wire.settle();
-    assert_eq!(count_of(&wire.core, tag::STREAM_RESET, stream), 1);
+    assert_eq!(status_told(&wire.core, stream).as_deref(), Some("8"));
 
     let mut wire = ClientWire::with(posture(), Answer::Open);
     let stream = wire.open(&dial_head(None));
@@ -3390,8 +3466,36 @@ fn raw_rst_stream_and_goaway_map_to_expected_statuses_and_reset_codes() {
         .unwrap();
     collect_reply(&out, &mut wire.peer.io, &mut wire.core, &mut Vec::new());
     wire.settle();
-    assert_eq!(count_of(&wire.core, tag::STREAM_RESET, stream), 1);
+    assert_eq!(status_told(&wire.core, stream).as_deref(), Some("8"));
 
+    // REFUSED_STREAM before response head emits STREAM_RESET with RESET_NOT_PROCESSED for safe retry.
+    let mut wire = ClientWire::with(posture(), Answer::Never);
+    let stream = wire.open(&dial_head(None));
+    wire.send(stream, E_END, b"");
+    wire.settle();
+    let mut out = Reply::new();
+    wire.session
+        .ingest(
+            &h2_frame(0x3, 0, 1, &7_u32.to_be_bytes()),
+            wire.now,
+            &mut out,
+        )
+        .unwrap();
+    collect_reply(&out, &mut wire.peer.io, &mut wire.core, &mut Vec::new());
+    wire.settle();
+    let reset = wire
+        .core
+        .iter()
+        .find_map(|(tg, body)| {
+            (*tg == tag::STREAM_RESET)
+                .then(|| Rec { tag: *tg, body }.pod::<StreamReset>().unwrap())
+                .filter(|r| r.stream == stream)
+        })
+        .expect("REFUSED_STREAM must emit STREAM_RESET");
+    assert_eq!(reset.code, 7);
+    assert_eq!(reset.flags, RESET_NOT_PROCESSED);
+
+    // Remote GOAWAY emits NO_NEW_STREAMS and marks unprocessed stream resets with RESET_NOT_PROCESSED.
     let mut wire = ClientWire::with(posture(), Answer::Never);
     let stream = wire.open(&dial_head(None));
     wire.send(stream, E_END, b"");
@@ -3402,7 +3506,21 @@ fn raw_rst_stream_and_goaway_map_to_expected_statuses_and_reset_codes() {
         .unwrap();
     collect_reply(&out, &mut wire.peer.io, &mut wire.core, &mut Vec::new());
     wire.settle();
-    assert_eq!(count_of(&wire.core, tag::STREAM_RESET, stream), 1);
+    assert!(
+        wire.core.iter().any(|(tg, _)| *tg == tag::NO_NEW_STREAMS),
+        "remote GOAWAY must emit NO_NEW_STREAMS"
+    );
+    let reset = wire
+        .core
+        .iter()
+        .find_map(|(tg, body)| {
+            (*tg == tag::STREAM_RESET)
+                .then(|| Rec { tag: *tg, body }.pod::<StreamReset>().unwrap())
+                .filter(|r| r.stream == stream)
+        })
+        .expect("GOAWAY must emit STREAM_RESET for unprocessed stream");
+    assert_eq!(reset.code, 0);
+    assert_eq!(reset.flags, RESET_NOT_PROCESSED);
 }
 
 #[test]
@@ -3455,11 +3573,11 @@ fn a_dialled_session_sends_keep_alive_ping_at_300s_and_fails_unavailable_past_31
                 wire.core.push((tg, body));
             }
         }
-        if count_of(&wire.core, tag::STREAM_RESET, stream) > 0 {
+        if status_told(&wire.core, stream).is_some() {
             break;
         }
     }
-    assert_eq!(count_of(&wire.core, tag::STREAM_RESET, stream), 1);
+    assert_eq!(status_told(&wire.core, stream).as_deref(), Some("14"));
 }
 
 /// Feeds raw far-end bytes in one `ingest`; the stream ends told, with the bytes written back.

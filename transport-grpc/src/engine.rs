@@ -21,10 +21,11 @@ use busbar_plugin_sdk::secure::SecureVec;
 use busbar_plugin_sdk::typed::transport::close::{
     GRACEFUL as CLOSE_GRACEFUL, REVOKED as CR_REVOKED,
 };
+use busbar_plugin_sdk::typed::transport::end::NOT_PROCESSED as RESET_NOT_PROCESSED;
 use busbar_plugin_sdk::typed::transport::piece::{
-    BODY as E_BODY, CLOSE as E_CLOSE, END as E_END, END_STREAM as SH_END_STREAM, HEAD as E_HEAD,
-    REFUSE as E_REFUSE, RESET as E_RESET, RESET_STALLED, TOGETHER as E_TOGETHER,
-    TRAILERS as E_TRAILERS,
+    BODY as E_BODY, CLOSE as E_CLOSE, CONSUMED as E_CONSUMED, END as E_END,
+    END_STREAM as SH_END_STREAM, HEAD as E_HEAD, REFUSE as E_REFUSE, RESET as E_RESET,
+    RESET_STALLED, TOGETHER as E_TOGETHER, TRAILERS as E_TRAILERS,
 };
 use busbar_plugin_sdk::typed::transport::{
     Field, Head as HeadView, HeadBuf, HeadWrite, Name, Sink as WireSink,
@@ -148,7 +149,7 @@ enum Ev {
     Body { stream: u64, data: InboundPayload },
     Trailers { stream: u64, tail: HeadBuf },
     End { stream: u64 },
-    Reset { stream: u64, code: u32 },
+    Reset { stream: u64, code: u32, flags: u32 },
 }
 
 impl Ev {
@@ -257,6 +258,7 @@ struct Inner {
     sender: Option<client::SendRequest<ChanBody>>,
     /// Calls waiting on the client handshake, keyed by call id for cleanup on retirement.
     sender_gate: BTreeMap<u64, Waker>,
+    no_new_streams: bool,
     closing: bool,
     finished: Option<Finish>,
     /// Translates `hyper` wire stream ids to framer call ids and tracks output end marks.
@@ -388,6 +390,7 @@ impl Inner {
             self.queue(Ev::Reset {
                 stream: id,
                 code: reset,
+                flags: 0,
             });
         }
         if done {
@@ -414,6 +417,7 @@ impl Inner {
             self.queue(Ev::Reset {
                 stream: id,
                 code: reset,
+                flags: 0,
             });
         }
         self.retire(id);
@@ -459,14 +463,18 @@ impl Inner {
         self.queue(Ev::End { stream: id });
     }
 
-    fn lose_dialled(&mut self, id: u64, code: u32) {
+    fn lose_dialled(&mut self, id: u64, code: u32, flags: u32) {
         self.out.unsent(id);
         let Some(call) = self.retire_dialled(id) else {
             return;
         };
         call.chan.reset();
         self.cut.push(id);
-        self.queue(Ev::Reset { stream: id, code });
+        self.queue(Ev::Reset {
+            stream: id,
+            code,
+            flags,
+        });
     }
 }
 
@@ -673,11 +681,14 @@ struct ResetScan {
     reset: Option<u32>,
     /// Streams reset since the last [`Inner::end_cut`].
     seen: Vec<u32>,
+    /// True once an inbound GOAWAY frame has been observed.
+    goaway: bool,
 }
 
 impl ResetScan {
     const PREFACE: usize = 24;
     const RST_STREAM: u8 = 0x3;
+    const GOAWAY: u8 = 0x7;
 
     fn new(skip: usize) -> Self {
         Self {
@@ -686,6 +697,7 @@ impl ResetScan {
             have: 0,
             reset: None,
             seen: Vec::new(),
+            goaway: false,
         }
     }
 
@@ -712,6 +724,8 @@ impl ResetScan {
             self.skip = u32::from_be_bytes([0, a, b, c]) as usize;
             if kind == Self::RST_STREAM {
                 self.reset = Some(u32::from_be_bytes(stream) & 0x7FFF_FFFF);
+            } else if kind == Self::GOAWAY {
+                self.goaway = true;
             }
         }
     }
@@ -839,7 +853,11 @@ impl hyper::serialization::Labels for Sink {
                 }
                 if let Some(code) = reset {
                     // `h2` reset a call neither side had ended; nothing later would tell core.
-                    g.queue(Ev::Reset { stream: id, code });
+                    g.queue(Ev::Reset {
+                        stream: id,
+                        code,
+                        flags: 0,
+                    });
                     g.retire(id);
                 } else {
                     g.reap(id);
@@ -935,6 +953,13 @@ impl<C: Future<Output = hyper::Result<()>>> Future for Serving<C> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NoNewStreams {
+    Unsent,
+    Pending,
+    Sent,
+}
+
 /// Single-connection gRPC-over-HTTP/2 session.
 pub struct Session {
     io: MemIo,
@@ -947,6 +972,7 @@ pub struct Session {
     timer: MemTimer,
     labels: MemLabels,
     resets: ResetScan,
+    no_new_streams: NoNewStreams,
     closed: bool,
 }
 
@@ -1000,6 +1026,7 @@ impl Session {
             timer,
             labels,
             resets: ResetScan::new(ResetScan::PREFACE),
+            no_new_streams: NoNewStreams::Unsent,
             closed: false,
         }
     }
@@ -1061,7 +1088,18 @@ impl Session {
             timer,
             labels,
             resets: ResetScan::new(0),
+            no_new_streams: NoNewStreams::Unsent,
             closed: false,
+        }
+    }
+
+    fn note_goaway(&mut self) {
+        if self.role == Role::Client
+            && self.resets.goaway
+            && self.no_new_streams == NoNewStreams::Unsent
+        {
+            self.no_new_streams = NoNewStreams::Pending;
+            self.shared.lock().no_new_streams = true;
         }
     }
 
@@ -1071,10 +1109,10 @@ impl Session {
     ///
     /// Returns `F_LIMIT` if the output buffer overflows.
     pub fn open<W: Answer>(&mut self, bytes: &[u8], now: u64, out: &mut W) -> Result<(), Fail> {
-        // No S_MULTIPLEX: backpressure relies on socket pause and hyper flow windows.
-        out.session(false, 0, 0)?;
+        out.session(true, self.posture.windows.stream, self.posture.windows.conn)?;
         if !bytes.is_empty() {
             self.resets.feed(bytes);
+            self.note_goaway();
             self.io.feed(bytes);
         }
         self.pump(now, out, Flow::Events)
@@ -1087,6 +1125,7 @@ impl Session {
     /// Returns `F_LIMIT` if the output buffer overflows.
     pub fn ingest<W: Answer>(&mut self, bytes: &[u8], now: u64, out: &mut W) -> Result<(), Fail> {
         self.resets.feed(bytes);
+        self.note_goaway();
         self.io.feed(bytes);
         self.pump(now, out, Flow::Events)
     }
@@ -1130,6 +1169,11 @@ impl Session {
                 refused::R_INVALID,
                 msg::words(format_args!("emit: piece {pieces} names no stream")),
             ));
+        }
+        if pieces == E_CONSUMED {
+            let last = self.shared.lock().last;
+            late(stream, last)?;
+            return self.pump(now, out, Flow::Emit(stream));
         }
         let stream = match self.role {
             Role::Server => {
@@ -1299,6 +1343,9 @@ impl Session {
             return Ok(());
         };
         if let Some(head) = set.head {
+            if call.committed || call.staged.is_some() {
+                return Err(bad_head("a reply head was already stated"));
+            }
             let status = head.status.unwrap_or(200);
             let status = u16::try_from(status)
                 .ok()
@@ -1397,6 +1444,10 @@ impl Session {
         let chan = Chan::dialled(&self.shared);
         let id = {
             let mut g = self.shared.lock();
+            if g.no_new_streams || g.closing || g.finished.is_some() {
+                out.busy()?;
+                return Ok(0);
+            }
             // Emit OPENED before allocating stream state so output overflow leaves no orphan call.
             let id = g.last + 1;
             out.opened(id)?;
@@ -1416,7 +1467,6 @@ impl Session {
             );
             id
         };
-        let budget_stated = head.budget_ns.is_some();
         let budget = head
             .budget_ns
             .map_or(self.posture.timeout, Duration::from_nanos);
@@ -1426,14 +1476,8 @@ impl Session {
         let max = self.posture.max_message_bytes;
         match request {
             Ok(request) => {
-                self.exec.execute(Box::pin(run_call(
-                    shared,
-                    id,
-                    request,
-                    sleep,
-                    budget_stated,
-                    max,
-                )));
+                self.exec
+                    .execute(Box::pin(run_call(shared, id, request, sleep, max)));
             }
             Err(why) => {
                 self.shared
@@ -1499,7 +1543,13 @@ impl Session {
             return Err(bad_head("the request ends before its stated body length"));
         }
         let stream = match &set.head {
-            Some(head) => self.open_call(head, out)?,
+            Some(head) => {
+                let id = self.open_call(head, out)?;
+                if id == 0 {
+                    return Ok(0);
+                }
+                id
+            }
             None => stream,
         };
         let mut g = self.shared.lock();
@@ -1567,6 +1617,13 @@ impl Session {
             Flow::Events => {
                 owes = self.drain(out)?;
                 owes |= self.writable(out);
+                if self.no_new_streams == NoNewStreams::Pending {
+                    if out.no_new_streams().is_ok() {
+                        self.no_new_streams = NoNewStreams::Sent;
+                    } else {
+                        owes = true;
+                    }
+                }
             }
             Flow::Emit(stream) => {
                 let mut g = self.shared.lock();
@@ -1605,7 +1662,15 @@ impl Session {
             ));
         }
         match flow {
-            Flow::Close(_) => self.finish_close(out)?,
+            Flow::Close(_) => {
+                if left.full || !ends_out {
+                    return Err(Fail::failed_because(
+                        failed::F_LIMIT,
+                        "close output does not fit the answer buffer",
+                    ));
+                }
+                self.finish_close(out)?;
+            }
             _ => {
                 let again = left.full || !ends_out || budget_left;
                 let wake = if again {
@@ -1687,6 +1752,10 @@ impl Session {
             g.scratch_ids = open;
             return;
         }
+        let why: Cow<'static, str> = match &g.finished {
+            Some(Finish::Failed(why)) => Cow::Owned(why.clone()),
+            _ => Cow::Borrowed("the connection to the far end ended"),
+        };
         open.clear();
         // A call parked at the inbound gate may hold a whole answer h2 already received; drain releases it.
         open.extend(
@@ -1696,7 +1765,7 @@ impl Session {
                 .filter(|id| !g.gate.contains_key(id)),
         );
         for &id in &open {
-            g.lose_dialled(id, H2_CANCEL);
+            g.fail_dialled(id, false, msg::UNAVAILABLE, &why);
         }
         open.clear();
         g.scratch_ids = open;
@@ -1997,14 +2066,32 @@ struct EmitSet<'a> {
 
 impl<'a> EmitSet<'a> {
     fn parse(pieces: u32, arg: u32, parts: &[&'a [u8]]) -> Result<Self, Fail> {
-        let mut parts = parts.iter().copied();
-        let mut part = |piece: u32| (pieces & piece != 0).then(|| parts.next().unwrap_or_default());
-        let head = part(E_HEAD).map(parse_head).transpose()?;
-        let body = part(E_BODY);
+        let mut iter = parts.iter().copied();
+        let mut need = |piece: u32| -> Result<Option<&'a [u8]>, Fail> {
+            if pieces & piece != 0 {
+                iter.next()
+                    .map(Some)
+                    .ok_or_else(|| bad_head("emit is missing a part for its pieces"))
+            } else {
+                Ok(None)
+            }
+        };
+        let head = need(E_HEAD)?.map(parse_head).transpose()?;
+        let body = need(E_BODY)?;
         if body.is_some() && arg != 0 {
             return Err(Fail::refused_because(refused::R_INVALID, BODY_FLAGS));
         }
-        let trailers = part(E_TRAILERS).map(parse_trailers).transpose()?;
+        let trailers = need(E_TRAILERS)?.map(parse_trailers).transpose()?;
+        if pieces & E_END != 0 {
+            if let Some(end_part) = iter.next() {
+                if !end_part.is_empty() {
+                    return Err(bad_head("E_END carries no bytes"));
+                }
+            }
+        }
+        if iter.next().is_some() {
+            return Err(bad_head("emit carries extra parts"));
+        }
         // With a body, arg carries body flags. Otherwise a head may state the end itself.
         let end =
             pieces & E_END != 0 || (head.is_some() && body.is_none() && arg & SH_END_STREAM != 0);
@@ -2328,10 +2415,67 @@ fn write_event<W: Answer>(out: &mut W, ev: Ev) -> Result<(), (Ev, bool)> {
         Ev::End { stream } => out
             .stream_end(stream)
             .map_err(|Full| (Ev::End { stream }, false)),
-        Ev::Reset { stream, code } => out
-            .reset(stream, code, 0)
-            .map_err(|Full| (Ev::Reset { stream, code }, false)),
+        Ev::Reset {
+            stream,
+            code,
+            flags,
+        } => out.reset(stream, code, flags).map_err(|Full| {
+            (
+                Ev::Reset {
+                    stream,
+                    code,
+                    flags,
+                },
+                false,
+            )
+        }),
     }
+}
+
+enum DialErr {
+    /// Safe to retry on another member (`REFUSED_STREAM`, remote `GOAWAY`, or pre-write cancel).
+    Retry(u32),
+    /// Non-retryable error mapped to a gRPC status.
+    Status(u16, String),
+}
+
+fn dial_failure(e: &hyper::Error, head_sent: bool) -> DialErr {
+    if !head_sent && e.is_canceled() {
+        return DialErr::Retry(H2_CANCEL);
+    }
+    let mut at: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(err) = at {
+        if let Some(h) = err.downcast_ref::<h2::Error>() {
+            if let Some(reason) = h.reason() {
+                let code = u32::from(reason);
+                if !head_sent
+                    && (reason == h2::Reason::REFUSED_STREAM || (h.is_go_away() && h.is_remote()))
+                {
+                    return DialErr::Retry(code);
+                }
+                let what = if h.is_go_away() {
+                    "the connection went away"
+                } else {
+                    "the stream was reset"
+                };
+                let status = if h.is_go_away() && h.is_remote() && code == 0 {
+                    msg::UNAVAILABLE
+                } else {
+                    msg::status_of_reset(code)
+                };
+                return DialErr::Status(
+                    status,
+                    msg::words(format_args!("{what}: {}", msg::reset_name(code))),
+                );
+            }
+            break;
+        }
+        at = err.source();
+    }
+    DialErr::Status(
+        msg::UNAVAILABLE,
+        msg::words(format_args!("the connection to the far end was lost: {e}")),
+    )
 }
 
 fn reset_code(e: &(dyn std::error::Error + 'static)) -> u32 {
@@ -2442,16 +2586,19 @@ async fn run_call(
     id: u64,
     request: Request<ChanBody>,
     mut sleep: Pin<Box<dyn Sleep>>,
-    budget_stated: bool,
     max: usize,
 ) {
     let live = |waker: &Waker| shared.keep_dialled(id, waker);
     let sent = within(&mut sleep, unless_retired(live, send(&shared, id, request))).await;
     let response = match sent {
-        None => return give_up(&shared, id, false, budget_stated),
+        None => return give_up(&shared, id, false),
         Some(None) => return,
-        Some(Some(Err(code))) => {
-            shared.lock().lose_dialled(id, code);
+        Some(Some(Err(DialErr::Retry(code)))) => {
+            shared.lock().lose_dialled(id, code, RESET_NOT_PROCESSED);
+            return;
+        }
+        Some(Some(Err(DialErr::Status(code, why)))) => {
+            shared.lock().fail_dialled(id, false, code, &why);
             return;
         }
         Some(Some(Ok(response))) => response,
@@ -2504,11 +2651,7 @@ async fn run_call(
     let http_fallback = (!stated && parts.status != StatusCode::OK).then(|| parts.status.as_u16());
     let status = stated.then(|| {
         let mut status = HeaderMap::new();
-        for name in [
-            msg::GRPC_STATUS,
-            msg::GRPC_MESSAGE,
-            "grpc-status-details-bin",
-        ] {
+        for name in [msg::GRPC_STATUS, msg::GRPC_MESSAGE, GRPC_STATUS_DETAILS] {
             if let Some(value) = parts.headers.remove(name) {
                 status.insert(HeaderName::from_static(name), value);
             }
@@ -2543,14 +2686,13 @@ async fn run_call(
     let mut non_grpc_body = false;
     let mut non_grpc_bytes = 0_usize;
     loop {
-        let next_frame = unless_retired(live, shared.next_frame(id, &mut body));
-        let read = if budget_stated {
-            within(&mut sleep, next_frame).await
-        } else {
-            Some(next_frame.await)
-        };
+        let read = within(
+            &mut sleep,
+            unless_retired(live, shared.next_frame(id, &mut body)),
+        )
+        .await;
         let next = match read {
-            None => return give_up(&shared, id, true, budget_stated),
+            None => return give_up(&shared, id, true),
             Some(None) => return,
             Some(Some(next)) => next,
         };
@@ -2633,7 +2775,14 @@ async fn run_call(
                 }
             },
             Some(Err(e)) => {
-                shared.lock().lose_dialled(id, reset_code(&e));
+                match dial_failure(&e, true) {
+                    DialErr::Retry(code) => {
+                        shared.lock().lose_dialled(id, code, RESET_NOT_PROCESSED);
+                    }
+                    DialErr::Status(code, why) => {
+                        shared.lock().fail_dialled(id, true, code, &why);
+                    }
+                }
                 return;
             }
             None => {
@@ -2670,32 +2819,28 @@ fn finish_dialled_trailers(shared: &Shared, id: u64, head_sent: bool, trailers: 
     shared.dialled_done(id);
 }
 
-fn give_up(shared: &Shared, id: u64, head_sent: bool, budget_stated: bool) {
-    if budget_stated {
-        shared
-            .lock()
-            .fail_dialled(id, head_sent, msg::DEADLINE_EXCEEDED, DEADLINE_TEXT);
-    } else {
-        shared.lock().lose_dialled(id, H2_CANCEL);
-    }
+fn give_up(shared: &Shared, id: u64, head_sent: bool) {
+    shared
+        .lock()
+        .fail_dialled(id, head_sent, msg::DEADLINE_EXCEEDED, DEADLINE_TEXT);
 }
 
 async fn send(
     shared: &Shared,
     id: u64,
     request: Request<ChanBody>,
-) -> Result<Response<Incoming>, u32> {
+) -> Result<Response<Incoming>, DialErr> {
     let mut sender = poll_fn(|cx| shared.sender(id, cx))
         .await
-        .map_err(|_| H2_CANCEL)?;
+        .map_err(|_| DialErr::Retry(H2_CANCEL))?;
     poll_fn(|cx| sender.poll_ready(cx))
         .await
-        .map_err(|e| reset_code(&e))?;
+        .map_err(|e| DialErr::Retry(reset_code(&e)))?;
     // Check liveness, submit to output tracker, and store response future under one lock so retirement cancels immediately.
     {
         let mut g = shared.lock();
         if !g.clients.contains_key(&id) {
-            return Err(H2_CANCEL);
+            return Err(DialErr::Retry(H2_CANCEL));
         }
         g.out.submit(id);
         g.submitted.push_back(id);
@@ -2705,8 +2850,8 @@ async fn send(
         }
     }
     match poll_fn(|cx| poll_answer(shared, id, cx)).await {
-        Some(answer) => answer.map_err(|e| reset_code(&e)),
-        None => Err(H2_CANCEL),
+        Some(answer) => answer.map_err(|e| dial_failure(&e, false)),
+        None => Err(DialErr::Retry(H2_CANCEL)),
     }
 }
 

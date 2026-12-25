@@ -11,28 +11,8 @@ set -euo pipefail
 : "${CONFORMANCE_OUT:?}" "${BUSBAR_PLUGIN_CDYLIB:?}" "${BUSBAR_CONFORMANCE_INPUTS:?}"
 out="$CONFORMANCE_OUT"
 mkdir -p "$out/upstream"
-bundle=$(jq -er '.bundles["grpc-interop"].path' "$BUSBAR_CONFORMANCE_INPUTS")
-# The runner is the engine-green busbar-plugin-conformance (verified against the engine release SHA256SUMS);
-# the conformance gate passes its path as BUSBAR_PLUGIN_CONFORMANCE_BIN.
-runner=${BUSBAR_PLUGIN_CONFORMANCE_BIN:-busbar-plugin-conformance}
 version=v1.75.1
 revision=b4dc263cb692d1951a1842cc877d913d30de0559
-
-server_pid=
-relay_pid=
-scratch=$(mktemp -d)
-cleanup() {
-    if [[ -n "$relay_pid" ]]; then
-        kill "$relay_pid" 2>/dev/null || :
-        wait "$relay_pid" 2>/dev/null || :
-    fi
-    if [[ -n "$server_pid" ]]; then
-        kill "$server_pid" 2>/dev/null || :
-        wait "$server_pid" 2>/dev/null || :
-    fi
-    rm -rf "$scratch"
-}
-trap cleanup EXIT
 
 verdict() {
     jq -n --arg status "$1" --arg reason "$2" --arg version "$version" \
@@ -44,6 +24,30 @@ verdict() {
 
 # Keep a failure record even when staging, admission or fixture startup fails.
 verdict fail "gRPC interop fixture did not complete"
+
+bundle=$(jq -er '.bundles["grpc-interop"].path' "$BUSBAR_CONFORMANCE_INPUTS")
+# The runner is the engine-green busbar-plugin-conformance (verified against the engine release SHA256SUMS);
+# the conformance gate passes its path as BUSBAR_PLUGIN_CONFORMANCE_BIN.
+runner=${BUSBAR_PLUGIN_CONFORMANCE_BIN:-busbar-plugin-conformance}
+
+server_pid=
+relay_pid=
+scratch=
+cleanup() {
+    if [[ -n "$relay_pid" ]]; then
+        kill "$relay_pid" 2>/dev/null || :
+        wait "$relay_pid" 2>/dev/null || :
+    fi
+    if [[ -n "$server_pid" ]]; then
+        kill "$server_pid" 2>/dev/null || :
+        wait "$server_pid" 2>/dev/null || :
+    fi
+    if [[ -n "$scratch" ]]; then
+        rm -rf "$scratch"
+    fi
+}
+trap cleanup EXIT
+scratch=$(mktemp -d)
 test -x "$bundle/client" && test -x "$bundle/server"
 cases=(
     empty_unary large_unary client_streaming server_streaming ping_pong empty_stream
@@ -72,7 +76,7 @@ wait_ready_file() {
 }
 
 port_answers() {
-    (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
+    ( : > "/dev/tcp/127.0.0.1/$1" ) 2>/dev/null
 }
 # Start the official server on a random port. A port something already answers on is another
 # process's, and a server that failed to bind exits at once: the probe must reach a server that is

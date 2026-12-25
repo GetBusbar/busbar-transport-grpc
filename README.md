@@ -27,10 +27,11 @@ This plugin is a framer. On an accepted connection, it turns the connection's by
 | Outbound deadline (`emit(E_HEAD)` on a dial) | When core states a budget (`H_BUDGET_NS`), `grpc-timeout` is written from it. The value uses the finest unit that fits in gRPC's eight digits and never exceeds the budget. The transport strips any `grpc-timeout` supplied on the head and sends none without a budget. A dialled call with no answer by its deadline ends with `DEADLINE_EXCEEDED`. |
 | Inbound deadline | A valid `grpc-timeout` on an accepted call bounds the call on the host monotonic clock. When it expires, the call ends with `DEADLINE_EXCEEDED` and its stream is reset for core. |
 | Refusals (`emit(E_REFUSE)`) | Produces a trailers-only response. `grpc-status` is mapped from the HTTP-style status and `grpc-message` carries core's text (percent-encoded). If a head was already sent, these go out as trailers instead. |
+| Response headers (`emit(E_HEAD)`) | On an accepted call, response headers are staged until the first message, trailers, or end of stream so early refusals or errors produce a single trailers-only frame. Bidi clients that wait for initial response headers before sending their first message should account for this. |
 | Trailers and close | `emit(E_TRAILERS)` before any message produces one trailers-only frame. `emit(E_CLOSE)` sends an HTTP/2 GOAWAY. |
-| Flow control | `STREAM_FULL` and `STREAM_WRITABLE` follow each stream's HTTP/2 flow window. Core can reset a call that passes its stall limit with `E_RESET(RESET_STALLED)`. If that call's head was not yet sent, it ends with `RESOURCE_EXHAUSTED`. |
+| Flow control | `S_MULTIPLEX` is advertised with the configured HTTP/2 receive windows, and `emit(E_CONSUMED)` is accepted. `STREAM_FULL` and `STREAM_WRITABLE` follow each stream's HTTP/2 flow window. Core can reset a call that passes its stall limit with `E_RESET(RESET_STALLED)`. If that call's head was not yet sent, it ends with `RESOURCE_EXHAUSTED`. |
 | Backpressure | While the events held for core are past their high-water mark (core is not taking them), a newly accepted call is answered `UNAVAILABLE` here and never reaches core. |
-| Stream resets | A remote `RST_STREAM` code is mapped to the matching gRPC status. |
+| Stream resets | A remote `RST_STREAM` code is mapped to the matching gRPC status (`REFUSED_STREAM` and remote `GOAWAY` before response headers emit `STREAM_RESET` with `RESET_NOT_PROCESSED` so core can retry safely). |
 
 ## Configuration (Busbar 1.6.0)
 

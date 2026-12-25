@@ -252,7 +252,7 @@ fn the_wire_is_the_recorded_golden() {
         emit!(0, tp::E_HEAD, 0, &[&dial_budget]),
         emit!(4, tp::E_BODY, 0, &[half]),
         emit!(4, tp::E_END, 0, &[&[]]),
-        emit!(5, tp::E_HEAD, 0, &[&dial]),
+        emit!(0, tp::E_HEAD, 0, &[&dial]),
         emit!(5, tp::E_RESET, 0, &[]),
         Step::Timer,
         Step::Ingest(&ping),
