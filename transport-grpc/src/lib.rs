@@ -98,12 +98,7 @@ impl Transport for Grpc {
         .schema(meta::SETTINGS_SCHEMA);
     }
 
-    fn begin(
-        &self,
-        _cx: Ctx<'_>,
-        conn: &Conn<'_>,
-        out: &mut Wire<'_, '_>,
-    ) -> Result<Session, Fail> {
+    fn begin(&self, cx: Ctx<'_>, conn: &Conn<'_>, out: &mut Wire<'_, '_>) -> Result<Session, Fail> {
         let alpn = conn.alpn();
         // Empty ALPN permits cleartext HTTP/2 by prior knowledge.
         if !(alpn.is_empty() || alpn == "h2") {
@@ -126,7 +121,7 @@ impl Transport for Grpc {
                 ));
             }
         };
-        session.open(conn.leftover(), conn.mono_ns(), out)?;
+        session.open(conn.leftover(), cx.services().mono_ns(), out)?;
         Ok(session)
     }
 

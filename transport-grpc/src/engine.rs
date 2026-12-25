@@ -458,6 +458,16 @@ impl Inner {
         }
         self.queue(Ev::End { stream: id });
     }
+
+    fn lose_dialled(&mut self, id: u64, code: u32) {
+        self.out.unsent(id);
+        let Some(call) = self.retire_dialled(id) else {
+            return;
+        };
+        call.chan.reset();
+        self.cut.push(id);
+        self.queue(Ev::Reset { stream: id, code });
+    }
 }
 
 fn flow_chan<'a>(
@@ -1406,6 +1416,7 @@ impl Session {
             );
             id
         };
+        let budget_stated = head.budget_ns.is_some();
         let budget = head
             .budget_ns
             .map_or(self.posture.timeout, Duration::from_nanos);
@@ -1415,8 +1426,14 @@ impl Session {
         let max = self.posture.max_message_bytes;
         match request {
             Ok(request) => {
-                self.exec
-                    .execute(Box::pin(run_call(shared, id, request, sleep, max)));
+                self.exec.execute(Box::pin(run_call(
+                    shared,
+                    id,
+                    request,
+                    sleep,
+                    budget_stated,
+                    max,
+                )));
             }
             Err(why) => {
                 self.shared
@@ -1670,10 +1687,6 @@ impl Session {
             g.scratch_ids = open;
             return;
         }
-        let why: Cow<'static, str> = match &g.finished {
-            Some(Finish::Failed(why)) => Cow::Owned(why.clone()),
-            _ => Cow::Borrowed("the connection to the far end ended"),
-        };
         open.clear();
         // A call parked at the inbound gate may hold a whole answer h2 already received; drain releases it.
         open.extend(
@@ -1683,7 +1696,7 @@ impl Session {
                 .filter(|id| !g.gate.contains_key(id)),
         );
         for &id in &open {
-            g.fail_dialled(id, false, msg::UNAVAILABLE, &why);
+            g.lose_dialled(id, H2_CANCEL);
         }
         open.clear();
         g.scratch_ids = open;
@@ -1864,7 +1877,7 @@ impl Ctx {
             }
         };
         let wire = req.body().wire_stream();
-        let expires = timeout.map(|ns| self.timer.now() + Duration::from_nanos(ns));
+        let expires = timeout.and_then(|ns| self.timer.now().checked_add(Duration::from_nanos(ns)));
         let id = {
             let mut g = self.shared.lock();
             let id = g.alloc();
@@ -1971,7 +1984,6 @@ const STALLED: &str = "the stream stalled: the far end is not reading";
 const BACKLOGGED: &str = "the server is not keeping up with the calls on this connection";
 const REPLY_TRUNCATED: &str = "the reply ended inside a message";
 const REPEATED_TIMEOUT: &str = "grpc-timeout is stated more than once";
-const NOT_SENT: &str = "the call ended before it was sent";
 const BODY_FLAGS: &str = "emit: a gRPC stream is a byte stream, so a body piece states no flags";
 const BODY_PAST_LENGTH: &str = "emit: the body runs past the length its head stated";
 
@@ -2333,37 +2345,6 @@ fn reset_code(e: &(dyn std::error::Error + 'static)) -> u32 {
     H2_CANCEL
 }
 
-fn wire_failure(e: &(dyn std::error::Error + 'static)) -> (u16, String) {
-    let mut at = Some(e);
-    while let Some(err) = at {
-        if let Some(h) = err.downcast_ref::<h2::Error>() {
-            if let Some(reason) = h.reason() {
-                let code = u32::from(reason);
-                let what = if h.is_go_away() {
-                    "the connection went away"
-                } else {
-                    "the stream was reset"
-                };
-                let status = if h.is_go_away() && h.is_remote() && code == 0 {
-                    msg::UNAVAILABLE
-                } else {
-                    msg::status_of_reset(code)
-                };
-                return (
-                    status,
-                    msg::words(format_args!("{what}: {}", msg::reset_name(code))),
-                );
-            }
-            break;
-        }
-        at = err.source();
-    }
-    (
-        msg::UNAVAILABLE,
-        msg::words(format_args!("the connection to the far end was lost: {e}")),
-    )
-}
-
 /// Transfers uniquely owned inbound `Bytes` into zeroizing custody without copying, falling back to `SecureVec` when shared.
 fn take_payload(bytes: Bytes) -> InboundPayload {
     match bytes.try_into_mut() {
@@ -2461,15 +2442,16 @@ async fn run_call(
     id: u64,
     request: Request<ChanBody>,
     mut sleep: Pin<Box<dyn Sleep>>,
+    budget_stated: bool,
     max: usize,
 ) {
     let live = |waker: &Waker| shared.keep_dialled(id, waker);
     let sent = within(&mut sleep, unless_retired(live, send(&shared, id, request))).await;
     let response = match sent {
-        None => return give_up(&shared, id, false),
+        None => return give_up(&shared, id, false, budget_stated),
         Some(None) => return,
-        Some(Some(Err((code, why)))) => {
-            shared.lock().fail_dialled(id, false, code, &why);
+        Some(Some(Err(code))) => {
+            shared.lock().lose_dialled(id, code);
             return;
         }
         Some(Some(Ok(response))) => response,
@@ -2561,13 +2543,14 @@ async fn run_call(
     let mut non_grpc_body = false;
     let mut non_grpc_bytes = 0_usize;
     loop {
-        let read = within(
-            &mut sleep,
-            unless_retired(live, shared.next_frame(id, &mut body)),
-        )
-        .await;
+        let next_frame = unless_retired(live, shared.next_frame(id, &mut body));
+        let read = if budget_stated {
+            within(&mut sleep, next_frame).await
+        } else {
+            Some(next_frame.await)
+        };
         let next = match read {
-            None => return give_up(&shared, id, true),
+            None => return give_up(&shared, id, true, budget_stated),
             Some(None) => return,
             Some(Some(next)) => next,
         };
@@ -2650,8 +2633,7 @@ async fn run_call(
                 }
             },
             Some(Err(e)) => {
-                let (code, why) = wire_failure(&e);
-                shared.lock().fail_dialled(id, true, code, &why);
+                shared.lock().lose_dialled(id, reset_code(&e));
                 return;
             }
             None => {
@@ -2688,28 +2670,32 @@ fn finish_dialled_trailers(shared: &Shared, id: u64, head_sent: bool, trailers: 
     shared.dialled_done(id);
 }
 
-fn give_up(shared: &Shared, id: u64, head_sent: bool) {
-    shared
-        .lock()
-        .fail_dialled(id, head_sent, msg::DEADLINE_EXCEEDED, DEADLINE_TEXT);
+fn give_up(shared: &Shared, id: u64, head_sent: bool, budget_stated: bool) {
+    if budget_stated {
+        shared
+            .lock()
+            .fail_dialled(id, head_sent, msg::DEADLINE_EXCEEDED, DEADLINE_TEXT);
+    } else {
+        shared.lock().lose_dialled(id, H2_CANCEL);
+    }
 }
 
 async fn send(
     shared: &Shared,
     id: u64,
     request: Request<ChanBody>,
-) -> Result<Response<Incoming>, (u16, String)> {
+) -> Result<Response<Incoming>, u32> {
     let mut sender = poll_fn(|cx| shared.sender(id, cx))
         .await
-        .map_err(|why| (msg::UNAVAILABLE, why))?;
+        .map_err(|_| H2_CANCEL)?;
     poll_fn(|cx| sender.poll_ready(cx))
         .await
-        .map_err(|e| (msg::UNAVAILABLE, msg::words(format_args!("{e}"))))?;
+        .map_err(|e| reset_code(&e))?;
     // Check liveness, submit to output tracker, and store response future under one lock so retirement cancels immediately.
     {
         let mut g = shared.lock();
         if !g.clients.contains_key(&id) {
-            return Err((msg::UNAVAILABLE, NOT_SENT.into()));
+            return Err(H2_CANCEL);
         }
         g.out.submit(id);
         g.submitted.push_back(id);
@@ -2719,8 +2705,8 @@ async fn send(
         }
     }
     match poll_fn(|cx| poll_answer(shared, id, cx)).await {
-        Some(answer) => answer.map_err(|e| wire_failure(&e)),
-        None => Err((msg::UNAVAILABLE, NOT_SENT.into())),
+        Some(answer) => answer.map_err(|e| reset_code(&e)),
+        None => Err(H2_CANCEL),
     }
 }
 

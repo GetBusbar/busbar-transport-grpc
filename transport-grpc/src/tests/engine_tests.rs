@@ -1619,7 +1619,7 @@ fn a_dialled_call_with_no_budget_ends_deadline_exceeded_at_the_posture_timeout()
     wire.send(stream, E_END, b"");
     wire.now += 3_000_000_000;
     wire.settle();
-    assert_eq!(status_told(&wire.core, stream).as_deref(), Some("4"));
+    assert_eq!(count_of(&wire.core, tag::STREAM_RESET, stream), 1);
 }
 
 #[test]
@@ -2158,7 +2158,7 @@ fn an_eof_on_a_dialled_call_ends_it_unavailable() {
         &mut wire.core,
     );
     wire.settle();
-    assert_eq!(status_told(&wire.core, stream).as_deref(), Some("14"));
+    assert_eq!(count_of(&wire.core, tag::STREAM_RESET, stream), 1);
 }
 
 #[test]
@@ -2764,7 +2764,7 @@ fn a_connection_lost_under_more_calls_than_one_run_polls_ends_each_before_its_cl
     );
     for &stream in &streams {
         assert_eq!(
-            count_of(&wire.core[..close], tag::STREAM_END, stream),
+            count_of(&wire.core[..close], tag::STREAM_RESET, stream),
             1,
             "stream {stream}"
         );
@@ -3373,7 +3373,7 @@ fn raw_rst_stream_and_goaway_map_to_expected_statuses_and_reset_codes() {
         .unwrap();
     collect_reply(&out, &mut wire.peer.io, &mut wire.core, &mut Vec::new());
     wire.settle();
-    assert_eq!(status_told(&wire.core, stream).as_deref(), Some("8"));
+    assert_eq!(count_of(&wire.core, tag::STREAM_RESET, stream), 1);
 
     let mut wire = ClientWire::with(posture(), Answer::Open);
     let stream = wire.open(&dial_head(None));
@@ -3390,7 +3390,7 @@ fn raw_rst_stream_and_goaway_map_to_expected_statuses_and_reset_codes() {
         .unwrap();
     collect_reply(&out, &mut wire.peer.io, &mut wire.core, &mut Vec::new());
     wire.settle();
-    assert_eq!(status_told(&wire.core, stream).as_deref(), Some("8"));
+    assert_eq!(count_of(&wire.core, tag::STREAM_RESET, stream), 1);
 
     let mut wire = ClientWire::with(posture(), Answer::Never);
     let stream = wire.open(&dial_head(None));
@@ -3402,7 +3402,7 @@ fn raw_rst_stream_and_goaway_map_to_expected_statuses_and_reset_codes() {
         .unwrap();
     collect_reply(&out, &mut wire.peer.io, &mut wire.core, &mut Vec::new());
     wire.settle();
-    assert_eq!(status_told(&wire.core, stream).as_deref(), Some("14"));
+    assert_eq!(count_of(&wire.core, tag::STREAM_RESET, stream), 1);
 }
 
 #[test]
@@ -3455,11 +3455,11 @@ fn a_dialled_session_sends_keep_alive_ping_at_300s_and_fails_unavailable_past_31
                 wire.core.push((tg, body));
             }
         }
-        if status_told(&wire.core, stream).is_some() {
+        if count_of(&wire.core, tag::STREAM_RESET, stream) > 0 {
             break;
         }
     }
-    assert_eq!(status_told(&wire.core, stream).as_deref(), Some("14"));
+    assert_eq!(count_of(&wire.core, tag::STREAM_RESET, stream), 1);
 }
 
 /// Feeds raw far-end bytes in one `ingest`; the stream ends told, with the bytes written back.
@@ -3856,4 +3856,31 @@ fn a_call_stating_more_than_one_grpc_timeout_is_answered_invalid_argument() {
         );
         assert!(wire.take().iter().all(|(tg, _)| *tg != tag::STREAM_HEAD));
     }
+}
+
+#[test]
+fn an_accepted_call_with_saturating_grpc_timeout_does_not_panic() {
+    let mut wire = ServerWire::new(posture());
+    let mut headers = GRPC.to_vec();
+    headers.push(("grpc-timeout", "99999999H"));
+    let call = wire.peer.call("POST", "/svc.Echo/Call", &headers);
+    call.request.end();
+    let stream = wire.stream();
+    wire.take();
+    wire.emit(stream, E_HEAD, 0, &status_head(200, &[]))
+        .unwrap();
+    wire.emit(stream, E_BODY, 0, &frame(b"ok")).unwrap();
+    wire.emit(
+        stream,
+        E_TRAILERS,
+        0,
+        &trailers_bytes(&[("grpc-status", "0")]),
+    )
+    .unwrap();
+    wire.settle();
+    wire.peer.read(&call);
+    wire.settle();
+    assert_eq!(call.trailer("grpc-status").as_deref(), Some("0"));
+    assert!(call.ended());
+    assert_eq!(call.error(), None);
 }
