@@ -4002,3 +4002,72 @@ fn an_accepted_call_with_saturating_grpc_timeout_does_not_panic() {
     assert!(call.ended());
     assert_eq!(call.error(), None);
 }
+
+/// Body bytes of `stream` told to core before `upto` in `core`.
+fn body_before(core: &[Raw], stream: u64, upto: usize) -> usize {
+    core[..upto]
+        .iter()
+        .filter(|(tg, _)| *tg == tag::STREAM_BODY)
+        .map(|(tg, body)| Rec { tag: *tg, body }.pod_tail::<StreamBody>().unwrap())
+        .filter(|(told, _)| told.stream == stream)
+        .map(|(_, tail)| tail.len())
+        .sum()
+}
+
+#[test]
+fn a_small_call_held_with_a_busy_one_takes_its_turn() {
+    let mut wire = ServerWire::new(Posture {
+        windows: H2Windows {
+            stream: 4 << 20,
+            conn: 16 << 20,
+        },
+        ..posture()
+    });
+    let busy = wire.peer.call("POST", "/svc.Echo/Busy", GRPC);
+    let busy_stream = wire.stream();
+    wire.take();
+    let small = wire.peer.call("POST", "/svc.Echo/Small", GRPC);
+    let small_stream = wire.stream();
+    wire.take();
+
+    let message = frame(&vec![1_u8; 1 << 20]);
+    for _ in 0..12 {
+        busy.request.push(Frame::data(message.clone().into()));
+    }
+    busy.request.end();
+    // The busy call's window is full of bytes before the small call's first one.
+    let mut bytes = peer_bytes(&mut wire.peer.io, wire.now);
+    assert!(bytes.len() > 3 << 20, "{} bytes", bytes.len());
+    small.request.push(Frame::data(frame(b"small").into()));
+    small.request.end();
+    bytes.extend(peer_bytes(&mut wire.peer.io, wire.now));
+
+    let mut out = Reply::new();
+    wire.session
+        .ingest(&bytes, wire.now, &mut out)
+        .expect("ingest");
+    for (tg, body) in read(&out) {
+        if tg == WRITE {
+            wire.peer.io.feed(&body);
+        } else {
+            wire.core.push((tg, body));
+        }
+    }
+    wire.settle();
+
+    let ended = wire
+        .core
+        .iter()
+        .position(|(tg, body)| *tg == tag::STREAM_END && stream_of(body) == small_stream)
+        .expect("the small call reached its end");
+    let ahead = body_before(&wire.core, busy_stream, ended);
+    assert!(
+        ahead < 4 << 20,
+        "{ahead} bytes of the busy call came before the small call's end"
+    );
+    assert_eq!(
+        body_before(&wire.core, busy_stream, wire.core.len()),
+        12 * message.len()
+    );
+    assert_eq!(count_of(&wire.core, tag::STREAM_END, busy_stream), 1);
+}

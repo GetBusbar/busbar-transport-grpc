@@ -279,3 +279,284 @@ fn the_wire_is_the_recorded_golden() {
         "the wire moved; this image answers:\n<<<GOLDEN\n{wire}GOLDEN>>>"
     );
 }
+
+/// One gRPC message that is `len` bytes on the wire, prefix included.
+fn message_of(len: usize) -> Vec<u8> {
+    let payload = u32::try_from(len - 5).expect("a message a prefix can state");
+    let mut m = vec![0];
+    m.extend_from_slice(&payload.to_be_bytes());
+    m.resize(len, 7);
+    m
+}
+
+/// `body` as DATA frames of the largest size this image takes.
+fn data(id: u32, body: &[u8]) -> Vec<u8> {
+    body.chunks(16_384)
+        .flat_map(|chunk| h2(DATA, 0, id, chunk))
+        .collect()
+}
+
+/// The records of the answers to `steps`, as tag and body.
+fn records(log: &str, steps: std::ops::Range<usize>) -> Vec<(u16, Vec<u8>)> {
+    let mut records = Vec::new();
+    for step in steps {
+        let label = format!("{step}.");
+        let line = log
+            .lines()
+            .find(|line| line.starts_with(&label))
+            .expect("the step's answer");
+        let hex = line.rsplit(' ').next().unwrap_or_default().as_bytes();
+        let bytes: Vec<u8> = hex
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect();
+        let mut rest = &bytes[..];
+        while let Some((head, body)) = rest.split_first_chunk::<8>() {
+            let [a, b, _, _, len @ ..] = *head;
+            let len = u32::from_ne_bytes(len) as usize;
+            records.push((u16::from_ne_bytes([a, b]), body[..len].to_vec()));
+            rest = &body[len.next_multiple_of(8)..];
+        }
+    }
+    records
+}
+
+/// The body bytes core was handed for `stream`.
+fn body_told(log: &str, steps: std::ops::Range<usize>, stream: u64) -> usize {
+    records(log, steps)
+        .iter()
+        .filter(|(tag, body)| *tag == tp::tag::STREAM_BODY && body[..8] == stream.to_ne_bytes())
+        .map(|(_, body)| body.len() - 16)
+        .sum()
+}
+
+/// The WINDOW_UPDATE frames written, as wire stream and increment.
+fn window_updates(log: &str, steps: std::ops::Range<usize>) -> Vec<(u32, u32)> {
+    const WINDOW_UPDATE: u8 = 8;
+    let wire: Vec<u8> = records(log, steps)
+        .iter()
+        .filter(|(tag, _)| *tag == tp::tag::WIRE_PART)
+        .flat_map(|(_, body)| body[16..].to_vec())
+        .collect();
+    let mut updates = Vec::new();
+    let mut rest = &wire[..];
+    while let Some((head, tail)) = rest.split_first_chunk::<9>() {
+        let [a, b, c, kind, _, id @ ..] = *head;
+        let (payload, next) = tail.split_at(u32::from_be_bytes([0, a, b, c]) as usize);
+        if kind == WINDOW_UPDATE {
+            let increment = u32::from_be_bytes(payload.try_into().unwrap());
+            updates.push((u32::from_be_bytes(id), increment));
+        }
+        rest = next;
+    }
+    updates
+}
+
+fn consumed(stream: u64, credit: u64) -> Step<'static> {
+    Step::Emit {
+        stream,
+        pieces: tp::E_CONSUMED,
+        arg: 0,
+        credit,
+        parts: &[],
+    }
+}
+
+const MIB: usize = 1 << 20;
+
+/// No window was reopened in the answers to `steps`.
+fn assert_shut(log: &str, steps: std::ops::Range<usize>, why: &str) {
+    let updates = window_updates(log, steps);
+    assert!(updates.is_empty(), "{why}: {updates:?}");
+}
+
+#[test]
+fn a_dialled_answers_window_reopens_by_exactly_the_credit_core_states() {
+    const BODY: usize = 40 * 16_384;
+    let head = dial_head(Some("/pkg.Svc/Down"), None);
+    let mut far = h2(SETTINGS, 0, 0, &[]);
+    far.extend(h2(SETTINGS, ACK, 0, &[]));
+    far.extend(answer(1, &[], 0));
+    far.extend(data(1, &message_of(BODY)));
+    let log = transport(
+        &busbar_transport_grpc::PLUGIN,
+        b"{}",
+        &[
+            Step::Begin(conn(tp::ROLE_CLIENT, "h2", b"")),
+            emit!(0, tp::E_HEAD | tp::E_END, 0, &[&head, &[]]),
+            Step::Ingest(&far),
+            consumed(1, 300_000),
+            consumed(1, 355_360),
+            consumed(1, 1),
+        ],
+    );
+    assert_eq!(body_told(&log, 2..3, 1), BODY);
+    assert_shut(
+        &log,
+        2..3,
+        "handing the body to core reopened a window core still holds",
+    );
+    assert_eq!(window_updates(&log, 3..4), [(1, 300_000)]);
+    assert_eq!(window_updates(&log, 4..5), [(1, 355_360)]);
+    assert_shut(
+        &log,
+        5..6,
+        "credit past what core was handed reopened the window",
+    );
+}
+
+#[test]
+fn a_dialled_answer_that_ended_keeps_its_window_until_core_consumed_it() {
+    let head = dial_head(Some("/pkg.Svc/Down"), None);
+    let body = message_of(MIB);
+    let mut far = h2(SETTINGS, 0, 0, &[]);
+    far.extend(h2(SETTINGS, ACK, 0, &[]));
+    for id in [1, 3] {
+        far.extend(answer(id, &[], 0));
+        far.extend(data(id, &body));
+        let trailers = lit("grpc-status", "0");
+        far.extend(h2(HEADERS, END_HEADERS | END_STREAM, id, &trailers));
+    }
+    let log = transport(
+        &busbar_transport_grpc::PLUGIN,
+        b"{}",
+        &[
+            Step::Begin(conn(tp::ROLE_CLIENT, "h2", b"")),
+            emit!(0, tp::E_HEAD | tp::E_END, 0, &[&head, &[]]),
+            emit!(0, tp::E_HEAD | tp::E_END, 0, &[&head, &[]]),
+            Step::Ingest(&far),
+            Step::Timer,
+            Step::Timer,
+            Step::Timer,
+            Step::Timer,
+            consumed(1, MIB as u64),
+            consumed(2, MIB as u64),
+        ],
+    );
+    let ends = records(&log, 3..8)
+        .iter()
+        .filter(|(tag, _)| *tag == tp::tag::STREAM_END)
+        .count();
+    assert_eq!(ends, 2, "both answers ended");
+    for stream in [1, 2] {
+        assert_eq!(body_told(&log, 3..8, stream), MIB);
+    }
+    assert_shut(
+        &log,
+        3..8,
+        "an answer's end reopened a window core still holds",
+    );
+    // The connection's window stands at 2 MiB: h2 states an increment once it is half of that.
+    assert_eq!(window_updates(&log, 8..9), [(0, MIB as u32)]);
+    assert_shut(&log, 9..10, "h2 stated an increment under half the window");
+}
+
+/// The increments written for wire stream `id`, added up. Zero is the connection.
+fn reopened(log: &str, steps: std::ops::Range<usize>, id: u32) -> u32 {
+    window_updates(log, steps)
+        .iter()
+        .filter(|(stream, _)| *stream == id)
+        .map(|(_, increment)| increment)
+        .sum()
+}
+
+/// Two calls dialled on one connection, and the end of the far end's handshake.
+fn two_calls<'a>(parts: &'a [&'a [u8]; 2]) -> ([Step<'a>; 3], Vec<u8>) {
+    let mut far = h2(SETTINGS, 0, 0, &[]);
+    far.extend(h2(SETTINGS, ACK, 0, &[]));
+    let steps = [
+        Step::Begin(conn(tp::ROLE_CLIENT, "h2", b"")),
+        emit!(0, tp::E_HEAD | tp::E_END, 0, parts),
+        emit!(0, tp::E_HEAD | tp::E_END, 0, parts),
+    ];
+    (steps, far)
+}
+
+#[test]
+fn bytes_kept_from_core_reopen_their_window_here_and_only_once() {
+    const FRAME: usize = 16_384;
+    const JUNK: usize = MIB - FRAME;
+    let head = dial_head(Some("/pkg.Svc/Down"), None);
+    let mut status = lit(":status", "503");
+    status.extend(lit("content-type", "application/grpc"));
+    let mut far = h2(SETTINGS, 0, 0, &[]);
+    far.extend(h2(SETTINGS, ACK, 0, &[]));
+    far.extend(h2(HEADERS, END_HEADERS, 1, &status));
+    far.extend(data(1, &message_of(FRAME)));
+    // No gRPC message starts with this byte: from here the body is the HTTP error's own, and core sees none of it.
+    let junk = data(1, &vec![0xFF; JUNK]);
+    far.extend_from_slice(&junk);
+    let log = transport(
+        &busbar_transport_grpc::PLUGIN,
+        b"{}",
+        &[
+            Step::Begin(conn(tp::ROLE_CLIENT, "h2", b"")),
+            emit!(0, tp::E_HEAD | tp::E_END, 0, &[&head, &[]]),
+            Step::Ingest(&far),
+            consumed(1, u64::MAX),
+            Step::Ingest(&junk),
+        ],
+    );
+    assert_eq!(body_told(&log, 2..5, 1), FRAME);
+    assert_eq!(reopened(&log, 2..3, 1) as usize, JUNK);
+    assert_shut(&log, 3..4, "core reopened what was kept from it");
+    assert_eq!(
+        reopened(&log, 4..5, 1) as usize,
+        JUNK + FRAME,
+        "the second run of bytes and the one message core consumed"
+    );
+}
+
+#[test]
+fn an_answer_the_far_end_resets_returns_its_window_once() {
+    const RST_STREAM: u8 = 3;
+    const CANCEL: [u8; 4] = [0, 0, 0, 8];
+    let head = dial_head(Some("/pkg.Svc/Down"), None);
+    let parts: [&[u8]; 2] = [&head, &[]];
+    let (dialled, mut far) = two_calls(&parts);
+    let body = message_of(MIB);
+    let mut resets = Vec::new();
+    for id in [1, 3] {
+        far.extend(answer(id, &[], 0));
+        far.extend(data(id, &body));
+        resets.extend(h2(RST_STREAM, 0, id, &CANCEL));
+    }
+    let mut steps = Vec::from(dialled);
+    steps.push(Step::Ingest(&far));
+    steps.extend([Step::Timer, Step::Timer, Step::Timer, Step::Timer]);
+    steps.push(Step::Ingest(&resets));
+    steps.extend([consumed(1, MIB as u64), consumed(2, MIB as u64)]);
+    let log = transport(&busbar_transport_grpc::PLUGIN, b"{}", &steps);
+    for stream in [1, 2] {
+        assert_eq!(body_told(&log, 3..8, stream), MIB);
+    }
+    assert_shut(&log, 3..8, "core consumed nothing yet");
+    assert_eq!(reopened(&log, 8..9, 0) as usize, 2 * MIB);
+    assert_shut(&log, 9..11, "a reset answer's window was reopened again");
+}
+
+#[test]
+fn core_resetting_an_ended_answer_returns_its_window_once() {
+    let head = dial_head(Some("/pkg.Svc/Down"), None);
+    let parts: [&[u8]; 2] = [&head, &[]];
+    let (dialled, mut far) = two_calls(&parts);
+    let body = message_of(MIB);
+    for id in [1, 3] {
+        far.extend(answer(id, &[], 0));
+        far.extend(data(id, &body));
+        let trailers = lit("grpc-status", "0");
+        far.extend(h2(HEADERS, END_HEADERS | END_STREAM, id, &trailers));
+    }
+    let mut steps = Vec::from(dialled);
+    steps.push(Step::Ingest(&far));
+    steps.extend([Step::Timer, Step::Timer, Step::Timer, Step::Timer]);
+    steps.push(emit!(1, tp::E_RESET, 0, &[]));
+    steps.push(consumed(1, MIB as u64));
+    let log = transport(&busbar_transport_grpc::PLUGIN, b"{}", &steps);
+    assert_eq!(body_told(&log, 3..8, 1), MIB);
+    assert_shut(&log, 3..8, "core consumed nothing yet");
+    assert_eq!(window_updates(&log, 8..9), [(0, MIB as u32)]);
+    assert_shut(&log, 9..10, "a reset answer's window was reopened again");
+}

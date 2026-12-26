@@ -31,7 +31,7 @@ use busbar_plugin_sdk::typed::transport::{
     Field, Head as HeadView, HeadBuf, HeadWrite, Name, Sink as WireSink,
 };
 use busbar_plugin_sdk::typed::Full;
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode};
 use http_body::{Body, Frame};
 use hyper::body::Incoming;
@@ -81,6 +81,10 @@ const INBOUND_HIGH_WATER: usize = STREAM_HIGH_WATER;
 
 /// Per-event overhead charged against [`INBOUND_HIGH_WATER`] so many tiny events cannot bypass the bound.
 const EVENT_COST: usize = 64;
+
+/// Room one call woken at the gate may fill: the largest DATA frame the far end may send (this side states no other
+/// `SETTINGS_MAX_FRAME_SIZE` than the default), as queued.
+const GATE_SHARE: usize = 16 * 1024 + EVENT_COST;
 
 const HEAD_ALLOWANCE: usize = 64 * 1024;
 
@@ -243,15 +247,111 @@ struct Cli {
 
 type Answering = Pin<Box<dyn Future<Output = hyper::Result<Response<Incoming>>> + Send>>;
 
+/// Receive window core holds for one dialled answer, kept past the call's end: the last bytes may be consumed after it.
+#[derive(Default)]
+struct Credit {
+    /// Body bytes queued for core that it has not stated consumed.
+    owed: usize,
+    /// Bytes core stated consumed, for the answer's task to reopen the window by.
+    due: usize,
+    task: Option<Waker>,
+}
+
+/// One call at the gate.
+struct Place {
+    /// Its place in line, kept if its turn comes to nothing.
+    ticket: u64,
+    /// Woken to read, and not polled since.
+    chosen: bool,
+}
+
+/// The line of calls that wait to read while core holds [`INBOUND_HIGH_WATER`] of events. Oldest first, it wakes as many
+/// as the room left has shares for. A turn is one read; the call then goes to the back of the line. While a call waits
+/// and there is room, some chosen call has its turn still to come, so a turn that ends always hands on.
+#[derive(Default)]
+struct Gate {
+    last: u64,
+    waiting: BTreeMap<u64, (u64, Waker)>,
+    calls: foldhash::HashMap<u64, Place>,
+    chosen: usize,
+}
+
+impl Gate {
+    /// True while call `id` waits, or was chosen and has not read yet.
+    fn contains_key(&self, id: &u64) -> bool {
+        self.calls.contains_key(id)
+    }
+
+    /// Wakes calls while `held` bytes of events leave a share of room for one more.
+    fn open(&mut self, held: usize) {
+        let room = INBOUND_HIGH_WATER.saturating_sub(held);
+        while self.chosen.saturating_mul(GATE_SHARE) < room {
+            let Some((_, (id, waker))) = self.waiting.pop_first() else {
+                return;
+            };
+            if let Some(place) = self.calls.get_mut(&id) {
+                place.chosen = true;
+                self.chosen += 1;
+            }
+            waker.wake();
+        }
+    }
+
+    /// Lets call `id` read, now or by waking it later. `Ready(true)` is a turn, which [`Self::leave`] ends.
+    fn enter(&mut self, id: u64, held: usize, waker: &Waker) -> Poll<bool> {
+        if self.calls.is_empty() && held < INBOUND_HIGH_WATER {
+            return Poll::Ready(false);
+        }
+        self.open(held);
+        let ticket = match self.calls.get_mut(&id) {
+            Some(place) if place.chosen => {
+                if held < INBOUND_HIGH_WATER {
+                    return Poll::Ready(true);
+                }
+                place.chosen = false;
+                self.chosen -= 1;
+                place.ticket
+            }
+            Some(place) => place.ticket,
+            None => {
+                self.last += 1;
+                let place = Place {
+                    ticket: self.last,
+                    chosen: false,
+                };
+                self.calls.insert(id, place);
+                self.last
+            }
+        };
+        self.waiting.insert(ticket, (id, waker.clone()));
+        self.open(held);
+        Poll::Pending
+    }
+
+    /// Takes call `id` out of the line. The caller then opens the gate for the next one.
+    fn leave(&mut self, id: u64) {
+        let Some(place) = self.calls.remove(&id) else {
+            return;
+        };
+        if place.chosen {
+            self.chosen -= 1;
+        } else {
+            self.waiting.remove(&place.ticket);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     events: VecDeque<Ev>,
     held: usize,
-    /// Tasks parked on `INBOUND_HIGH_WATER`, keyed by call id for cleanup on retirement.
-    gate: BTreeMap<u64, Waker>,
+    /// Calls parked on `INBOUND_HIGH_WATER`.
+    gate: Gate,
     servers: foldhash::HashMap<u64, Srv>,
     wire_servers: foldhash::HashMap<u32, u64>,
     clients: foldhash::HashMap<u64, Cli>,
+    /// Receive windows core holds, by dialled call.
+    credits: foldhash::HashMap<u64, Credit>,
     /// Streams that emitted `STREAM_FULL`, avoiding an O(open calls) scan on writability checks.
     announced: BTreeSet<u64>,
     last: u64,
@@ -285,6 +385,12 @@ impl Inner {
         self.events.push_back(ev);
     }
 
+    /// Call `id` reads no more. The next call takes the turn it may have had.
+    fn leave_gate(&mut self, id: u64) {
+        self.gate.leave(id);
+        self.gate.open(self.held);
+    }
+
     fn full(&mut self, stream: u64) -> bool {
         let full = flow_chan(&self.servers, &self.clients, stream)
             .is_some_and(|chan| chan.announce_full(&self.writable_hint));
@@ -309,7 +415,7 @@ impl Inner {
                 self.wire_servers.remove(&wire);
                 self.failed.remove(&u64::from(wire));
             }
-            self.gate.remove(&id);
+            self.leave_gate(id);
             self.announced.remove(&id);
             for waker in [call.watch, call.reader].into_iter().flatten() {
                 waker.wake();
@@ -317,10 +423,34 @@ impl Inner {
         }
     }
 
+    /// Core consumed `amount` body bytes of dialled call `id`. Credit past what core was handed counts for nothing.
+    fn consumed(&mut self, id: u64, amount: u64) {
+        let Some(credit) = self.credits.get_mut(&id) else {
+            return;
+        };
+        let amount = usize::try_from(amount)
+            .unwrap_or(usize::MAX)
+            .min(credit.owed);
+        credit.owed -= amount;
+        credit.due += amount;
+        if amount != 0 {
+            if let Some(task) = credit.task.take() {
+                task.wake();
+            }
+        }
+    }
+
+    /// Core takes no more of dialled call `id`: its task lets the body go, and `h2` takes the window back whole.
+    fn cancel_credit(&mut self, id: u64) {
+        if let Some(task) = self.credits.remove(&id).and_then(|credit| credit.task) {
+            task.wake();
+        }
+    }
+
     fn retire_dialled(&mut self, id: u64) -> Option<Cli> {
         let mut call = self.clients.remove(&id)?;
         self.sender_gate.remove(&id);
-        self.gate.remove(&id);
+        self.leave_gate(id);
         self.announced.remove(&id);
         if let Some(waker) = call.task.take() {
             waker.wake();
@@ -341,7 +471,7 @@ impl Inner {
         self.wire_servers.clear();
         self.failed.clear();
         for (id, mut call) in self.servers.drain() {
-            self.gate.remove(&id);
+            self.gate.leave(id);
             self.announced.remove(&id);
             if !call.over {
                 call.chan.drop_queued();
@@ -396,7 +526,7 @@ impl Inner {
         if done {
             self.retire(id);
         } else {
-            self.gate.remove(&id);
+            self.leave_gate(id);
             self.announced.remove(&id);
             if let Some(waker) = reader {
                 waker.wake();
@@ -489,6 +619,9 @@ fn flow_chan<'a>(
     }
 }
 
+/// What polling a body for its next frame gives.
+type Read<B> = Option<Result<Frame<<B as Body>::Data>, <B as Body>::Error>>;
+
 pub(crate) struct Shared {
     inner: Mutex<Inner>,
     dropped_reply: AtomicBool,
@@ -529,26 +662,41 @@ impl Shared {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn gate(&self, id: u64, cx: &mut Context<'_>) -> Poll<()> {
+    fn gate(&self, id: u64, cx: &mut Context<'_>) -> Poll<bool> {
         let mut g = self.lock();
-        if g.held < INBOUND_HIGH_WATER {
-            return Poll::Ready(());
-        }
-        keep_map_waker(&mut g.gate, id, cx.waker());
-        Poll::Pending
+        let held = g.held;
+        g.gate.enter(id, held, cx.waker())
     }
 
-    /// Rechecks the inbound high-water gate on every wake before polling the body.
-    async fn next_frame<B: Body + Unpin>(
+    /// Reads `body` once the inbound high-water gate lets call `id`. A turn there ends with the read, and what is left
+    /// of its room goes to the next call, all of it when there was nothing to read.
+    fn poll_frame<B: Body + Unpin>(
         &self,
         id: u64,
         body: &mut B,
-    ) -> Option<Result<Frame<B::Data>, B::Error>> {
-        poll_fn(|cx| {
-            std::task::ready!(self.gate(id, cx));
-            Pin::new(&mut *body).poll_frame(cx)
-        })
-        .await
+        cx: &mut Context<'_>,
+    ) -> Poll<Read<B>> {
+        let turn = std::task::ready!(self.gate(id, cx));
+        let read = Pin::new(body).poll_frame(cx);
+        if turn {
+            // The caller queues this frame only after it is returned.
+            let taken = match &read {
+                Poll::Ready(Some(Ok(frame))) => frame
+                    .data_ref()
+                    .map_or(0, |data| EVENT_COST + data.remaining()),
+                _ => 0,
+            };
+            let mut g = self.lock();
+            let held = g.held + taken;
+            g.gate.leave(id);
+            g.gate.open(held);
+        }
+        read
+    }
+
+    /// Rechecks the inbound high-water gate on every wake before polling the body.
+    async fn next_frame<B: Body + Unpin>(&self, id: u64, body: &mut B) -> Read<B> {
+        poll_fn(|cx| self.poll_frame(id, body, cx)).await
     }
 
     fn sender(
@@ -574,7 +722,7 @@ impl Shared {
     }
 
     fn finish(&self, result: hyper::Result<()>) {
-        let (sender_gate, gate) = {
+        let sender_gate = {
             let mut g = self.lock();
             g.finished = Some(match result {
                 Ok(()) => Finish::Clean,
@@ -583,12 +731,15 @@ impl Shared {
                 ))),
             });
             g.sender = None;
-            (
-                std::mem::take(&mut g.sender_gate),
-                std::mem::take(&mut g.gate),
-            )
+            // No window outlives the connection: an ended answer that waits for its credit goes.
+            for credit in g.credits.values_mut() {
+                if let Some(task) = credit.task.take() {
+                    task.wake();
+                }
+            }
+            std::mem::take(&mut g.sender_gate)
         };
-        for waker in sender_gate.into_values().chain(gate.into_values()) {
+        for waker in sender_gate.into_values() {
             waker.wake();
         }
     }
@@ -601,6 +752,9 @@ impl Shared {
         let mut head = false;
         for ev in events {
             head |= matches!(ev, Ev::Head { .. });
+            if let Ev::Body { data, .. } = &ev {
+                g.credits.entry(id).or_default().owed += data.len();
+            }
             g.queue(ev);
         }
         if head {
@@ -635,6 +789,67 @@ impl Shared {
         if call.is_some_and(|call| call.chan.cancel_if_open()) {
             self.lock().cut.push(id);
         }
+    }
+}
+
+/// A dialled answer's body under core's flow control. Its window reopens by what core states consumed, and at once by
+/// what never reaches core. Dropping it gives `h2` whatever is left of the window, whoever still held it.
+struct Inflow<'a> {
+    shared: &'a Shared,
+    id: u64,
+    body: Incoming,
+}
+
+impl<'a> Inflow<'a> {
+    fn new(shared: &'a Shared, id: u64, mut body: Incoming) -> Self {
+        body.manual_flow_control();
+        Self { shared, id, body }
+    }
+
+    /// Reopens the window by what core has consumed; true while core still holds some of it.
+    fn reopen(&mut self, waker: &Waker) -> bool {
+        let mut g = self.shared.lock();
+        let open = g.finished.is_none();
+        let (due, held) = g.credits.get_mut(&self.id).map_or((0, false), |credit| {
+            keep(&mut credit.task, waker);
+            (std::mem::take(&mut credit.due), open && credit.owed != 0)
+        });
+        drop(g);
+        if due != 0 {
+            self.body.release_capacity(due);
+        }
+        held
+    }
+
+    async fn next(&mut self) -> Read<Incoming> {
+        poll_fn(|cx| {
+            self.reopen(cx.waker());
+            self.shared.poll_frame(self.id, &mut self.body, cx)
+        })
+        .await
+    }
+
+    /// Reopens the window by `len` bytes read here and kept from core.
+    fn discard(&mut self, len: usize) {
+        self.body.release_capacity(len);
+    }
+
+    /// Holds an ended answer's window until core has consumed its body, or takes no more.
+    async fn settle(&mut self) {
+        poll_fn(|cx| {
+            if self.reopen(cx.waker()) {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+        .await;
+    }
+}
+
+impl Drop for Inflow<'_> {
+    fn drop(&mut self) {
+        self.shared.lock().credits.remove(&self.id);
     }
 }
 
@@ -1139,6 +1354,12 @@ impl Session {
         self.pump(now, out, Flow::Events)
     }
 
+    /// Credits `bytes` of dialled `stream`'s answer that core has consumed. The next pump reopens the receive window by
+    /// them. An accepted stream's window follows what this session reads, so there is nothing to credit.
+    pub fn consumed(&mut self, stream: u64, bytes: u64) {
+        self.shared.lock().consumed(stream, bytes);
+    }
+
     /// Emits one or more pieces (`E_HEAD`, `E_BODY`, `E_TRAILERS`, `E_END`, or a standalone control piece) on `stream`.
     ///
     /// # Errors
@@ -1198,25 +1419,30 @@ impl Session {
                 open
             }
             Role::Client => {
-                let (open, clients, sender_gate) = {
+                let (open, clients, credits, sender_gate) = {
                     let mut g = self.shared.lock();
-                    let open = g.clients.len();
+                    let open = g.clients.len().saturating_add(g.credits.len());
                     g.closing = true;
                     g.sender = None;
                     let clients = std::mem::take(&mut g.clients);
+                    let credits = std::mem::take(&mut g.credits);
                     let sender_gate = std::mem::take(&mut g.sender_gate);
-                    g.gate.clear();
+                    g.gate = Gate::default();
                     g.announced.clear();
                     for &id in clients.keys() {
                         g.out.unsent(id);
                     }
-                    (open, clients, sender_gate)
+                    (open, clients, credits, sender_gate)
                 };
                 for (_, mut call) in clients {
                     if let Some(waker) = call.task.take() {
                         waker.wake();
                     }
                     call.chan.reset();
+                }
+                // An ended answer core still holds the window of would keep `h2` from closing.
+                for task in credits.into_values().filter_map(|credit| credit.task) {
+                    task.wake();
                 }
                 for waker in sender_gate.into_values() {
                     waker.wake();
@@ -1278,7 +1504,7 @@ impl Session {
                 if done {
                     g.retire(stream);
                 } else {
-                    g.gate.remove(&stream);
+                    g.leave_gate(stream);
                     g.announced.remove(&stream);
                     if let Some(waker) = reader {
                         waker.wake();
@@ -1319,7 +1545,7 @@ impl Session {
                 if done {
                     g.retire(stream);
                 } else {
-                    g.gate.remove(&stream);
+                    g.leave_gate(stream);
                     g.announced.remove(&stream);
                     if let Some(waker) = reader {
                         waker.wake();
@@ -1507,6 +1733,7 @@ impl Session {
                     g.out.engine_end(stream, false);
                 } else if matches!(pieces, E_RESET | E_REFUSE) {
                     g.out.engine_reset(stream);
+                    g.cancel_credit(stream);
                 }
                 return Ok(stream);
             };
@@ -1627,7 +1854,7 @@ impl Session {
             }
             Flow::Emit(stream) => {
                 let mut g = self.shared.lock();
-                owes = !g.events.is_empty();
+                owes = !g.events.is_empty() || g.gate.chosen != 0;
                 let full = g.full(stream);
                 // Emit cannot carry STREAM_WRITABLE; schedule an immediate re-poll if a stream drained.
                 if !owes {
@@ -1806,15 +2033,10 @@ impl Session {
                 }
             }
         };
-        // Woken tasks need another pump round; return true so pump schedules WAKE_AT(now).
-        let mut woke = false;
-        if g.held < INBOUND_HIGH_WATER {
-            for waker in std::mem::take(&mut g.gate).into_values() {
-                woke = true;
-                waker.wake();
-            }
-        }
-        Ok(backlog || woke)
+        let held = g.held;
+        g.gate.open(held);
+        // A call chosen since the tasks last ran needs another pump round; return true so pump schedules WAKE_AT(now).
+        Ok(backlog || g.gate.chosen != 0)
     }
 
     fn writable<W: Answer>(&self, out: &mut W) -> bool {
@@ -2603,7 +2825,7 @@ async fn run_call(
         }
         Some(Some(Ok(response))) => response,
     };
-    let (mut parts, mut body) = response.into_parts();
+    let (mut parts, body) = response.into_parts();
     let stated = parts.headers.contains_key(msg::GRPC_STATUS);
     if !stated {
         fixed_status(&mut parts.headers);
@@ -2682,15 +2904,12 @@ async fn run_call(
         finish_dialled_trailers(&shared, id, true, &status);
         return;
     }
+    let mut inflow = Inflow::new(&shared, id, body);
     let mut frames = FrameCheck::new(max);
     let mut non_grpc_body = false;
     let mut non_grpc_bytes = 0_usize;
     loop {
-        let read = within(
-            &mut sleep,
-            unless_retired(live, shared.next_frame(id, &mut body)),
-        )
-        .await;
+        let read = within(&mut sleep, unless_retired(live, inflow.next())).await;
         let next = match read {
             None => return give_up(&shared, id, true),
             Some(None) => return,
@@ -2719,6 +2938,7 @@ async fn run_call(
                                 finish_dialled_trailers(&shared, id, true, &fallback);
                                 return;
                             }
+                            inflow.discard(data_len);
                         }
                         continue;
                     }
@@ -2741,7 +2961,7 @@ async fn run_call(
                             let why = msg::words(format_args!("HTTP status {code}"));
                             let fallback = status_trailers(msg::status_of_http(code), &why);
                             finish_dialled_trailers(&shared, id, true, &fallback);
-                            return;
+                            break;
                         }
                         shared.lock().fail_dialled(
                             id,
@@ -2749,7 +2969,7 @@ async fn run_call(
                             msg::INTERNAL,
                             "the answer's trailers carry no grpc-status",
                         );
-                        return;
+                        break;
                     }
                     let end_bad = frames.end().err();
                     if non_grpc_body || end_bad.is_some() {
@@ -2766,12 +2986,12 @@ async fn run_call(
                                 ),
                             };
                             shared.lock().fail_dialled(id, true, status, &text);
-                            return;
+                            break;
                         }
                     }
                     fixed_status(&mut trailers);
                     finish_dialled_trailers(&shared, id, true, &trailers);
-                    return;
+                    break;
                 }
             },
             Some(Err(e)) => {
@@ -2790,7 +3010,7 @@ async fn run_call(
                     let why = msg::words(format_args!("HTTP status {code}"));
                     let fallback = status_trailers(msg::status_of_http(code), &why);
                     finish_dialled_trailers(&shared, id, true, &fallback);
-                    return;
+                    break;
                 }
                 let why = if frames.end().is_err() {
                     "the answer ended inside a message, with no grpc-status"
@@ -2798,10 +3018,13 @@ async fn run_call(
                     "the answer ended without a grpc-status"
                 };
                 shared.lock().fail_dialled(id, true, msg::INTERNAL, why);
-                return;
+                break;
             }
         }
     }
+    // The answer ended whole. Its deadline is over; what core still holds of its window is not.
+    drop(sleep);
+    inflow.settle().await;
 }
 
 /// Emits dialled trailers and ends the stream, failing with `INTERNAL` if encoding overflows `HeadBuf`.
@@ -3119,5 +3342,264 @@ mod writable_tests {
                 .unwrap_or_default();
             assert_eq!(got, expected, "mismatch for gRPC status {code}");
         }
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::task::Wake;
+
+    #[derive(Default)]
+    struct Woken(AtomicUsize);
+
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Calls 1, 2 and on, all parked at a gate core has filled.
+    struct Line {
+        shared: Shared,
+        woken: Vec<Arc<Woken>>,
+        chans: Vec<Chan>,
+        bodies: Vec<ChanBody>,
+    }
+
+    impl Line {
+        fn of(calls: usize) -> Self {
+            let shared = Shared::new(MemIo::new().labels());
+            shared.lock().held = INBOUND_HIGH_WATER;
+            let chans: Vec<Chan> = (0..calls).map(|_| Chan::default()).collect();
+            let mut line = Self {
+                shared,
+                woken: (0..calls).map(|_| Arc::default()).collect(),
+                bodies: chans.iter().map(Chan::body).collect(),
+                chans,
+            };
+            for call in 1..=calls {
+                assert!(!line.read(call), "call {call} read past the bound");
+            }
+            line
+        }
+
+        /// Polls `call`'s read; true when it read a frame.
+        fn read(&mut self, call: usize) -> bool {
+            let waker = Waker::from(self.woken[call - 1].clone());
+            let mut cx = Context::from_waker(&waker);
+            let body = &mut self.bodies[call - 1];
+            let read = self.shared.poll_frame(call as u64, body, &mut cx);
+            matches!(read, Poll::Ready(Some(Ok(_))))
+        }
+
+        fn push(&self, call: usize, len: usize) {
+            self.chans[call - 1].push(Frame::data(Bytes::from(vec![0_u8; len])));
+        }
+
+        /// Core took all but `room` bytes of the bound.
+        fn drain_to(&self, room: usize) {
+            let mut g = self.shared.lock();
+            let held = INBOUND_HIGH_WATER - room;
+            g.held = held;
+            g.gate.open(held);
+        }
+
+        fn wakes(&self) -> Vec<usize> {
+            self.woken
+                .iter()
+                .map(|woken| woken.0.load(Ordering::Acquire))
+                .collect()
+        }
+    }
+
+    #[test]
+    fn a_drain_wakes_the_oldest_calls_the_freed_room_holds_and_no_more() {
+        let line = Line::of(5);
+        line.drain_to(0);
+        assert_eq!(line.wakes(), [0, 0, 0, 0, 0]);
+        line.drain_to(2 * GATE_SHARE);
+        assert_eq!(line.wakes(), [1, 1, 0, 0, 0]);
+        line.drain_to(2 * GATE_SHARE);
+        assert_eq!(line.wakes(), [1, 1, 0, 0, 0], "their turns still stand");
+        line.drain_to(2 * GATE_SHARE + 1);
+        assert_eq!(line.wakes(), [1, 1, 1, 0, 0]);
+    }
+
+    #[test]
+    fn a_chosen_call_with_nothing_to_read_hands_its_turn_on() {
+        let mut line = Line::of(3);
+        line.drain_to(1);
+        assert_eq!(line.wakes(), [1, 0, 0]);
+        assert!(!line.read(1));
+        assert_eq!(line.wakes(), [1, 1, 0]);
+        assert!(!line.read(2));
+        assert_eq!(line.wakes(), [1, 1, 1]);
+        assert!(!line.read(3));
+        let g = line.shared.lock();
+        assert_eq!(g.gate.chosen, 0);
+        assert!(g.gate.calls.is_empty(), "nothing waits on core any more");
+    }
+
+    #[test]
+    fn a_small_frame_hands_on_the_room_it_leaves_and_a_frame_that_fills_it_does_not() {
+        let mut line = Line::of(3);
+        line.push(1, 100);
+        line.push(2, 100);
+        line.drain_to(EVENT_COST + 100 + 1);
+        assert_eq!(line.wakes(), [1, 0, 0]);
+        assert!(line.read(1));
+        assert_eq!(line.wakes(), [1, 1, 0], "one byte of room is left");
+        // The first call's frame is queued now.
+        line.shared.lock().held = INBOUND_HIGH_WATER - 1;
+        assert!(line.read(2));
+        assert_eq!(line.wakes(), [1, 1, 0], "no room is left");
+        line.drain_to(1);
+        assert_eq!(line.wakes(), [1, 1, 1]);
+    }
+
+    #[test]
+    fn a_chosen_call_that_finds_the_room_gone_keeps_its_place() {
+        let mut line = Line::of(2);
+        line.drain_to(1);
+        line.shared.lock().held = INBOUND_HIGH_WATER;
+        assert!(!line.read(1));
+        assert_eq!(line.wakes(), [1, 0]);
+        line.drain_to(1);
+        assert_eq!(line.wakes(), [2, 0], "the oldest call comes first again");
+    }
+
+    #[test]
+    fn a_call_that_read_goes_behind_the_calls_still_waiting() {
+        let mut line = Line::of(2);
+        line.push(1, 1);
+        line.push(1, 1);
+        line.drain_to(1);
+        assert!(line.read(1));
+        line.shared.lock().held = INBOUND_HIGH_WATER;
+        assert!(!line.read(1));
+        line.drain_to(1);
+        assert_eq!(line.wakes(), [1, 1]);
+    }
+
+    #[test]
+    fn a_dialled_call_retired_in_its_turn_hands_it_on() {
+        let mut line = Line::of(3);
+        for id in [1, 2] {
+            line.shared.lock().clients.insert(
+                id,
+                Cli {
+                    chan: Chan::default(),
+                    frames: FrameCheck::new(1 << 20),
+                    left: None,
+                    answered: true,
+                    task: None,
+                    answer: None,
+                },
+            );
+        }
+        line.drain_to(1);
+        assert_eq!(line.wakes(), [1, 0, 0]);
+        line.shared.lock().retire_dialled(2);
+        assert_eq!(line.wakes(), [1, 0, 0], "a waiting call had no turn");
+        line.shared.lock().retire_dialled(1);
+        assert_eq!(line.wakes(), [1, 0, 1]);
+        assert!(!line.read(3));
+        assert!(line.shared.lock().gate.calls.is_empty());
+    }
+
+    #[test]
+    fn an_accepted_call_past_its_deadline_in_its_turn_hands_it_on() {
+        let line = Line::of(2);
+        line.shared.lock().servers.insert(
+            1,
+            Srv {
+                chan: Chan::default(),
+                content_type: HeaderValue::from_static(msg::CONTENT_TYPE),
+                staged: None,
+                committed: false,
+                over: false,
+                req_done: false,
+                reply_done: false,
+                frames: FrameCheck::new(1 << 20),
+                deadline: None,
+                watch: None,
+                reader: None,
+                trailers: None,
+                wire: Some(1),
+                sent: None,
+            },
+        );
+        // The call's reset event takes some of the room.
+        line.drain_to(EVENT_COST + 1);
+        assert_eq!(line.wakes(), [1, 0]);
+        let mut g = line.shared.lock();
+        g.fail_call(1, msg::DEADLINE_EXCEEDED, DEADLINE_TEXT, H2_CANCEL);
+        drop(g);
+        assert_eq!(line.wakes(), [1, 1]);
+        assert!(!line.shared.lock().gate.contains_key(&1));
+    }
+
+    #[test]
+    fn no_call_waits_while_there_is_room_and_every_call_ends() {
+        const CALLS: usize = 24;
+        const FRAMES: usize = 40;
+        let mut io = MemIo::new();
+        let shared = Arc::new(Shared::new(io.labels()));
+        let ended = Arc::new(AtomicUsize::new(0));
+        let mut calls: Vec<(Chan, usize)> = Vec::new();
+        for id in 1..=CALLS as u64 {
+            let chan = Chan::default();
+            let (shared, ended, mut body) = (shared.clone(), ended.clone(), chan.body());
+            io.spawn(async move {
+                while let Some(Ok(frame)) = shared.next_frame(id, &mut body).await {
+                    let len = frame.data_ref().map_or(0, Bytes::len);
+                    shared.lock().held += EVENT_COST + len;
+                }
+                ended.fetch_add(1, Ordering::AcqRel);
+            });
+            calls.push((chan, FRAMES));
+        }
+        // A fixed sequence, so a failure repeats.
+        let mut seed = 7_u64;
+        let mut pick = move |below: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % below
+        };
+        let mut crowded = false;
+        for round in 0.. {
+            assert!(round < 10_000, "a call was left waiting");
+            for (chan, left) in &mut calls {
+                for _ in 0..pick(9).min(*left) {
+                    chan.push(Frame::data(Bytes::from(vec![0_u8; 1 + pick(16_384)])));
+                    *left -= 1;
+                }
+                if *left == 0 {
+                    chan.end();
+                }
+            }
+            while io.run(0, 64) == Ran::BudgetLeft {}
+            let mut g = shared.lock();
+            assert_eq!(g.gate.chosen, 0, "an idle session owes a turn");
+            assert!(
+                g.held < INBOUND_HIGH_WATER + GATE_SHARE,
+                "{} bytes are held",
+                g.held
+            );
+            if !g.gate.waiting.is_empty() {
+                crowded = true;
+                assert!(g.held >= INBOUND_HIGH_WATER, "a call waits beside room");
+            }
+            if ended.load(Ordering::Acquire) == CALLS {
+                break;
+            }
+            g.held -= pick(g.held + 1);
+            let held = g.held;
+            g.gate.open(held);
+        }
+        assert!(crowded, "the bound was never reached");
     }
 }

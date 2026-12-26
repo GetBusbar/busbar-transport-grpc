@@ -65,7 +65,7 @@ pub mod msg;
 use busbar_plugin_sdk::fail::{failed, refused};
 use busbar_plugin_sdk::host::HostExt;
 use busbar_plugin_sdk::typed::transport::{
-    Conn, Declare, Emit, Methods, Role as Side, Sides, Sink, Transport, Wire,
+    piece, Conn, Declare, Emit, Methods, Role as Side, Sides, Sink, Transport, Wire,
 };
 use busbar_plugin_sdk::typed::{Ctx, Fail, Plugin};
 
@@ -144,6 +144,9 @@ impl Transport for Grpc {
         e: &Emit<'_>,
         out: &mut Wire<'_, '_>,
     ) -> Result<(), Fail> {
+        if e.pieces == piece::CONSUMED {
+            s.consumed(e.stream, e.credit);
+        }
         let (lent, n) = e.lend::<4>();
         s.emit(
             e.stream,
